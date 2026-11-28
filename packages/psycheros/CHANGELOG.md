@@ -4,6 +4,14 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-11-28
+
+### Fixed
+
+- Docker image builds again: onnxruntime-node's postinstall tries to side-load a
+  CUDA tarball whose URL is dead, which broke `docker build`. The image build
+  now skips it — CPU inference is unaffected.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
