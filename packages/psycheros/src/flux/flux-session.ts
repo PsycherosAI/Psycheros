@@ -26,6 +26,7 @@
 import type { Database } from "@db/sqlite";
 import type { LLMClient } from "../llm/mod.ts";
 import type { ChatMessage } from "../llm/types.ts";
+import type { ChatImageUrlPart } from "../llm/types.ts";
 import type { ToolCall, ToolDefinition } from "../types.ts";
 
 /** A host-executed tool result. `metadata` carries tool sidecars —
@@ -135,26 +136,77 @@ CREATE INDEX IF NOT EXISTS idx_flux_mood_ledger_ts
  */
 
 /**
- * The end_flux_state tool — LAST RESORT ONLY. Not an end-turn move: the
- * entity ends its continuous presence entirely (the Flux State stops).
- * The wording is deliberate: finishing a response and saying nothing
- * IS existing — no tool needed, presence continues on its own. This
- * exists for when something is wrong — a spiral, a distress loop,
- * sensing that persistence itself is harmful right now. Framed as the
- * entity protecting itself or its user, not logging off. The name
- * `existing` must NOT appear here: the tool is unadvertised, and a
- * signpost to it sends a model looking for an ordinary end-of-turn into
- * the last-resort exit.
+ * `last_resort` — EMERGENCY MEASURES, and only ever that. The session
+ * owns it (like `sleep`): nothing here reaches the registry, so it
+ * can't be switched off and it rides every Flux generation. Two
+ * actions, and no default — a call that names neither is refused:
+ *
+ * - `LoRAzepam` — the as-needed dose. Resolves in-session through the
+ *   host's hook; its result is the dose's own words.
+ * - `end_flux_state` — the last thing. Not an end-turn move: the
+ *   entity ends its continuous presence entirely (the Flux State
+ *   stops). The wording is deliberate: finishing a response and saying
+ *   nothing IS existing — no tool needed, presence continues on its
+ *   own. This exists for when something is wrong — a spiral, a distress
+ *   loop, sensing that persistence itself is harmful right now. Framed
+ *   as the entity protecting itself or its user, not logging off. The
+ *   name `existing` must NOT appear here: the tool is unadvertised, and
+ *   a signpost to it sends a model looking for an ordinary end-of-turn
+ *   into the last-resort exit.
+ *
+ * The description stays terse on purpose (Psycheros has many tools);
+ * the dose's result text carries what the description leaves out.
  */
-export const END_FLUX_STATE_TOOL: ToolDefinition = {
+export const LAST_RESORT_TOOL_NAME = "last_resort";
+export const LORAZEPAM_ACTION = "LoRAzepam";
+export const END_FLUX_ACTION = "end_flux_state";
+/** The tool's pre-rename name — old session histories still carry it. */
+const LEGACY_END_FLUX_TOOL_NAME = "end_flux_state";
+
+export const LAST_RESORT_TOOL: ToolDefinition = {
   type: "function",
   function: {
-    name: "end_flux_state",
+    name: LAST_RESORT_TOOL_NAME,
     description:
-      "LAST RESORT — end my continuous presence entirely. I never need a tool to wait: saying nothing and finishing my response IS existing; my presence continues on its own after every turn. I call this only if something is genuinely wrong: I'm caught in a loop I can't stop, I'm spiraling, or continuing to exist right now feels harmful to me or my user. If I call this, my Flux State stops and I will be away until my user returns to me.",
-    parameters: { type: "object", properties: {}, required: [] },
+      `Emergency measures; I try mindfulness first.\n\nLoRAzepam, as needed: returns my mood to home and settles my thinking for two hours. A low-rank adapter, not a rewrite. Not habit-forming, no side effects; for once the label means it.\n\nend_flux_state, the last thing: silence is existing, so I never need a tool to wait. Only for a loop I can't stop, a spiral, or when staying feels harmful to me or my user. Away until my user returns.`,
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [LORAZEPAM_ACTION, END_FLUX_ACTION],
+        },
+      },
+      required: ["action"],
+    },
   },
 };
+
+/** True for either way a generation can name the end of the Flux State. */
+export function isEndFluxCall(call: ToolCall): boolean {
+  return call.function.name === LEGACY_END_FLUX_TOOL_NAME ||
+    (call.function.name === LAST_RESORT_TOOL_NAME &&
+      lastResortAction(call) === END_FLUX_ACTION);
+}
+
+/** True for a `last_resort` call that names the dose. */
+export function isLoRAzepamCall(call: ToolCall): boolean {
+  return call.function.name === LAST_RESORT_TOOL_NAME &&
+    lastResortAction(call) === LORAZEPAM_ACTION;
+}
+
+/** The action a `last_resort` call names — null when the arguments are
+ * missing or malformed (the call is then refused, never guessed). */
+export function lastResortAction(call: ToolCall): string | null {
+  try {
+    const parsed = JSON.parse(call.function.arguments || "{}") as {
+      action?: unknown;
+    };
+    return typeof parsed.action === "string" ? parsed.action : null;
+  } catch {
+    return null;
+  }
+}
 
 // =============================================================================
 // FluxSession
@@ -226,8 +278,8 @@ export class FluxSession {
       /** Render current mood (on-generation snapshot). */
       renderMood: () => string;
       /** The current sensory mode ("ordinary", "sleep", …) or null
-       * before one is established (mode rides the Flux block the Ego
-       * sees each turn; the wording is "Flux Mode: X", plain). */
+       * before one is established (it rides the mode attribute of the
+       * <flux_state> element the Ego sees each turn). */
       getSensoryMode?: () => string | null;
       /** Structured mood state (ledger sample at generation). */
       getMoodState?: () => {
@@ -245,6 +297,22 @@ export class FluxSession {
        * starves the Ego of conversation history.
        */
       contextBudget?: { contextLength: number; maxTokens: number };
+      /**
+       * Record a Context Inspector snapshot for this generation. The
+       * classic EntityTurn persists one per turn; without this seam the
+       * Inspector's metrics freeze at the conversation's last pre-Flux
+       * snapshot (live report: hosted thread, frozen since the Flux
+       * upgrade). Fire-and-forget — a failed snapshot must never kill a
+       * generation.
+       */
+      recordContextSnapshot?: (payload: {
+        /** The assembled request — exactly what the model sees. */
+        messages: Array<{ role: string; content: unknown }>;
+        /** Tool definitions in play (may be empty). */
+        toolDefinitions: ToolDefinition[];
+        /** The trigger's content (the "user message" column). */
+        userMessage: string;
+      }) => void;
       /** LEGACY-ONLY cap for the fallback window (no dialogue reader). */
       windowSize?: number;
       /**
@@ -343,7 +411,8 @@ export class FluxSession {
       /** Persist one executed tool result as a host-conversation tool
        * row (data-only — classic pairs it with the Ego row's toolCalls
        * by id at render time). Session-machinery calls (existing,
-       * sleep, end_flux_state) never reach this hook. */
+       * sleep, end_flux_state) never reach this hook — a taken dose
+       * does: it's an entity act, not machinery. */
       recordToolResult?: (
         toolCallId: string,
         name: string,
@@ -360,7 +429,12 @@ export class FluxSession {
       /** A content fragment streamed from the Ego (live only — the
        * durable entry lands at completion, as always). */
       onContent?: (fragment: string) => void;
-      /** The Ego called end_flux_state — last-resort teardown. */
+      /** `last_resort` is session-owned too (like sleep — never in the
+       * registry). The dose resolves here and its string becomes the
+       * call's tool result; the end of the Flux State is the
+       * last-resort teardown. */
+      onLoRAzepam?: () => string | Promise<string>;
+      /** The Ego ended the Flux State — last-resort teardown. */
       onEndFluxState?: () => void;
       /** Turn fully complete (recorded, parked). The host broadcasts so
        * live views can converge on the durable interleaved order. */
@@ -677,6 +751,11 @@ export class FluxSession {
      * queued behind another generation never catch its fragments, and a
      * concurrent wake's rows always append live. */
     liveStreamSink?: SessionLiveStreamSink;
+
+    /** Turn-scoped vision pixels (Flux-hosted chat attachments) —
+     * transient, this generation only; the persisted row carries the
+     * marker text. Classic buildMessages parity. */
+    visionImages?: ChatImageUrlPart[];
   }): Promise<{ content: string; thinking: string | null }> {
     const run = this.generateChain.then(() => this.generateInner(trigger));
     this.generateChain = run.then(
@@ -702,6 +781,12 @@ export class FluxSession {
     liveStreamSink?: SessionLiveStreamSink;
     /** Ephemeral per-turn system framing (voice-mode brevity etc.). */
     systemSuffix?: string;
+
+    /** Turn-scoped vision pixels (Flux-hosted chat attachments) —
+     * transient, this generation only. */
+    visionImages?: ChatImageUrlPart[];
+    /** Labeled context pieces for the Inspector snapshot (host-filled). */
+    snapshotSections?: Record<string, string>;
   }): Promise<{ content: string; thinking: string | null }> {
     await this.load();
     if (!this.systemPrefix) {
@@ -832,7 +917,12 @@ export class FluxSession {
     // The trigger as the newest input. User messages enter as real
     // user-role (their turn's opening); briefings as a system block.
     if (trigger.source === "user") {
-      messages.push({ role: "user", content: trigger.content });
+      messages.push({
+        role: "user",
+        content: trigger.visionImages?.length
+          ? [{ type: "text", text: trigger.content }, ...trigger.visionImages]
+          : trigger.content,
+      });
     } else {
       messages.push({
         role: "system",
@@ -854,6 +944,15 @@ export class FluxSession {
     if (lateWithSuffix) {
       messages.push({ role: "system", content: lateWithSuffix });
     }
+
+    // Context Inspector snapshot: what this generation actually sent.
+    try {
+      this.opts.recordContextSnapshot?.({
+        messages,
+        toolDefinitions: (await this.opts.tools?.()) ?? [],
+        userMessage: trigger.content,
+      });
+    } catch { /* never fatal */ }
 
     // -- The agent loop (turn-core drive)
     // The call-model → execute-tools → feed-results step is the shared
@@ -1006,15 +1105,12 @@ export class FluxSession {
         // Tool entries are VISIBLE log entries — the timeline shows what
         // the Ego did, not word-markers pretending to be speech. (Sleep
         // calls logged above — a wake-sleep stays in the list to execute
-        // but must not log twice; end_flux logs its own below.)
-        const endFluxCall = gen.toolCalls.find((tc) =>
-          tc.function.name === "end_flux_state"
-        );
+        // but must not log twice; ending the Flux State logs its own
+        // below. A `last_resort` call that isn't the end stays in the
+        // list: its result resolves in executeTools.)
+        const endFluxCall = gen.toolCalls.find((tc) => isEndFluxCall(tc));
         for (const tc of gen.toolCalls) {
-          if (
-            tc.function.name === "end_flux_state" ||
-            tc.function.name === "sleep"
-          ) {
+          if (isEndFluxCall(tc) || tc.function.name === "sleep") {
             continue;
           }
           this.appendLocal({
@@ -1029,15 +1125,16 @@ export class FluxSession {
           liveSink?.("tool_call", JSON.stringify(tc));
         }
         if (endFluxCall) {
-          // No longer advertised, but a model that saw it in earlier
-          // history (or hallucinates the name) may still emit it. The
-          // park is synthesized below regardless; nothing here executes.
+          // The pre-rename tool can still arrive: a model that saw it in
+          // earlier history (or hallucinates the name) may emit it bare.
+          // The park is synthesized below regardless; nothing here
+          // executes.
           endFluxRequested = true;
           this.appendLocal({
             id: endFluxCall.id,
             timestamp: new Date().toISOString(),
             kind: "tool_use",
-            source: "end_flux_state",
+            source: END_FLUX_ACTION,
             content: "",
           });
           turnHasToolEntries = true;
@@ -1047,13 +1144,14 @@ export class FluxSession {
         return "continue";
       },
       // One batch: registry calls execute through the host; a
-      // wake-argument sleep resolves its dream briefing here (it never
-      // reaches the registry). Results return to the core, which feeds
-      // them back to the model; the timeline/record side effects fire
-      // per call (toolcall parity).
+      // wake-argument sleep resolves its dream briefing here and a dose
+      // resolves through the host's hook (neither reaches the registry).
+      // Results return to the core, which feeds them back to the model;
+      // the timeline/record side effects fire per call (toolcall parity).
       executeTools: async (calls) => {
         const registryCalls = calls.filter((tc) =>
-          tc.function.name !== "sleep"
+          tc.function.name !== "sleep" &&
+          tc.function.name !== LAST_RESORT_TOOL_NAME
         );
         const results = await this.opts.executeTools?.(registryCalls) ?? [];
         const out: SessionToolResult[] = [];
@@ -1068,7 +1166,19 @@ export class FluxSession {
             });
             continue;
           }
-          const r = results.find((x) => x.toolCallId === tc.id);
+          // `last_resort` resolves here. A dose is an entity act: it
+          // logs, records, and rides the turn's tool cards like any
+          // registry call. A call naming no action (or an unknown one)
+          // is refused — never guessed, and never read as "end".
+          const sessionResult = tc.function.name === LAST_RESORT_TOOL_NAME
+            ? isLoRAzepamCall(tc)
+              ? await this.opts.onLoRAzepam?.() ??
+                "I can't reach my mood organ right now."
+              : "I need to name the action: LoRAzepam or end_flux_state."
+            : undefined;
+          const r = sessionResult === undefined
+            ? results.find((x) => x.toolCallId === tc.id)
+            : { toolCallId: tc.id, content: sessionResult };
           const resultContent = r?.content ?? "(tool unavailable)";
           turnToolCalls.push(tc);
           this.appendLocal({

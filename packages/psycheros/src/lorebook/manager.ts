@@ -421,16 +421,20 @@ export class LorebookManager {
    * Evaluate which entries should be active for a conversation turn.
    *
    * @param userMessage - The current user message
-   * @param history - Recent conversation history
+   * @param history - Recent conversation history; only user-authored rows
+   *   (`fromUser`) are scanned for triggers
    * @param conversationId - The conversation ID
    * @param options - Optional evaluation options
    * @returns The formatted lorebook context and evaluated entries
    */
   evaluate(
     userMessage: string,
-    history: Array<{ role: string; content: string }>,
+    history: Array<{ role: string; content: string; fromUser?: boolean }>,
     conversationId: string,
-    options?: { skipStickyDecrement?: boolean },
+    options?: {
+      skipStickyDecrement?: boolean;
+      inputFromUser?: boolean;
+    },
   ): { context: string; entries: EvaluatedEntry[]; totalTokens: number } {
     // Load all enabled entries
     const entries = this.getAllEnabledEntries();
@@ -449,6 +453,7 @@ export class LorebookManager {
         userMessage,
         history,
         conversationId,
+        inputFromUser: options?.inputFromUser,
         skipStickyDecrement: options?.skipStickyDecrement,
       },
       state,

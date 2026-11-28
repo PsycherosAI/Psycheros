@@ -44,6 +44,15 @@ export interface ModelFamilyCapabilities {
   usesMaxCompletionTokens: boolean;
   /** Whether this model family accepts image inputs (vision) */
   vision: boolean;
+  /**
+   * Whether this family accepts a reasoning-effort parameter
+   * (`reasoning_effort` / OpenRouter `reasoning.effort`). True only on
+   * verified families; known families WITHOUT the flag drop the value
+   * (a stale profile setting must not 400 turns after a model switch).
+   * Unknown models (DEFAULT_CAPABILITIES) are permissive — a typed-in
+   * effort value is deliberate user consent for their custom endpoint.
+   */
+  supportsReasoningEffort?: boolean;
 }
 
 /**
@@ -90,6 +99,7 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       supportedParams: new Set(["maxTokens"]),
       usesMaxCompletionTokens: true,
       vision: true,
+      supportsReasoningEffort: true,
     },
   },
 
@@ -103,6 +113,7 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       supportedParams: new Set(["maxTokens"]),
       usesMaxCompletionTokens: true,
       vision: true,
+      supportsReasoningEffort: true,
     },
   },
 
@@ -168,6 +179,9 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
   },
 
   // --- DeepSeek chat ---
+  // Current API models (deepseek-flash, deepseek-v4-pro) take top-level
+  // reasoning_effort (low/high/max native; medium+xhigh aliases, none =
+  // off). R1-era /deepseek-r/ names predate the param and stay unflagged.
   {
     pattern: /deepseek/,
     capabilities: {
@@ -175,6 +189,7 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       supportedParams: new Set(["temperature", "topP", "maxTokens"]),
       usesMaxCompletionTokens: false,
       vision: false,
+      supportsReasoningEffort: true,
     },
   },
 
@@ -233,6 +248,32 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       ]),
       usesMaxCompletionTokens: false,
       vision: false,
+    },
+  },
+
+  // --- GLM 4.6+ / 5.x — reasoning_effort support (Z.ai API param; takes
+  // effect only while thinking is enabled; "max" is 5.2+ but accepted
+  // broadly across 4.6+). Split rules so glm-4.5 and older never get the
+  // param; vision variants keep their vision flag. All must come before
+  // the generic glm rules below.
+  {
+    pattern: /(?:z-ai\/)?glm-(?:5|4\.(?:[6-9]|\d{2}))[\w.-]*v/,
+    capabilities: {
+      family: "glm",
+      supportedParams: new Set(["temperature", "topP", "maxTokens"]),
+      usesMaxCompletionTokens: false,
+      vision: true,
+      supportsReasoningEffort: true,
+    },
+  },
+  {
+    pattern: /(?:z-ai\/)?glm-(?:5|4\.(?:[6-9]|\d{2}))/,
+    capabilities: {
+      family: "glm",
+      supportedParams: new Set(["temperature", "topP", "maxTokens"]),
+      usesMaxCompletionTokens: false,
+      vision: false,
+      supportsReasoningEffort: true,
     },
   },
 
@@ -350,6 +391,42 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
     },
   },
 
+  // --- Kimi thinking generations — reasoning_effort (low/high/max, default
+  // max; thinking is always-on and has no toggle param). kimi-k2-thinking,
+  // kimi-k3, kimi-k3.1-pro, kimi-latest. Old moonshot-v1 models predate it.
+  {
+    pattern: /kimi-k\d|kimi-latest/,
+    capabilities: {
+      family: "kimi",
+      supportedParams: new Set(["temperature", "topP", "maxTokens"]),
+      usesMaxCompletionTokens: false,
+      vision: false,
+      supportsReasoningEffort: true,
+    },
+  },
+
+  // --- xAI Grok with reasoning_effort (low/medium/high) ---
+  // grok-3-mini, grok-*-fast, grok-4.x, grok-5+. Base grok-4 and grok-3
+  // always reason with no effort param and fall through. Sampling/vision
+  // mirror the permissive default so adding this rule changes nothing else.
+  {
+    pattern: /(?:x-ai\/)?grok-(?:3-mini|[\w.-]*fast|4\.\d|[5-9])/,
+    capabilities: {
+      family: "grok",
+      supportedParams: new Set([
+        "temperature",
+        "topP",
+        "topK",
+        "frequencyPenalty",
+        "presencePenalty",
+        "maxTokens",
+      ]),
+      usesMaxCompletionTokens: false,
+      vision: true,
+      supportsReasoningEffort: true,
+    },
+  },
+
   // --- Kimi / Moonshot ---
   {
     pattern: /(?:moonshot|kimi)/,
@@ -378,6 +455,9 @@ const DEFAULT_CAPABILITIES: ModelFamilyCapabilities = {
   ]),
   usesMaxCompletionTokens: false,
   vision: true,
+  // Unknown models: permissive — a typed-in effort value reaches the
+  // user's custom endpoint; they know their server, we don't.
+  supportsReasoningEffort: true,
 };
 
 // =============================================================================
@@ -416,6 +496,16 @@ export function detectModelCapabilities(
  */
 export function supportsVision(model: string): boolean {
   return detectModelCapabilities(model).vision;
+}
+
+/**
+ * Whether a model's family accepts a reasoning-effort parameter. Verified
+ * families and unknown models (permissive default) return true; known
+ * families without the flag return false — a stale effort setting on a
+ * switched-to model must be dropped, not sent as a 400-in-waiting.
+ */
+export function supportsReasoningEffortParam(model: string): boolean {
+  return detectModelCapabilities(model).supportsReasoningEffort === true;
 }
 
 // =============================================================================

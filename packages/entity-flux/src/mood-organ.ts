@@ -133,6 +133,18 @@ export class MoodOrgan {
     this.sleeping = active;
   }
 
+  /**
+   * Return the state to home — the starting emotional home, not Lately
+   * (the era stays the honest record of how the time has felt). The
+   * mood direction releases with it: a held direction would walk the
+   * interior straight back into what it was holding.
+   */
+  rebaseToHome(now: number = Date.now()): void {
+    this.applyFade(now);
+    this.state = { ...DEFAULT_BASELINE, asOf: now };
+    this.moodEmbedding = null;
+  }
+
   constructor(
     fadePerSec: number = DEFAULT_FADE_PER_SEC,
     latelyPerSec: number = DEFAULT_LATELY_PER_SEC,

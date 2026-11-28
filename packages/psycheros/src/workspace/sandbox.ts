@@ -122,31 +122,34 @@ export async function writeOpenCodeConfig(
         enabled: true,
       },
     },
-    // Action-type permission matrix:
-    // - Reads/list/grep: allowed everywhere (silent) — low-risk.
-    // - Edits/writes/bash outside sandbox: "ask" — in headless mode this
-    //   auto-denies, which is the safety we want; the user can grant access
-    //   via Feral mode if needed.
-    // - Within sandbox (cwd): everything allowed — sandbox IS the work area.
-    // - Tier 5 protected paths additionally enforced via classifyPath()
-    //   gating on MCP tools + agent file prose discipline.
+    // Action-type permission matrix. OpenCode reads each key here as one
+    // permission; an object value maps a RESOURCE pattern to an action.
     //
-    // Partyhard mode adds `--auto` to the opencode run argv, which overrides
-    // "ask" → "allow" — the user explicit opting out of prompts.
+    // Within the working directory (sandbox) everything is allowed — the
+    // sandbox IS the work area. Outside it, reads and searches are allowed
+    // too: the project is bound read-only, and a workdir read-write, and
+    // the OS sandbox is what fences writes (classifyPath() gates the MCP
+    // tools; the agent file carries the prose). Anything left to "ask" is
+    // rejected in headless mode.
     permission: {
-      // Within working directory (sandbox): everything allowed.
       "edit": "allow",
       "write": "allow",
       "bash": "allow",
       "read": "allow",
-      // Outside working directory: reads allowed (low-risk), writes/bash ask
-      // (auto-denies in headless mode = safety).
-      "external_directory": {
-        "read": "allow",
-        "edit": "ask",
-        "write": "ask",
-        "bash": "ask",
-      },
+      // The search tools are permissions of their own. Unset, they ask — and
+      // were rejected on every call, leaving bash as the only way to look
+      // for a file.
+      "glob": "allow",
+      "grep": "allow",
+      "list": "allow",
+      // `external_directory` is checked, as `<dir>/*`, before a tool touches
+      // a path outside OpenCode's worktree. This block used to list
+      // "read"/"edit"/"write"/"bash" where OpenCode expects directory
+      // patterns, so no rule ever matched and every such access asked. That
+      // is any project path when OpenCode fails to detect the git worktree
+      // (it does, intermittently, inside the sandbox), and every path of a
+      // workdir session.
+      "external_directory": { "*": "allow" },
     },
   };
 
@@ -156,6 +159,10 @@ export async function writeOpenCodeConfig(
   if (input.llmProfile) {
     config.provider = {
       "psycheros-forwarded": {
+        // OpenCode 1 fell back to this package for a provider without one;
+        // 2.0 does not — there every run failed "Unsupported package for
+        // psycheros-forwarded/<model>".
+        npm: "@ai-sdk/openai-compatible",
         options: {
           baseURL: input.llmProfile.baseUrl,
           apiKey: "{env:PSYCHEROS_OPENCODE_KEY}",
@@ -214,6 +221,8 @@ export function buildBwrapArgv(input: {
   workdir?: string;
   binary: string;
   args: string[];
+  /** The installed OpenCode's major version — 2 uses one more per-user dir. */
+  opencodeMajor?: number;
 }): { binary: string; args: string[] } {
   // OpenCode per-user install paths under $HOME (official installer layout:
   // ~/.opencode holds the binary + bundled node_modules, the other two hold
@@ -227,6 +236,7 @@ export function buildBwrapArgv(input: {
   const opencodeInstall = `${home}/.opencode`;
   const opencodeConfig = `${home}/.config/opencode`;
   const opencodeData = `${home}/.local/share/opencode`;
+  const opencodeCache = `${home}/.cache/opencode`;
   // Install dir is read-only (binary + bundled node_modules — pure assets).
   // Config and data dirs are read-WRITE: OpenCode treats both as its own
   // bookkeeping and writes to them at startup (config dir: a .gitignore and
@@ -243,6 +253,17 @@ export function buildBwrapArgv(input: {
       ? ["--bind", opencodeData, opencodeData]
       : []),
   ];
+
+  // OpenCode 2 downloads its helper binaries (ripgrep, a pty helper) into
+  // its cache on first use. Hidden, the sandbox hands every session an empty
+  // one and each downloads ripgrep again — from GitHub, on every session.
+  // Created here so the bind always has a source: OpenCode would create it
+  // itself on its first start anywhere else.
+  const opencodeCacheArgs: string[] = [];
+  if ((input.opencodeMajor ?? 1) >= 2) {
+    Deno.mkdirSync(opencodeCache, { recursive: true });
+    opencodeCacheArgs.push("--bind", opencodeCache, opencodeCache);
+  }
 
   // Shared OpenCode runtime (node_modules symlink target). Bound rw so
   // OpenCode can install plugin updates into the one shared copy. Only
@@ -314,6 +335,7 @@ export function buildBwrapArgv(input: {
       // OpenCode per-user install paths under $HOME — bound when present
       // (see opencodeHomeArgs above).
       ...opencodeHomeArgs,
+      ...opencodeCacheArgs,
       // Devices + proc + tmp.
       "--dev",
       "/dev",
@@ -373,6 +395,8 @@ export async function buildSandboxExecArgv(input: {
   sharedRuntimeDir?: string;
   binary: string;
   args: string[];
+  /** The installed OpenCode's major version — 2 uses two more per-user dirs. */
+  opencodeMajor?: number;
 }): Promise<{ binary: string; args: string[] }> {
   // Resolve symlinks for clean path matching inside the profile. Seatbelt
   // path filters match RESOLVED paths — every rule below must target the
@@ -392,6 +416,15 @@ export async function buildSandboxExecArgv(input: {
   const opencodeInstall = `${home}/.opencode`;
   const opencodeConfig = `${home}/.config/opencode`;
   const opencodeData = `${home}/.local/share/opencode`;
+  const opencodeCache = `${home}/.cache/opencode`;
+  const opencodeState = `${home}/.local/state/opencode`;
+  // Seatbelt cannot create a path whose parent is denied, so OpenCode 2's two
+  // extra dirs are made here rather than left to it — as the bwrap bind
+  // needs its source on Linux.
+  if ((input.opencodeMajor ?? 1) >= 2) {
+    Deno.mkdirSync(opencodeCache, { recursive: true });
+    Deno.mkdirSync(opencodeState, { recursive: true });
+  }
 
   // Per-user temp tree ($TMPDIR → /private/var/folders/…/T). Runtimes write
   // here at birth; without this grant OpenCode dies before its first event.
@@ -496,6 +529,12 @@ export async function buildSandboxExecArgv(input: {
 (allow file-write* (subpath "${opencodeConfig}"))
 (allow file-read* (subpath "${opencodeData}"))
 (allow file-write* (subpath "${opencodeData}"))
+;; OpenCode 2: its helper-binary cache (ripgrep is downloaded here on first
+;; use) and its per-process state. Unused by OpenCode 1.
+(allow file-read* (subpath "${opencodeCache}"))
+(allow file-write* (subpath "${opencodeCache}"))
+(allow file-read* (subpath "${opencodeState}"))
+(allow file-write* (subpath "${opencodeState}"))
 
 ;; Tier 5 hard block — daemon files, always denied regardless of mode.
 ;; Belt-and-suspenders with classifyPath() gating in coordination-layer.ts.
@@ -588,6 +627,7 @@ export async function buildSandboxArgv(input: {
   binary: string;
   args: string[];
   sandboxBinary?: string;
+  opencodeMajor?: number;
 }): Promise<{ binary: string; args: string[] } | null> {
   const platform = Deno.build.os;
   const sharedRuntimeDir = await resolveSharedRuntimeDir(input.sandboxPath);
@@ -600,6 +640,7 @@ export async function buildSandboxArgv(input: {
       sandboxPath: input.sandboxPath,
       projectRoot: input.projectRoot,
       ...(input.workdir ? { workdir: input.workdir } : {}),
+      ...(input.opencodeMajor ? { opencodeMajor: input.opencodeMajor } : {}),
       binary: input.binary,
       args: input.args,
     });
@@ -616,6 +657,7 @@ export async function buildSandboxArgv(input: {
       dataRoot: input.dataRoot,
       ...(input.workdir ? { workdir: input.workdir } : {}),
       ...(sharedRuntimeDir ? { sharedRuntimeDir } : {}),
+      ...(input.opencodeMajor ? { opencodeMajor: input.opencodeMajor } : {}),
       binary: input.binary,
       args: input.args,
     });

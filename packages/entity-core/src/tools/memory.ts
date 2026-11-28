@@ -73,6 +73,9 @@ export const MemoryReadSchema = z.object({
   granularity: GranularitySchema,
   date: z.string().regex(/^\d{4}(-W\d{2}|(-\d{2})?(-\d{2})?)$/),
   slug: z.string().optional(),
+  /** Set to read one instance's own daily file rather than whichever file
+   *  the date resolves to. */
+  instanceId: z.string().optional(),
 });
 
 /**
@@ -1093,7 +1096,7 @@ export function createMemoryReadHandler(store: FileStore) {
   return async (
     input: z.infer<typeof MemoryReadSchema>,
   ): Promise<MemoryReadOutput> => {
-    const { granularity, date, slug } = input;
+    const { granularity, date, slug, instanceId } = input;
 
     let memory: import("../types.ts").MemoryEntry | null;
 
@@ -1105,6 +1108,16 @@ export function createMemoryReadHandler(store: FileStore) {
         date,
         undefined,
         slug,
+      );
+    } else if (instanceId) {
+      // That instance's own file. A date can hold one per instance, and
+      // the search below returns whichever it meets first — a caller that
+      // needs its own must not be handed another's. Absent is reported as
+      // absent.
+      memory = await store.readMemory(
+        granularity as Granularity,
+        date,
+        instanceId,
       );
     } else {
       // Use findMemoryByDate to search across instance variants

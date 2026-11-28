@@ -47,6 +47,14 @@ export interface OpenCodeRunResult {
    * session `suspended` instead of `complete`.
    */
   suspended?: boolean;
+  /**
+   * True if the run ended because the session was cancelled — the user from
+   * the workspace list, or the entity through the workspace `cancel` action.
+   * `ok` is false, but it is not a failure: the session stays `cancelled`
+   * and the entity is told that, so it doesn't read a stop as a reason to
+   * retry.
+   */
+  cancelled?: boolean;
 }
 
 /**

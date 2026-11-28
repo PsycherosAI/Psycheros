@@ -195,7 +195,12 @@ export function createSensoryOrgan(
   const bool = (k: string, d: boolean) =>
     typeof values[k] === "boolean" ? values[k] as boolean : d;
   const base = defaultMotionVisionConfig();
-  const modelUrl = str("visionModelUrl", base.modelUrl);
+  // Model hookup UIs differ in shape: full endpoint vs base URL. The
+  // describer appends /chat/completions itself — strip a saved full
+  // endpoint so the path doesn't double.
+  const modelUrl = str("visionModelUrl", base.modelUrl)
+    .replace(/\/chat\/completions\/?$/, "")
+    .replace(/\/$/, "");
   // Provider is always OpenAI-compatible (no native-Ollama path); a
   // legacy saved "ollama" value just reads as this.
   const provider: ProviderType = "openai-compatible";

@@ -238,6 +238,114 @@ export function normalizePunctuationForSpeech(text: string): string {
   return out;
 }
 
+/**
+ * Single-word vocal sounds an entity writes as asterisk actions
+ * (`*laughs*`, `*sighs*`) that a tag-capable TTS can PERFORM as bracket
+ * tags instead of speaking the word. The convergence of the tag-capable
+ * engines (ElevenLabs v3+, MiniMax speech-2.8+, Chatterbox, Omnivoice):
+ * short vocal sounds in brackets are the lingua franca; Kokoro and
+ * speech-02 have no tags (toggle stays off for them). Deliberately a
+ * VOCABULARY, not a word-count gate: converting a non-vocal action like
+ * `*nods*` would make tag-aware engines SKIP it — the beat would vanish
+ * from the audio instead of being spoken. Narration-length actions
+ * (`*puts my arms around you and hugs you*`) never match and stay spoken
+ * words. Extend as providers document more sounds.
+ */
+const VOCAL_EMOTE_WORDS = new Set([
+  "laugh",
+  "laughs",
+  "laughing",
+  "giggle",
+  "giggles",
+  "giggling",
+  "chuckle",
+  "chuckles",
+  "chuckling",
+  "snicker",
+  "snickers",
+  "snickering",
+  "sigh",
+  "sighs",
+  "sighing",
+  "groan",
+  "groans",
+  "groaning",
+  "moan",
+  "moans",
+  "moaning",
+  "cry",
+  "cries",
+  "crying",
+  "sob",
+  "sobs",
+  "sobbing",
+  "whimper",
+  "whimpers",
+  "whimpering",
+  "gasp",
+  "gasps",
+  "gasping",
+  "hum",
+  "hums",
+  "humming",
+  "snort",
+  "snorts",
+  "yawn",
+  "yawns",
+  "cough",
+  "coughs",
+  "sniffle",
+  "sniffles",
+  "whine",
+  "whines",
+  "whining",
+  "scream",
+  "screams",
+  "shout",
+  "shouts",
+  "whisper",
+  "whispers",
+]);
+
+/**
+ * Convert asterisk-wrapped VOCAL SOUND actions to bracket tags. Only
+ * vocabulary matches convert (case preserved); everything else — long
+ * narration, non-vocal actions — passes through untouched for the
+ * normalizer's long-standing treatment (markers stripped, words spoken).
+ */
+export function vocalEmotesToTags(text: string): string {
+  return text.replace(/\*([^*\s][^*]*?)\*/g, (match, inner: string) => {
+    const word = inner.trim();
+    return VOCAL_EMOTE_WORDS.has(word.toLowerCase()) ? `[${word}]` : match;
+  });
+}
+
+/**
+ * Strip emoji (and their joiners/selectors/skin tones) from TTS input.
+ * Most engines ignore them, some read their names aloud, local models can
+ * garble — none of that is speech. Display surfaces are unaffected; this
+ * runs only on the text bound for synthesis.
+ */
+const EMOJI_RE =
+  /[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{1F3FB}-\u{1F3FF}]/gu;
+export function stripEmojis(text: string): string {
+  return text.replace(EMOJI_RE, "");
+}
+
+/**
+ * Prep text for TTS: strip <t> tags, optional vocal-emote conversion and
+ * emoji stripping (per voice profile), then normalize punctuation.
+ */
+export function prepareSpeechText(
+  text: string,
+  profile?: { ttsVocalEmotes?: boolean; ttsPassEmojis?: boolean },
+): string {
+  let out = stripTTag(text);
+  if (profile?.ttsVocalEmotes) out = vocalEmotesToTags(out);
+  if (!profile?.ttsPassEmojis) out = stripEmojis(out);
+  return normalizePunctuationForSpeech(out).replace(/ {2,}/g, " ").trim();
+}
+
 /** Matches `<t>...</t>` Psycheros timestamp tags (single-line, greedy). */
 const TTAG_PATTERN = /<t>[^<]*<\/t>/g;
 

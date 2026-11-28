@@ -7,7 +7,7 @@
  */
 
 import type { DBClient } from "../db/mod.ts";
-import type { MCPClient } from "../mcp-client/mod.ts";
+import type { MCPClient, MemoryEntry } from "../mcp-client/mod.ts";
 import type { LLMConnectionProfile } from "../llm/mod.ts";
 import type { SummarizerConfig } from "./types.ts";
 import { summarizeDay } from "./summarizer.ts";
@@ -32,6 +32,11 @@ export interface MemoryTriggerConfig {
  * but the corresponding memories are missing from entity-core.
  * Clears these records so catchUpSummarization() can regenerate them.
  *
+ * Only entity-core's own answer of "none" clears a record. A read it could
+ * not answer stops the check: this loop outlives the Server that started it
+ * (fire-and-forget at boot), so a daemon replaced mid-walk leaves it running
+ * against a disconnected client — which reads everything as missing.
+ *
  * @param db - Database client
  * @param mcpClient - MCP client to verify memories exist in entity-core
  * @returns Number of orphaned records cleared
@@ -44,12 +49,25 @@ export async function repairOrphanedSummaries(
   const summaries = db.getAllMemorySummaries();
   let cleared = 0;
 
-  for (const record of summaries) {
+  for (const [i, record] of summaries.entries()) {
     // Verify the memory exists in entity-core
-    const memory = await mcpClient.readMemory(
-      record.granularity as "daily" | "weekly" | "monthly" | "yearly",
-      record.date,
-    );
+    let memory: MemoryEntry | null;
+    try {
+      memory = await mcpClient.readMemoryOrThrow(
+        record.granularity as "daily" | "weekly" | "monthly" | "yearly",
+        record.date,
+      );
+    } catch (error) {
+      console.warn(
+        `[Memory] Integrity check stopped at record ${
+          i + 1
+        }/${summaries.length} ` +
+          `(${record.date}): entity-core could not answer (${
+            error instanceof Error ? error.message : String(error)
+          }). Nothing further was cleared.`,
+      );
+      break;
+    }
     if (!memory) {
       db.deleteMemorySummary(record.id);
       console.log(

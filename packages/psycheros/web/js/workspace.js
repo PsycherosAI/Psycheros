@@ -1,10 +1,11 @@
 /**
  * Workspace UI — client logic
  *
- * - Polls /api/workspace/status for active sessions
- * - Shows/hides the workspace FAB based on capabilities + active sessions
- * - Updates the badge count
- * - Implements openWorkspaceList() — dropdown of active sessions
+ * - Tells the app shell (psycheros.js) when the workspace's state changes —
+ *   the state sub-bar's segment and the action drawer's Workspace row live
+ *   there
+ * - Implements openWorkspaceList() — the session list both of them open
+ * - Brings back a missed approval toast on a poll
  * - Sets body.workspace-mode when conversation is workspace-type
  *
  * HTMX-survives pattern: workspace.js is loaded once (NOT inside HTMX-swapped
@@ -12,12 +13,10 @@
  * globalThis.Psycheros or be globalThis-exported.
  */
 
-const WORKSPACE_STATUS_URL = "/api/workspace/status";
 const WORKSPACE_SESSIONS_URL = "/api/workspace/sessions";
-const POLL_INTERVAL_MS = 15_000; // 15 seconds — frequent enough for active session badge
+const POLL_INTERVAL_MS = 15_000; // often enough to bring back a missed approval toast
 
 let pollTimer = null;
-let lastStatus = null;
 
 // Workspace queries that arrived during an active voice call. Surfacing
 // toasts mid-call would interrupt the user; queue them and drain when the
@@ -36,8 +35,8 @@ function drainQueuedWorkspaceQueries() {
   const toShow = queuedVoiceQueries.splice(0);
   for (const query of toShow) {
     // Skip if the user already answered via /respond while the call was
-    // still up (unlikely but possible — they could have used the FAB
-    // dropdown directly).
+    // still up (unlikely but possible — they could have answered from the
+    // workspace list directly).
     const existing = document.querySelector(`[data-query-id="${query.id}"]`);
     if (existing) continue;
     showQueryToast(query);
@@ -48,106 +47,88 @@ function drainQueuedWorkspaceQueries() {
 globalThis.drainQueuedWorkspaceQueries = drainQueuedWorkspaceQueries;
 
 // =============================================================================
-// Status polling
+// App shell + poll
 // =============================================================================
 
-async function refreshWorkspaceStatus() {
-  try {
-    const res = await fetch(WORKSPACE_STATUS_URL, { cache: "no-store" });
-    if (!res.ok) {
-      hideWorkspaceFab();
-      return;
-    }
-    const data = await res.json();
-    lastStatus = data;
-    applyStatus(data);
-  } catch {
-    // Network error or daemon not ready yet — silently hide.
-    hideWorkspaceFab();
-  }
-}
-
-function applyStatus(data) {
-  const fab = document.getElementById("workspace-btn");
-  if (!fab) return;
-
-  // Show FAB only when there's something to act on: an active or suspended
-  // session (watch the terminal, answer a pending question). Idle + nothing
-  // pending = hidden. Completion flashes a brief checkmark via the
-  // workspace_async_complete listener, then this poll re-hides it.
-  const shouldShow = (data?.activeSessionCount ?? 0) > 0;
-  if (!shouldShow) {
-    hideWorkspaceFab();
-    return;
-  }
-
-  fab.style.display = "flex";
-  fab.classList.add("is-shown");
-
-  // Active state — pulse animation when sessions are running.
-  const hasRunning = (data?.activeSessions ?? []).some(
-    (s) => s.status === "running" || s.status === "pending",
-  );
-  fab.classList.toggle("is-active", hasRunning);
-
-  // Stalled state — amber slow-pulse when any active session has gone silent
-  // (no OpenCode events for ~90s, not waiting on user). Purely informational;
-  // the 5-min hard timeout still kills the subprocess. The 15s poll catches
-  // this; the workspace_stalled SSE event catches it immediately.
-  const hasStalled = (data?.activeSessions ?? []).some((s) => s.stalled);
-  fab.classList.toggle("is-stalled", hasStalled);
-
-  // Badge count.
-  const badge = document.getElementById("workspace-fab-badge");
-  if (badge) {
-    const count = data?.activeSessionCount ?? 0;
-    if (count > 0) {
-      badge.style.display = "flex";
-      badge.textContent = String(count);
-    } else {
-      badge.style.display = "none";
-    }
-  }
-
-  // The amber `!` overlay is driven by updateFabAlert() (queries-based), not
-  // by session status here. Session status has a race: the workspace_query
-  // SSE event fires before the supervisor marks the session suspended, so
-  // reading status at that moment shows "running" and the badge stays hidden.
-  // Queries are the source of truth for "is something pending."
+/**
+ * Tell the app shell the workspace's state changed — a question or an
+ * approval started or stopped waiting, a session stalled or recovered.
+ * psycheros.js listens and refreshes the state sub-bar and the drawer row,
+ * so they follow at once, not on the next poll.
+ */
+function workspaceChanged() {
+  window.dispatchEvent(new Event("psycheros:workspace-changed"));
 }
 
 /**
- * Update the amber `!` overlay on the FAB based on pending queries.
- * The badge reflects "any ask_origin_conversation / ask_user is awaiting
- * an answer" — independent of which conversation the user is viewing.
- *
- * Per plan §14 #6: FAB is cross-conversation. This fetches the global
- * pending-query list and toggles the overlay.
+ * An approval toast belongs on screen for as long as its request is live
+ * (see APPROVAL_LIFETIME_MS), and EventSource doesn't replay an event missed
+ * during a reconnect — the request would then wait with nothing on screen.
+ * The poll puts a missing toast back, as a page load does.
  */
-async function updateFabAlert() {
-  const alert = document.getElementById("workspace-fab-alert");
-  if (!alert) return;
+async function restoreApprovalToasts() {
   try {
-    const res = await fetch("/api/workspace/queries", { cache: "no-store" });
+    const res = await fetch("/api/workspace/approvals", { cache: "no-store" });
     if (!res.ok) return;
     const data = await res.json();
-    const count = (data.pending ?? []).length;
-    alert.style.display = count > 0 ? "flex" : "none";
+    for (const proposal of data.pending ?? []) showApprovalToast(proposal);
   } catch {
-    // Network error — leave the badge as-is.
+    // Network error — the next poll tries again.
   }
-}
-
-function hideWorkspaceFab() {
-  const fab = document.getElementById("workspace-btn");
-  if (!fab) return;
-  fab.style.display = "none";
-  fab.classList.remove("is-shown", "is-active");
 }
 
 // =============================================================================
 // Session list dropdown
 // =============================================================================
+
+/**
+ * One row in the dropdown's pending sections: an icon, what is waiting, the
+ * workspace it came from, and a click that brings the request back.
+ */
+function pendingRow({ icon, text, sessionId, sessions, reopen }) {
+  const row = document.createElement("div");
+  row.className = "query-row";
+  row.tabIndex = 0;
+
+  const iconEl = document.createElement("span");
+  iconEl.className = "query-icon";
+  iconEl.textContent = icon;
+  row.appendChild(iconEl);
+
+  const body = document.createElement("div");
+  body.className = "query-body";
+
+  const textEl = document.createElement("div");
+  textEl.className = "query-text";
+  textEl.textContent = text;
+  body.appendChild(textEl);
+
+  // Disambiguation: which workspace asked?
+  const session = sessions.find((s) => s.id === sessionId);
+  if (session) {
+    const goal = document.createElement("div");
+    goal.className = "query-goal";
+    goal.textContent =
+      `from: ${session.briefing?.goal || session.goal || "(no goal)"}`;
+    body.appendChild(goal);
+  }
+
+  row.appendChild(body);
+
+  // Click anywhere on the row → bring the request back + close dropdown.
+  const activate = () => {
+    closeWorkspaceList();
+    reopen();
+  };
+  row.addEventListener("click", activate);
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      activate();
+    }
+  });
+  return row;
+}
 
 async function openWorkspaceList() {
   // If dropdown already open, close it.
@@ -157,12 +138,14 @@ async function openWorkspaceList() {
     return;
   }
 
-  // Fetch sessions (active + recent) AND pending queries in parallel — the
-  // query list drives the recovery section (per plan §14 #4: dropdown is
-  // the recovery path after browser refresh, since SSE doesn't replay).
-  const [sessionsRes, queriesRes] = await Promise.all([
+  // Fetch sessions (active + recent) AND what is waiting on the user in
+  // parallel — the pending lists drive the recovery sections (per plan §14
+  // #4: dropdown is the recovery path after browser refresh, since SSE
+  // doesn't replay).
+  const [sessionsRes, queriesRes, approvalsRes] = await Promise.all([
     fetch(WORKSPACE_SESSIONS_URL, { cache: "no-store" }).catch(() => null),
     fetch("/api/workspace/queries", { cache: "no-store" }).catch(() => null),
+    fetch("/api/workspace/approvals", { cache: "no-store" }).catch(() => null),
   ]);
 
   let sessions = [];
@@ -170,18 +153,16 @@ async function openWorkspaceList() {
     const data = await sessionsRes.json();
     sessions = data.sessions ?? [];
   }
-  // Also include any active sessions from the last status poll.
-  if (lastStatus?.activeSessions) {
-    const seenIds = new Set(sessions.map((s) => s.id));
-    for (const s of lastStatus.activeSessions) {
-      if (!seenIds.has(s.id)) sessions.push(s);
-    }
-  }
-
   let pendingQueries = [];
   if (queriesRes && queriesRes.ok) {
     const data = await queriesRes.json();
     pendingQueries = data.pending ?? [];
+  }
+
+  let pendingApprovals = [];
+  if (approvalsRes && approvalsRes.ok) {
+    const data = await approvalsRes.json();
+    pendingApprovals = data.pending ?? [];
   }
 
   const dropdown = document.createElement("div");
@@ -201,72 +182,66 @@ async function openWorkspaceList() {
     dropdown.appendChild(qHeader);
 
     for (const query of pendingQueries) {
-      const row = document.createElement("div");
-      row.className = "query-row";
-      row.setAttribute("data-query-id", query.id);
-      row.tabIndex = 0;
-
-      const icon = document.createElement("span");
-      icon.className = "query-icon";
-      icon.textContent = "?";
-      row.appendChild(icon);
-
-      const body = document.createElement("div");
-      body.className = "query-body";
-
-      const qText = document.createElement("div");
-      qText.className = "query-text";
-      qText.textContent = query.question;
-      body.appendChild(qText);
-
-      // Disambiguation: which workspace asked?
-      const session = sessions.find((s) => s.id === query.sessionId);
-      if (session) {
-        const goal = document.createElement("div");
-        goal.className = "query-goal";
-        goal.textContent =
-          `from: ${session.briefing?.goal || session.goal || "(no goal)"}`;
-        body.appendChild(goal);
-      }
-
-      row.appendChild(body);
-
-      // Click anywhere on the row → re-open toast + close dropdown.
-      const reopen = () => {
-        closeWorkspaceList();
-        // If a toast is already up for this query (e.g. user clicked the
-        // FAB while the toast was idle-dismissed but still in DOM), just
-        // focus its input.
-        const existingToast = document.querySelector(
-          `[data-query-id="${query.id}"]`,
-        );
-        if (existingToast) {
-          const input = existingToast.querySelector(".toast-input");
-          if (input) input.focus();
-          return;
-        }
-        showQueryToast(query);
-      };
-      row.addEventListener("click", reopen);
-      row.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          reopen();
-        }
-      });
-
-      dropdown.appendChild(row);
-    }
-
-    // Divider between sections if there are also active sessions.
-    if (sessions.length > 0) {
-      const divider = document.createElement("div");
-      divider.className = "list-divider";
-      dropdown.appendChild(divider);
+      dropdown.appendChild(
+        pendingRow({
+          icon: "?",
+          text: query.question,
+          sessionId: query.sessionId,
+          sessions,
+          reopen: () => {
+            // A toast already up for this query (e.g. still fading out from
+            // an idle dismiss) only needs its input focused.
+            const existingToast = document.querySelector(
+              `[data-query-id="${query.id}"]`,
+            );
+            if (existingToast) {
+              const input = existingToast.querySelector(".toast-input");
+              if (input) input.focus();
+              return;
+            }
+            showQueryToast(query);
+          },
+        }),
+      );
     }
   }
 
-  if (sessions.length === 0 && pendingQueries.length === 0) {
+  // Pending approvals section — a write waiting on a decision. The toast is
+  // where it is decided; this is the way back to it.
+  if (pendingApprovals.length > 0) {
+    const aHeader = document.createElement("div");
+    aHeader.className = "list-header list-header-pending";
+    aHeader.textContent = `Pending approvals — ${pendingApprovals.length}`;
+    dropdown.appendChild(aHeader);
+
+    for (const proposal of pendingApprovals) {
+      dropdown.appendChild(
+        pendingRow({
+          icon: "!",
+          text:
+            `Request to ${approvalVerb(proposal)}: ${proposal.justification}`,
+          sessionId: proposal.sessionId,
+          sessions,
+          reopen: () => showApprovalToast(proposal),
+        }),
+      );
+    }
+  }
+
+  // Divider between what is pending and the sessions, when both are listed.
+  if (
+    (pendingQueries.length > 0 || pendingApprovals.length > 0) &&
+    sessions.length > 0
+  ) {
+    const divider = document.createElement("div");
+    divider.className = "list-divider";
+    dropdown.appendChild(divider);
+  }
+
+  if (
+    sessions.length === 0 && pendingQueries.length === 0 &&
+    pendingApprovals.length === 0
+  ) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.textContent = "No active workspace sessions.";
@@ -396,10 +371,9 @@ function closeWorkspaceList() {
 
 function closeWorkspaceListOnOutside(e) {
   const dropdown = document.querySelector(".workspace-list-dropdown");
-  const fab = document.getElementById("workspace-btn");
   if (!dropdown) return;
-  if (dropdown.contains(e.target) || (fab && fab.contains(e.target))) {
-    // Click inside dropdown or on FAB — re-arm the handler.
+  if (dropdown.contains(e.target)) {
+    // Click inside the dropdown — re-arm the handler.
     document.addEventListener("click", closeWorkspaceListOnOutside, {
       once: true,
     });
@@ -502,13 +476,11 @@ function findConversationSourceType(_conversationId) {
 function startWorkspacePolling() {
   if (pollTimer) clearInterval(pollTimer);
   // Initial poll immediately, then on interval.
-  refreshWorkspaceStatus();
   refreshWorkspaceMode();
-  updateFabAlert();
+  restoreApprovalToasts();
   pollTimer = setInterval(() => {
-    refreshWorkspaceStatus();
     refreshWorkspaceMode();
-    updateFabAlert();
+    restoreApprovalToasts();
   }, POLL_INTERVAL_MS);
 }
 
@@ -551,6 +523,7 @@ function startWorkspaceEventListener() {
     } catch {
       // ignore malformed event
     }
+    workspaceChanged();
   });
 
   es.addEventListener("workspace_approval_resolved", (e) => {
@@ -560,6 +533,7 @@ function startWorkspaceEventListener() {
     } catch {
       // ignore
     }
+    workspaceChanged();
   });
 
   es.addEventListener("workspace_query", (e) => {
@@ -575,9 +549,9 @@ function startWorkspaceEventListener() {
     } catch {
       // ignore
     }
-    // Toggle the `!` overlay from the queries endpoint (source of truth).
-    // Avoids the race where session.status is still "running" at this moment.
-    updateFabAlert();
+    // "needs input" reads the pending lists, not session status: status has
+    // a race — it still says "running" at the moment this event fires.
+    workspaceChanged();
   });
 
   es.addEventListener("workspace_query_resolved", (e) => {
@@ -587,7 +561,7 @@ function startWorkspaceEventListener() {
     } catch {
       // ignore
     }
-    updateFabAlert();
+    workspaceChanged();
   });
 
   // Live transcript streaming: render workspace events as DOM additions to
@@ -603,18 +577,19 @@ function startWorkspaceEventListener() {
     }
   });
 
-  // Stall transitions — refresh the FAB immediately rather than waiting for
-  // the 15s poll. The supervisor's heartbeat watchdog fires these when an
-  // active session crosses the no-events threshold (or recovers).
+  // Stall transitions — the supervisor's heartbeat watchdog fires these when
+  // an active session crosses the no-events threshold (or recovers).
   es.addEventListener("workspace_stalled", () => {
-    refreshWorkspaceStatus();
+    workspaceChanged();
   });
   es.addEventListener("workspace_resumed", () => {
-    refreshWorkspaceStatus();
+    workspaceChanged();
   });
 
-  // Session completed while the user is watching the terminal — append the
-  // summary block so the view ends on the load-bearing artifact.
+  // A background session finished: say so wherever the user is (the app
+  // shell shows it on the state sub-bar for a few seconds), and — while they
+  // are watching the terminal — append the summary block so the view ends on
+  // the load-bearing artifact.
   es.addEventListener("workspace_async_complete", (e) => {
     let data = {};
     try {
@@ -622,9 +597,16 @@ function startWorkspaceEventListener() {
     } catch {
       return;
     }
-    // FAB completion flash — brief green checkmark regardless of the current
-    // view, then re-evaluate visibility (hides if nothing else is active).
-    flashFabComplete();
+    // A session that was cancelled is no news to whoever cancelled it —
+    // no flash, and the terminal says "cancelled" rather than "failed".
+    if (!data.cancelled) {
+      window.dispatchEvent(
+        new CustomEvent("psycheros:workspace-finished", {
+          detail: { ok: data.ok !== false },
+        }),
+      );
+    }
+    workspaceChanged();
     const termEl = document.getElementById("workspace-terminal");
     if (!termEl) return;
     const myConvId = currentConversationId();
@@ -639,7 +621,11 @@ function startWorkspaceEventListener() {
     block.className = "wt-block wt-summary";
     const label = document.createElement("div");
     label.className = "wt-block-label";
-    label.textContent = data.ok ? "summary" : "failed";
+    label.textContent = data.cancelled
+      ? "cancelled"
+      : data.ok
+      ? "summary"
+      : "failed";
     const text = document.createElement("div");
     text.className = "wt-text";
     text.textContent = data.summary;
@@ -647,7 +633,10 @@ function startWorkspaceEventListener() {
     block.appendChild(text);
     output.appendChild(block);
     output.scrollTop = output.scrollHeight;
-    setTerminalFooter(data.ok ? "complete" : "failed", true);
+    setTerminalFooter(
+      data.cancelled ? "cancelled" : data.ok ? "complete" : "failed",
+      true,
+    );
   });
 }
 
@@ -767,22 +756,49 @@ function setTerminalFooter(text, ended) {
 }
 
 /**
- * Brief green checkmark on the FAB when a workspace completes — the "it
- * finished" signal. After the flash, visibility is re-evaluated by poll, so
- * the FAB hides again if no sessions remain.
+ * How long an approval toast stays: as long as the request does. The
+ * server settles it — approve, deny, or expire after 25 minutes
+ * (approval-queue.ts) — and that event dismisses the toast; this timer is
+ * only the fallback for a missed event. The toast used to vanish after 5
+ * minutes while the request stayed live for 25, so a write approved later
+ * applied with nothing on screen.
  */
-let fabCompleteTimer = null;
-function flashFabComplete() {
-  const fab = document.getElementById("workspace-btn");
-  if (!fab) return;
-  fab.style.display = "flex";
-  fab.classList.add("is-complete");
-  if (fabCompleteTimer) clearTimeout(fabCompleteTimer);
-  fabCompleteTimer = setTimeout(() => {
-    fab.classList.remove("is-complete");
-    // Re-evaluate: hides if nothing is active anymore.
-    refreshWorkspaceStatus();
-  }, 6000);
+const APPROVAL_LIFETIME_MS = 25 * 60 * 1000;
+
+/**
+ * The one place workspace toasts live. Each toast used to pin itself to
+ * the same fixed spot, so a second approval or question landed on top of
+ * the first and hid it. In the stack they arrive in order, each visible.
+ */
+function toastStack() {
+  let stack = document.getElementById("workspace-toast-stack");
+  if (!stack) {
+    stack = document.createElement("div");
+    stack.id = "workspace-toast-stack";
+    stack.className = "workspace-toast-stack";
+    document.body.appendChild(stack);
+  }
+  return stack;
+}
+
+/** Drop the stack once its last toast is gone. */
+function pruneToastStack() {
+  const stack = document.getElementById("workspace-toast-stack");
+  if (stack && stack.children.length === 0) stack.remove();
+}
+
+/** What an approval asks for, in words — its toast and list row share it. */
+function approvalVerb(proposal) {
+  // "custom"-type proposals carry an action (install/export) that reads
+  // better than "modify custom".
+  const action = proposal.changes?.action;
+  return action === "export"
+    ? "export a project"
+    : action === "install"
+    ? "install a plugin"
+    : action === "bind"
+    ? `work in ${proposal.changes?.workdir ?? "a folder"}`
+    : `modify ${proposal.type}`;
 }
 
 function showApprovalToast(proposal) {
@@ -796,17 +812,7 @@ function showApprovalToast(proposal) {
 
   const title = document.createElement("div");
   title.className = "toast-title";
-  // "custom"-type proposals carry an action (install/export) that reads
-  // better than "modify custom".
-  const action = proposal.changes?.action;
-  const verb = action === "export"
-    ? "export a project"
-    : action === "install"
-    ? "install a plugin"
-    : action === "bind"
-    ? `work in ${proposal.changes?.workdir ?? "a folder"}`
-    : `modify ${proposal.type}`;
-  title.textContent = `⚠ request to ${verb}`;
+  title.textContent = `⚠ request to ${approvalVerb(proposal)}`;
   toast.appendChild(title);
 
   const target = document.createElement("div");
@@ -862,10 +868,10 @@ function showApprovalToast(proposal) {
   actions.appendChild(approveBtn);
 
   toast.appendChild(actions);
-  document.body.appendChild(toast);
+  toastStack().appendChild(toast);
 
-  // Auto-dismiss after 5 minutes (matches the queue's expiration timeout).
-  setTimeout(() => dismissApprovalToast(proposal.id), 5 * 60_000);
+  // See APPROVAL_LIFETIME_MS: the server's decision is what dismisses it.
+  setTimeout(() => dismissApprovalToast(proposal.id), APPROVAL_LIFETIME_MS);
 }
 
 function toggleApprovalDetails(toast) {
@@ -895,6 +901,7 @@ async function submitApprovalDecision(approvalId, approve) {
       return;
     }
     dismissApprovalToast(approvalId);
+    workspaceChanged();
   } catch (err) {
     showInlineToastError(toast, `Network error: ${err.message}`);
     console.error("Approval decision network error:", err);
@@ -907,7 +914,10 @@ function dismissApprovalToast(approvalId) {
   );
   if (toast) {
     toast.classList.add("is-resolved");
-    setTimeout(() => toast.remove(), 300);
+    setTimeout(() => {
+      toast.remove();
+      pruneToastStack();
+    }, 300);
   }
 }
 
@@ -947,7 +957,7 @@ function showQueryToast(query) {
   form.appendChild(submitBtn);
 
   toast.appendChild(form);
-  document.body.appendChild(toast);
+  toastStack().appendChild(toast);
 
   input.focus();
 
@@ -964,8 +974,9 @@ function showQueryToast(query) {
   // RUNNING with the OpenCode process blocked on ask_origin_conversation.
   // After 5 min of no engagement, we POST /suspend — the server unblocks
   // the tool call (OpenCode ends its turn) and marks the session suspended.
-  // The `!` badge on the FAB takes over as the recovery path. Any
-  // interaction (focus, typing) resets the timer. No visible countdown.
+  // The sub-bar's "needs input" and the workspace list take over as the
+  // recovery path. Any interaction (focus, typing) resets the timer. No
+  // visible countdown.
   let idleTimer = setTimeout(() => {
     signalSuspendViaApi(query.id);
   }, QUERY_TOAST_IDLE_MS);
@@ -987,9 +998,9 @@ function showQueryToast(query) {
 
 /**
  * POST to the server's /suspend endpoint. The server resolves the blocked
- * tool call and marks the session suspended. Locally dismiss the toast —
- * the `!` badge takes over via updateFabAlert() (query is still pending
- * server-side, so the badge still shows).
+ * tool call and marks the session suspended. Locally dismiss the toast — the
+ * sub-bar's "needs input" and the workspace list take over (the query is
+ * still pending server-side).
  */
 async function signalSuspendViaApi(queryId) {
   try {
@@ -1049,7 +1060,10 @@ function dismissQueryToast(queryId) {
     // Cancel any pending idle timer so it doesn't fire after dismissal.
     if (typeof toast._idleCancel === "function") toast._idleCancel();
     toast.classList.add("is-resolved");
-    setTimeout(() => toast.remove(), 300);
+    setTimeout(() => {
+      toast.remove();
+      pruneToastStack();
+    }, 300);
   }
 }
 
@@ -1182,7 +1196,6 @@ async function toggleWorkspacePin(sessionId, pinned, btn) {
       body: JSON.stringify({ pinned }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    refreshWorkspaceStatus();
 
     // Refresh ONLY the sessions panel — swapping the whole fragment via
     // htmx would reset to the server-rendered General tab. Fetch, parse,
@@ -1235,5 +1248,3 @@ if (globalThis.Psycheros) {
     },
   });
 }
-
-globalThis.refreshWorkspaceStatus = refreshWorkspaceStatus;

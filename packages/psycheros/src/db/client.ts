@@ -22,6 +22,7 @@ import type {
   TurnMetrics,
   UpdatePulseInput,
   WorkspaceBriefing,
+  WorkspaceClarification,
   WorkspaceIsolation,
   WorkspaceMode,
   WorkspaceSession,
@@ -384,6 +385,18 @@ export class DBClient {
         [id],
       );
 
+      // Delete the conversation's avatar look mapping
+      this.db.exec(
+        `DELETE FROM conversation_looks WHERE conversation_id = ?`,
+        [id],
+      );
+
+      // Delete the conversation's scene staging
+      this.db.exec(
+        `DELETE FROM conversation_scenes WHERE conversation_id = ?`,
+        [id],
+      );
+
       // Delete the conversation
       const result = this.db.exec(
         `DELETE FROM conversations WHERE id = ?`,
@@ -439,6 +452,18 @@ export class DBClient {
           [id],
         );
 
+        // Delete the conversation's avatar look mapping
+        this.db.exec(
+          `DELETE FROM conversation_looks WHERE conversation_id = ?`,
+          [id],
+        );
+
+        // Delete the conversation's scene staging
+        this.db.exec(
+          `DELETE FROM conversation_scenes WHERE conversation_id = ?`,
+          [id],
+        );
+
         // Delete the conversation
         const result = this.db.exec(
           `DELETE FROM conversations WHERE id = ?`,
@@ -453,6 +478,161 @@ export class DBClient {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  // ===========================================================================
+  // Conversation look mappings (per-conversation avatar looks)
+  // ============================================================================
+
+  /** The look a conversation wears (null = none; compose uses the default). */
+  getConversationLook(conversationId: string): string | null {
+    const stmt = this.db.prepare(
+      "SELECT look_key FROM conversation_looks WHERE conversation_id = ?",
+    );
+    const row = stmt.get<{ look_key: string }>(conversationId);
+    stmt.finalize();
+    return row?.look_key ?? null;
+  }
+
+  /** All conversation → look mappings (store warm at boot). */
+  listConversationLooks(): Array<{ conversationId: string; lookKey: string }> {
+    const stmt = this.db.prepare(
+      "SELECT conversation_id, look_key FROM conversation_looks",
+    );
+    const rows = stmt.all<{ conversation_id: string; look_key: string }>();
+    stmt.finalize();
+    return rows.map((r) => ({
+      conversationId: r.conversation_id,
+      lookKey: r.look_key,
+    }));
+  }
+
+  /** Set (upsert) a conversation's look. */
+  setConversationLook(conversationId: string, lookKey: string): void {
+    this.db.exec(
+      `INSERT INTO conversation_looks (conversation_id, look_key, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(conversation_id) DO UPDATE SET
+         look_key = excluded.look_key, updated_at = excluded.updated_at`,
+      [conversationId, lookKey, new Date().toISOString()],
+    );
+  }
+
+  /** Clear a conversation's look (falls back to the default). */
+  deleteConversationLook(conversationId: string): void {
+    this.db.exec(
+      `DELETE FROM conversation_looks WHERE conversation_id = ?`,
+      [conversationId],
+    );
+  }
+
+  /** Remove every mapping pointing at a look (a deleted look's rows). */
+  purgeConversationLooksForLook(lookKey: string): void {
+    this.db.exec(
+      `DELETE FROM conversation_looks WHERE look_key = ?`,
+      [lookKey],
+    );
+  }
+
+  // ===========================================================================
+  // Conversation scene mappings (per-conversation stage state)
+  // ============================================================================
+
+  /** The scene (and variation) a conversation is staged with (null = none;
+   * an empty sceneKey = lighting-only). */
+  getConversationScene(
+    conversationId: string,
+  ): {
+    sceneKey: string;
+    variation: string | null;
+    lightingOverride: string | null;
+  } | null {
+    const stmt = this.db.prepare(
+      "SELECT scene_key, variation, lighting_override FROM conversation_scenes WHERE conversation_id = ?",
+    );
+    const stmtRow = stmt.get<
+      {
+        scene_key: string;
+        variation: string | null;
+        lighting_override: string | null;
+      }
+    >(conversationId);
+    stmt.finalize();
+    return stmtRow
+      ? {
+        sceneKey: stmtRow.scene_key,
+        variation: stmtRow.variation ?? null,
+        lightingOverride: stmtRow.lighting_override ?? null,
+      }
+      : null;
+  }
+
+  /** All conversation → stage mappings (store warm at boot). */
+  listConversationScenes(): Array<{
+    conversationId: string;
+    sceneKey: string;
+    variation: string | null;
+    lightingOverride: string | null;
+  }> {
+    const stmt = this.db.prepare(
+      "SELECT conversation_id, scene_key, variation, lighting_override FROM conversation_scenes",
+    );
+    const rows = stmt.all<
+      {
+        conversation_id: string;
+        scene_key: string;
+        variation: string | null;
+        lighting_override: string | null;
+      }
+    >();
+    stmt.finalize();
+    return rows.map((r) => ({
+      conversationId: r.conversation_id,
+      sceneKey: r.scene_key,
+      variation: r.variation ?? null,
+      lightingOverride: r.lighting_override ?? null,
+    }));
+  }
+
+  /** Set (upsert) a conversation's staging (scene + variation + lighting
+   * override; empty sceneKey = lighting-only). */
+  setConversationScene(
+    conversationId: string,
+    sceneKey: string,
+    variation: string | null,
+    lightingOverride: string | null,
+  ): void {
+    this.db.exec(
+      `INSERT INTO conversation_scenes (conversation_id, scene_key, variation, lighting_override, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(conversation_id) DO UPDATE SET
+         scene_key = excluded.scene_key, variation = excluded.variation,
+         lighting_override = excluded.lighting_override,
+         updated_at = excluded.updated_at`,
+      [
+        conversationId,
+        sceneKey,
+        variation,
+        lightingOverride,
+        new Date().toISOString(),
+      ],
+    );
+  }
+
+  /** Clear a conversation's staging (falls back to the default scene). */
+  deleteConversationScene(conversationId: string): void {
+    this.db.exec(
+      `DELETE FROM conversation_scenes WHERE conversation_id = ?`,
+      [conversationId],
+    );
+  }
+
+  /** Remove every mapping pointing at a scene (a deleted scene's rows). */
+  purgeConversationScenesForScene(sceneKey: string): void {
+    this.db.exec(
+      `DELETE FROM conversation_scenes WHERE scene_key = ?`,
+      [sceneKey],
+    );
   }
 
   /**
@@ -528,6 +708,10 @@ export class DBClient {
       ? JSON.stringify(message.toolCalls)
       : null;
 
+    // Dangling-reference drop (see comment inside) — declared here so the
+    // return below sees the sanitized value.
+    let pulseId = message.pulseId ?? null;
+
     // Use transaction to ensure atomicity
     this.db.exec("BEGIN TRANSACTION");
 
@@ -543,6 +727,23 @@ export class DBClient {
         throw new Error(`Conversation not found: ${conversationId}`);
       }
 
+      // A pulse_id whose pulse row is already gone fails the FK at INSERT
+      // time — the schema's ON DELETE SET NULL only covers later parent
+      // deletes, not dangling references on new rows. Hits when an
+      // auto-delete one-shot routes into the Flux host: the queued session
+      // turn persists its user row after the pulse engine already deleted
+      // the pulse. Drop the reference here (pulse_name stays — it renders
+      // in the timeline); the single write choke point can't race the
+      // delete the way per-writer check-then-insert could.
+      if (pulseId !== null) {
+        const pulseStmt = this.db.prepare(
+          "SELECT 1 FROM pulses WHERE id = ?",
+        );
+        const pulseExists = pulseStmt.get(pulseId);
+        pulseStmt.finalize();
+        if (!pulseExists) pulseId = null;
+      }
+
       this.db.exec(
         `INSERT INTO messages
          (id, conversation_id, role, content, reasoning_content, tool_call_id, tool_calls, created_at, pulse_id, pulse_name, is_voice, metadata)
@@ -556,7 +757,7 @@ export class DBClient {
           message.toolCallId ?? null,
           toolCallsJson,
           nowISO,
-          message.pulseId ?? null,
+          pulseId,
           message.pulseName ?? null,
           message.isVoice ? 1 : 0,
           message.metadata ? JSON.stringify(message.metadata) : null,
@@ -583,7 +784,7 @@ export class DBClient {
       toolCallId: message.toolCallId,
       toolCalls: message.toolCalls,
       createdAt: now,
-      pulseId: message.pulseId,
+      pulseId: pulseId ?? undefined,
       pulseName: message.pulseName,
       isVoice: !!message.isVoice,
       metadata: message.metadata,
@@ -894,6 +1095,8 @@ export class DBClient {
    * deleted_at timestamp. Conversation flow is preserved — no gaps in the UI.
    *
    * ChatRAG and consolidation treat tombstoned messages as not-existing.
+   *
+   * Idempotent: a message that is already deleted comes back unchanged.
    */
   softDeleteMessage(
     id: string,
@@ -905,10 +1108,10 @@ export class DBClient {
     this.db.exec("BEGIN TRANSACTION");
     try {
       const selectStmt = this.db.prepare(
-        "SELECT content, metadata FROM messages WHERE id = ?",
+        "SELECT content, metadata, deleted_at FROM messages WHERE id = ?",
       );
       const row = selectStmt.get<
-        { content: string; metadata: string | null }
+        { content: string; metadata: string | null; deleted_at: string | null }
       >(id);
       selectStmt.finalize();
 
@@ -926,6 +1129,15 @@ export class DBClient {
           // corrupt metadata — start fresh
           metadata = {};
         }
+      }
+
+      // THE FIRST ARCHIVE WINS. Re-archiving an already-deleted message
+      // would store the tombstone notice in place of the original — the
+      // content lost for good, one layer deeper each time a delete is
+      // re-applied (a retried, twice-approved write).
+      if (row.deleted_at || metadata.tombstone) {
+        this.db.exec("ROLLBACK");
+        return this.getMessageById(id);
       }
 
       // Archive original content for recovery.
@@ -1047,6 +1259,19 @@ export class DBClient {
     const result = this.db.exec(
       "UPDATE messages SET is_glitched = 1 WHERE id = ?",
       [id],
+    );
+    return result > 0;
+  }
+
+  /**
+   * Replace a message's content without marking it edited or archiving the
+   * old text — for content filled in after the fact (an audio clip whose
+   * understanding was retried). Returns false when the message is gone.
+   */
+  rewriteMessageContent(id: string, content: string): boolean {
+    const result = this.db.exec(
+      "UPDATE messages SET content = ? WHERE id = ?",
+      [content, id],
     );
     return result > 0;
   }
@@ -1454,6 +1679,18 @@ export class DBClient {
   }
 
   /**
+   * Clear all summarized-chat markers for one date — the reroll-daily
+   * reset, so the summarizer's gate reopens and catch-up would retry if
+   * a manual reroll run fails.
+   */
+  clearChatSummarizedForDate(messageDate: string): void {
+    this.db.exec(
+      `DELETE FROM summarized_chats WHERE message_date = ?`,
+      [messageDate],
+    );
+  }
+
+  /**
    * Checks if a chat has already been summarized for a specific date.
    *
    * @param chatId - The chat ID
@@ -1789,6 +2026,7 @@ export class DBClient {
         | "webhook"
         | "filesystem",
       cronExpression: (row.cron_expression as string) ?? null,
+      scheduleTimezone: (row.schedule_timezone as string) ?? null,
       intervalSeconds: (row.interval_seconds as number) ?? null,
       randomIntervalMin: (row.random_interval_min as number) ?? null,
       randomIntervalMax: (row.random_interval_max as number) ?? null,
@@ -1880,11 +2118,11 @@ export class DBClient {
     this.db.exec(
       `INSERT INTO pulses
        (id, name, description, prompt_text, chat_mode, conversation_id, enabled,
-        trigger_type, cron_expression, interval_seconds, random_interval_min,
+        trigger_type, cron_expression, schedule_timezone, interval_seconds, random_interval_min,
         random_interval_max, run_at, inactivity_threshold_seconds, chain_pulse_ids,
         max_chain_depth, source, auto_delete, webhook_token, filesystem_watch_path,
         created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         data.name,
@@ -1895,6 +2133,7 @@ export class DBClient {
         data.enabled !== false ? 1 : 0,
         data.triggerType ?? "cron",
         data.cronExpression ?? null,
+        data.scheduleTimezone ?? null,
         data.intervalSeconds ?? null,
         data.randomIntervalMin ?? null,
         data.randomIntervalMax ?? null,
@@ -1949,6 +2188,7 @@ export class DBClient {
       ],
       ["trigger_type", data.triggerType],
       ["cron_expression", data.cronExpression],
+      ["schedule_timezone", data.scheduleTimezone],
       ["interval_seconds", data.intervalSeconds],
       ["random_interval_min", data.randomIntervalMin],
       ["random_interval_max", data.randomIntervalMax],
@@ -1996,6 +2236,18 @@ export class DBClient {
   deletePulse(id: string): boolean {
     const result = this.db.exec("DELETE FROM pulses WHERE id = ?", [id]);
     return result > 0;
+  }
+
+  /**
+   * Re-point timezone-aware pulses (schedule_timezone set) at a new zone.
+   * Their stored crons are local wall-clock and follow the household's
+   * timezone setting; legacy UTC-cron pulses (NULL) stay untouched.
+   */
+  updatePulseScheduleTimezones(timezone: string): void {
+    this.db.exec(
+      "UPDATE pulses SET schedule_timezone = ? WHERE schedule_timezone IS NOT NULL",
+      [timezone],
+    );
   }
 
   // ===========================================================================
@@ -2513,6 +2765,31 @@ export class DBClient {
   }
 
   /**
+   * Record a follow-up question asked of a finished session and its answer,
+   * after any already recorded. The session's own output (`summary_text`) is
+   * left as it is. Returns the number of stored clarifications, 0 if the
+   * session doesn't exist.
+   */
+  appendWorkspaceClarification(
+    id: string,
+    entry: { question: string; answer: string },
+  ): number {
+    const row = this.db
+      .prepare(
+        "SELECT clarifications_json FROM workspace_sessions WHERE id = ?",
+      )
+      .get(id) as { clarifications_json: string | null } | undefined;
+    if (!row) return 0;
+    const stored = DBClient.parseClarifications(row.clarifications_json) ?? [];
+    stored.push({ ...entry, createdAt: new Date().toISOString() });
+    this.db.exec(
+      "UPDATE workspace_sessions SET clarifications_json = ?, last_activity_at = ? WHERE id = ?",
+      [JSON.stringify(stored), new Date().toISOString(), id],
+    );
+    return stored.length;
+  }
+
+  /**
    * Mark that the entity has signaled end-of-session via the workspace
    * end_session action. Engaged-runner polls `session.endRequested` after
    * each entity turn to decide whether to exit the loop (per plan §13a —
@@ -2596,7 +2873,22 @@ export class DBClient {
       endRequested: Boolean(row.end_requested),
       pinned: Boolean(row.pinned),
       workdir: (row.workdir as string | null) ?? undefined,
+      clarifications: DBClient.parseClarifications(row.clarifications_json),
     };
+  }
+
+  private static parseClarifications(
+    value: unknown,
+  ): WorkspaceClarification[] | undefined {
+    if (typeof value !== "string" || !value) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed)
+        ? parsed as WorkspaceClarification[]
+        : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // ===========================================================================

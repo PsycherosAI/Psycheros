@@ -69,7 +69,7 @@ git clone https://github.com/PsycherosAI/Psycheros.git
 cd Psycheros
 ```
 
-The repository is a **Deno workspace** — five packages that share dependencies.
+The repository is a **Deno workspace** — seven packages that share dependencies.
 Keep the directory structure intact: Psycheros automatically starts
 `entity-core` (the canonical-self MCP server) as a child process, and it expects
 `entity-core` to live at `../entity-core` relative to the Psycheros package.

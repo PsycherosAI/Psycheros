@@ -25,3 +25,6 @@ export {
   VAULT_DEFAULT_MAX_TOKENS,
   VAULT_MIME_TYPES,
 } from "./types.ts";
+
+export { loadVaultSettings, saveVaultSettings } from "./settings.ts";
+export type { VaultSettings } from "./settings.ts";

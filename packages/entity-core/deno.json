@@ -1,6 +1,6 @@
 {
   "name": "@entity/core",
-  "version": "0.7.1",
+  "version": "1.0.0",
   "exports": "./src/mod.ts",
   "imports": {
     "zod": "npm:zod@^3"

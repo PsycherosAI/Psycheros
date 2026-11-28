@@ -697,6 +697,11 @@ export class MCPClient {
     return this.client !== null;
   }
 
+  /** The instance this client writes to entity-core as — the suffix of its daily memory files. */
+  get instanceId(): string {
+    return this.config.instanceId;
+  }
+
   /**
    * Check if entity-core is alive (responding to pings).
    * Falls back to transport check if no ping has been sent yet.
@@ -1633,45 +1638,59 @@ export class MCPClient {
 
   /**
    * Read a single memory entry via MCP.
-   * Falls back to local file if MCP is not connected.
+   *
+   * Null means entity-core answered that there is none — and so does a call
+   * that could not be completed (logged). A caller that acts on "missing"
+   * uses `readMemoryOrThrow`.
+   *
+   * `instanceId` reads that instance's own daily file. Without it a date
+   * with one file per instance answers with whichever is found first.
    */
   async readMemory(
     granularity: Granularity,
     date: string,
     slug?: string,
+    instanceId?: string,
   ): Promise<MemoryEntry | null> {
-    if (this.client) {
-      try {
-        const result = await this.callToolWithTimeout("memory_read", {
-          granularity,
-          date,
-          ...(slug ? { slug } : {}),
-        });
+    if (!this.client) return null;
+    try {
+      return await this.readMemoryOrThrow(granularity, date, slug, instanceId);
+    } catch (error) {
+      console.error(
+        "[MCP] memory_read failed:",
+        error instanceof Error ? error.message : String(error),
+      );
+      return null;
+    }
+  }
 
-        const r = result as Record<string, unknown>;
-        if (r.isError) {
-          const errorText = extractTextContent(result) || "Unknown MCP error";
-          console.error("[MCP] memory_read error:", errorText);
-          return null;
-        }
+  /**
+   * `readMemory` for a caller that deletes on "missing": null only when
+   * entity-core answered that there is none. Not connected, a tool error and
+   * a timeout all reject.
+   */
+  async readMemoryOrThrow(
+    granularity: Granularity,
+    date: string,
+    slug?: string,
+    instanceId?: string,
+  ): Promise<MemoryEntry | null> {
+    const result = await this.callToolWithTimeout("memory_read", {
+      granularity,
+      date,
+      ...(slug ? { slug } : {}),
+      ...(instanceId ? { instanceId } : {}),
+    });
 
-        const textContent = extractTextContent(result);
-        if (textContent) {
-          const response = JSON.parse(textContent);
-          if (response.success && response.memory) {
-            return response.memory;
-          }
-        }
-        return null;
-      } catch (error) {
-        console.error(
-          "[MCP] memory_read failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
+    const r = result as Record<string, unknown>;
+    if (r.isError) {
+      throw new Error(extractTextContent(result) || "Unknown MCP error");
     }
 
-    return null;
+    const textContent = extractTextContent(result);
+    if (!textContent) return null;
+    const response = JSON.parse(textContent);
+    return response.success && response.memory ? response.memory : null;
   }
 
   /**
@@ -1868,6 +1887,7 @@ export class MCPClient {
     granularity: Granularity,
     date: string,
     slug?: string,
+    instanceId?: string,
   ): Promise<boolean> {
     if (!this.client) {
       console.error("[MCP] Not connected, cannot delete memory");
@@ -1879,6 +1899,9 @@ export class MCPClient {
         granularity,
         date,
         ...(slug ? { slug } : {}),
+        // A daily memory is filed under its instance; without this the
+        // lookup is the bare date, which no instance's daily file is named.
+        ...(instanceId ? { instanceId } : {}),
       });
 
       const textContent = extractTextContent(result);
@@ -1891,6 +1914,45 @@ export class MCPClient {
     } catch (error) {
       console.error("[MCP] Memory delete failed:", error);
       return false;
+    }
+  }
+
+  /**
+   * Re-run entity-core's consolidation for one weekly/monthly/yearly
+   * period. Regenerates from the shorter-period memories that exist NOW
+   * — so a rerolled daily flows into the fresh weekly. Entity-core
+   * refuses periods that already exist; delete first (deleteMemory) to
+   * turn this into a reroll.
+   */
+  async consolidateMemory(
+    granularity: "weekly" | "monthly" | "yearly",
+    targetDate: string,
+  ): Promise<{ success: boolean; message: string }> {
+    if (!this.client) {
+      return { success: false, message: "MCP not connected" };
+    }
+    try {
+      const result = await this.callToolWithTimeout("memory_consolidate", {
+        granularity,
+        targetDate,
+      });
+      const textContent = extractTextContent(result);
+      if (textContent) {
+        const response = JSON.parse(textContent) as {
+          success?: boolean;
+          message?: string;
+        };
+        return {
+          success: !!response.success,
+          message: response.message ?? "",
+        };
+      }
+      return { success: false, message: "Empty response from entity-core" };
+    } catch (error) {
+      return {
+        success: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 

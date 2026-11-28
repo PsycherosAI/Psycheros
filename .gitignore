@@ -2,6 +2,15 @@
 # Runtime data — never commit user/entity data
 # ============================================
 
+# sqlite-vec extension extracted at daemon boot when run from the
+# workspace root (packages/*/lib/ variants covered below)
+/lib/
+
+# Decoupled full-image library (runtime data; thumbs live in .psycheros)
+image-library/
+# …the source folder shares the data folder's name
+!packages/psycheros/src/image-library/
+
 # Python
 __pycache__/
 *.pyc

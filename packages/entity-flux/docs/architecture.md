@@ -45,7 +45,7 @@ signal → [perception layer] → perception
   compaction. The synthetic Sensory Organ simulates a camera-presence stream:
   mostly mundane chore observations with rare high-attention spikes. Also
   classifies the Ego model's own response text for emotional content (mood-from-
-  expression) — reading the entity's body language from what it said, feeding
+  expression) — reading the entity's body language from what they said, feeding
   modifiers back to the Mood Organ. PoC uses the worker LLM; to be replaced by a
   frozen specialist classifier.
 - **Cognition layer** — the existing Ego-model `EntityTurn`, escalated to only
@@ -54,8 +54,8 @@ signal → [perception layer] → perception
     message, full RAG, normal request-response.
   - **Ego wake** (`triggerEgoWake`) — self-initiated (escalation). EntityTurn in
     self-initiated mode: full RAG, no user message persisted, `contextQuery`
-    (the escalated observation) drives RAG retrieval. The entity speaks from its
-    own awareness.
+    (the escalated observation) drives RAG retrieval. The entity speaks from
+    their own awareness.
 
 Both the small and Ego models come from **one LLM profile**
 (`FluxSettings.profileId`, default = active). The profile's main model is the
@@ -248,8 +248,8 @@ shared embedding space. The query vector combines two inputs:
   mood state itself. When a lonely observation pushed connection down 30 seconds
   ago, E_mood points toward that observation's region of embedding space. When
   mood recovers, E_mood fades to zero. No anchor phrases, no mood-to-text
-  translation — the entity's lived experience defines what its mood means in the
-  space where memories live.
+  translation — the entity's lived experience defines what their mood means in
+  the space where memories live.
 - **E_activity** — the embedding of the most salient recent observation (what's
   on the entity's mind right now).
 

@@ -35,6 +35,11 @@ export interface PluginManifest {
     scripts?: string[];
     styles?: string[];
   };
+  /** Avatar source ids this plugin owns (its browser script registers a
+   * renderer for each id via window.PsycherosAvatar.registerSource).
+   * Avatar looks with a declared source render the plugin's
+   * `lookFragment` in their edit view and list the id in look creation. */
+  avatarSources?: string[];
   promptHookDefaults?: {
     timeoutMs?: number;
     maxChars?: number;
@@ -505,6 +510,19 @@ export function validatePluginManifest(
     if (!Array.isArray(value)) throw new Error("browser paths must be arrays");
     return value.map((path) => `./${validatePluginRelativePath(String(path))}`);
   };
+  const validateAvatarSources = (value: unknown): string[] | undefined => {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) {
+      throw new Error("avatarSources must be an array of source ids");
+    }
+    return value.map((id) => {
+      const s = String(id);
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(s)) {
+        throw new Error(`avatarSources id must be a lowercase slug: ${s}`);
+      }
+      return s;
+    });
+  };
   const validatePositiveNumber = (
     value: unknown,
     field: string,
@@ -542,6 +560,7 @@ export function validatePluginManifest(
         styles: validatePathArray(browser.styles),
       }
       : undefined,
+    avatarSources: validateAvatarSources(input.avatarSources),
     promptHookDefaults: promptDefaults
       ? {
         timeoutMs: validatePositiveNumber(

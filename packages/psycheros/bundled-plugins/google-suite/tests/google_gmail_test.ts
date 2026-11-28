@@ -46,6 +46,8 @@ Deno.test("google_gmail parameters include action enum + per-action fields", () 
     "send",
     "modify",
     "list_labels",
+    "batch_modify",
+    "batch_delete",
   ]);
   assertEquals(params.properties.query?.type, "string");
   assertEquals(params.properties.message_id?.type, "string");

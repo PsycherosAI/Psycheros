@@ -67,6 +67,14 @@ export interface LLMConnectionProfile {
   /** Whether chain-of-thought reasoning is enabled */
   thinkingEnabled: boolean;
   /**
+   * Reasoning effort level for providers that support it (Z.ai GLM 4.6+:
+   * low/high/max; OpenAI o-series & GPT-5: low/medium/high; OpenRouter:
+   * any of those via its normalized reasoning.effort). Absent/"" = the
+   * provider's default. Only sent when the model accepts the exact value;
+   * otherwise dropped at request build.
+   */
+  reasoningEffort?: string;
+  /**
    * Whether I carry my reasoning_content back to the next inference call
    * within one entity turn (between tool-call iterations). `"auto"` resolves
    * per provider using the preset's supportsPersistentReasoning flag;
@@ -88,9 +96,21 @@ export interface LLMConnectionProfile {
    * When on, uploaded images ride the turn as native content parts
    * (transient pixels, persisted markers); when off, the
    * captioner/marker fallback. AUTHORITATIVE everywhere, including
-   * Discord. Currently IMAGES ONLY — audio and video are not routed.
+   * Discord. This is the IMAGES toggle (the name predates per-kind
+   * toggles); `acceptsAudio` follows the per-kind naming.
    */
   multimodal: boolean;
+  /**
+   * The model takes audio itself: an audio clip or an uploaded file is
+   * understood by this model in one pass before the turn. Off by default;
+   * the audio-source fallback on the Audio settings page applies when off.
+   */
+  acceptsAudio: boolean;
+  /**
+   * When on, the sampling settings above are not sent — the model uses
+   * its own defaults. For models that reject them. Off by default.
+   */
+  useDefaultSampling: boolean;
 }
 
 /**
@@ -258,6 +278,8 @@ export function createDefaultProfile(): LLMConnectionProfile {
       persistentReasoningIntraTurn: "auto",
       persistentReasoningInterTurns: 0,
       multimodal: false,
+      acceptsAudio: false,
+      useDefaultSampling: false,
     };
   }
 
@@ -281,5 +303,7 @@ export function createDefaultProfile(): LLMConnectionProfile {
     persistentReasoningIntraTurn: "auto",
     persistentReasoningInterTurns: 0,
     multimodal: false,
+    acceptsAudio: false,
+    useDefaultSampling: false,
   };
 }

@@ -203,6 +203,8 @@ function migrateLegacySettings(
     persistentReasoningIntraTurn: "auto",
     persistentReasoningInterTurns: 0,
     multimodal: false,
+    acceptsAudio: false,
+    useDefaultSampling: false,
   };
 
   console.log(
@@ -270,6 +272,12 @@ export async function loadProfileSettings(
         }
         if (profile.multimodal === undefined) {
           profile.multimodal = false;
+        }
+        if (profile.acceptsAudio === undefined) {
+          profile.acceptsAudio = false;
+        }
+        if (profile.useDefaultSampling === undefined) {
+          profile.useDefaultSampling = false;
         }
       }
       return settings;

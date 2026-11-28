@@ -448,6 +448,88 @@ export class ConversationRAG {
     }
   }
 
+  /** The backfill under way, joined by a second caller while it runs. */
+  private missingRun: Promise<{ indexed: number; failed: number }> | null =
+    null;
+
+  /**
+   * Index the stored messages that have no embedding. An import clears this
+   * table and nothing else rebuilt it, so restored history was invisible to
+   * chat search until now; the same pass heals an install whose older
+   * messages were never indexed. Only what the chat loop indexes is taken:
+   * user and assistant messages of ordinary conversations (web or import),
+   * not deleted ones, not workspace scratchpads, not Discord channels.
+   *
+   * @param options.onProgress - called after each batch with the running count
+   * @param options.signal - stops between batches when aborted
+   * @returns How many were indexed and how many failed; a call while a pass
+   *   is running joins it
+   */
+  indexMissing(
+    options: { onProgress?: (indexed: number) => void; signal?: AbortSignal } =
+      {},
+  ): Promise<{ indexed: number; failed: number }> {
+    if (this.missingRun) return this.missingRun;
+    this.missingRun = (async () => {
+      const result = { indexed: 0, failed: 0 };
+      const batchSize = 100;
+      try {
+        while (!options.signal?.aborted) {
+          const stmt = this.db.prepare(
+            `SELECT m.id, m.conversation_id, m.role, m.content
+               FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               LEFT JOIN message_embeddings e ON e.message_id = m.id
+              WHERE e.message_id IS NULL
+                AND m.deleted_at IS NULL
+                AND m.role IN ('user', 'assistant')
+                AND length(m.content) >= 10
+                AND (c.source_type IS NULL OR c.source_type IN ('web', 'import'))
+              ORDER BY m.created_at
+              LIMIT ?`,
+          );
+          let rows: {
+            id: string;
+            conversation_id: string;
+            role: "user" | "assistant";
+            content: string;
+          }[] = [];
+          try {
+            rows = stmt.all(batchSize);
+          } finally {
+            stmt.finalize();
+          }
+          if (rows.length === 0) break;
+          // Each indexed row leaves the query, so the next batch is the top
+          // of the same query again. A message that fails to embed stays in
+          // it, so a batch that indexed nothing ends the pass.
+          let progressed = false;
+          for (const row of rows) {
+            if (
+              await this.indexMessage(
+                row.id,
+                row.conversation_id,
+                row.role,
+                row.content,
+              )
+            ) {
+              result.indexed++;
+              progressed = true;
+            } else {
+              result.failed++;
+            }
+          }
+          options.onProgress?.(result.indexed);
+          if (!progressed || rows.length < batchSize) break;
+        }
+      } finally {
+        this.missingRun = null;
+      }
+      return result;
+    })();
+    return this.missingRun;
+  }
+
   /**
    * Remove a message's embedding.
    *

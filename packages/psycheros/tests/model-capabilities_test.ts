@@ -6,6 +6,7 @@ import { assert, assertEquals, assertFalse } from "@std/assert";
 import {
   detectModelCapabilities,
   filterSamplingParams,
+  supportsReasoningEffortParam,
   supportsVision,
 } from "../src/llm/model-capabilities.ts";
 
@@ -446,4 +447,74 @@ Deno.test("supportsVision: vision-splitting rules keep the family unchanged", ()
   assertEquals(detectModelCapabilities("llama-4-maverick").family, "llama");
   assertEquals(detectModelCapabilities("pixtral-12b").family, "mistral");
   assertEquals(detectModelCapabilities("kimi-vl-a3b").family, "kimi");
+});
+
+// =============================================================================
+// Reasoning effort
+// =============================================================================
+
+Deno.test("supportsReasoningEffortParam: verified families", () => {
+  const supported = [
+    "glm-4.6",
+    "glm-4.7",
+    "glm-5",
+    "glm-5.3",
+    "z-ai/glm-5.2",
+    "o3-mini",
+    "openai/o1-preview",
+    "gpt-5-turbo",
+    "openai/gpt-5.5",
+    "deepseek-flash",
+    "deepseek-v4-pro",
+    "deepseek-chat",
+    "kimi-k2-thinking",
+    "kimi-k3",
+    "kimi-k3.1-pro",
+    "kimi-latest",
+    "grok-3-mini",
+    "grok-4-fast",
+    "grok-4.5",
+    "x-ai/grok-4.7",
+  ];
+  for (const model of supported) {
+    assert(
+      supportsReasoningEffortParam(model),
+      `expected effort support: ${model}`,
+    );
+  }
+});
+
+Deno.test("supportsReasoningEffortParam: known families without the param drop effort", () => {
+  const unsupported = [
+    "glm-4.5",
+    "glm-4.5-air",
+    "GLM-4.5-Air",
+    "glm-4-plus",
+    "deepseek-r1", // R1-era reasoner names predate the param
+    "moonshot-v1-8k", // old moonshot models
+    "gpt-4o", // stale-value footgun: effort set, model switched
+    "llama-3.1-405b",
+    "claude-sonnet-4-20250514",
+    "qwen-max",
+    "mistral-large-latest",
+  ];
+  for (const model of unsupported) {
+    assertFalse(
+      supportsReasoningEffortParam(model),
+      `expected no effort support: ${model}`,
+    );
+  }
+});
+
+Deno.test("supportsReasoningEffortParam: unknown models are permissive", () => {
+  assert(supportsReasoningEffortParam("my-custom-finetune-v2"));
+  assert(supportsReasoningEffortParam("some-internal-model"));
+});
+
+Deno.test("supportsReasoningEffortParam: effort rules preserve vision detection", () => {
+  assert(supportsVision("glm-4.6v"));
+  assertFalse(supportsVision("glm-4.6"));
+  assert(supportsVision("grok-4-fast"));
+  assertEquals(detectModelCapabilities("glm-5.3").family, "glm");
+  assertEquals(detectModelCapabilities("grok-4.5").family, "grok");
 });

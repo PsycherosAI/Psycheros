@@ -181,8 +181,8 @@ Goal: exercise all four Calendar tools + today_schedule hook.
   - In chat, ask: "Cancel tomorrow's Sync meeting"
   - **Verify:** Entity calls `delete_calendar_event`
   - **Verify:** Event disappears from Google Calendar
-  - **Verify:** Entity doesn't blindly delete — it should ideally confirm before
-    destructive actions
+  - **Verify:** Entity doesn't blindly delete — they should ideally confirm
+    before destructive actions
 
 ---
 
@@ -308,7 +308,7 @@ These are NOT bugs — they're documented limitations:
 - **Files >5 MB** return metadata only — content is omitted to avoid blowing
   entity context.
 
-- **`drive.file` empty initially** — the entity creates its first file via
+- **`drive.file` empty initially** — the entity creates their first file via
   `create_drive_file`, then list_drive_files will return it.
 
 - **Drive update with both metadata + content** makes two PATCH calls (Drive

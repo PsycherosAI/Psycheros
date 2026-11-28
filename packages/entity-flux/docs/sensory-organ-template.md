@@ -249,12 +249,11 @@ ready.
 - **Sensory Organ-directive source** — how does a Sensory Organ-specific
   directive get set? File, tool, UI? TBD. The `getDirective` slot exists; what
   backs it is unset.
-- **`pay_attention` reaching Sensory Organs** — the `pay_attention` tool
-  currently affects only the promotion filter (up-chain relevance weighting).
-  Extending its focus-override to also reach Sensory Organs — same injection
-  shape as other Flux-injected capabilities — is a small follow-up that would
-  make temporary attentional sets ("watch for my friend's car for the next half
-  hour") bias Sensory Organ processing, not just promotion.
+- **Sensory Organ directives from `focus`** — the mindfulness tool's `focus`
+  reaches Sensory Organs that declare `takesDirectives`
+  (`FluxManager.routeAttention()` → `receiveDirective()`), on top of the
+  promotion filter's weighting, so temporary attentional sets ("watch for my
+  friend's car for the next half hour") bias Sensory Organ processing too.
 - **Multi-Sensory Organ coordination** — Flux has no sideways Sensory
   Organ-to-Sensory Organ channel today. If two Sensory Organs ever need to
   coordinate (e.g., two vision systems handing off a tracked target), route the

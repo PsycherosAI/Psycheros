@@ -175,6 +175,14 @@ export class DiscordGatewayClient {
   private resumeUrl: string | null = null;
   private sequence: number | null = null;
   private reconnectAttempts = 0;
+  /** Repeated-identical-failure escalation: same close code this many
+   *  times in a row raises the backoff ceiling (observed in production:
+   *  105 consecutive reconnects hammering the gateway for ~an hour on a
+   *  sustained 4000 loop). Never refuses — see scheduleReconnect. */
+  private lastCloseCode: number | null = null;
+  private consecutiveCloseCodes = 0;
+  private static readonly CONSECUTIVE_CLOSE_THRESHOLD = 5;
+  private static readonly ESCALATED_BACKOFF_MS = 300_000;
   /**
    * Pending reconnect setTimeout handle. Tracked so the watchdog can detect
    * "a reconnect is already scheduled" and so disconnect() can cancel it.
@@ -281,6 +289,20 @@ export class DiscordGatewayClient {
         console.log(
           `[Discord] WebSocket closed: code=${event.code}, reason=${event.reason}`,
         );
+        if (event.code === this.lastCloseCode) {
+          this.consecutiveCloseCodes++;
+        } else {
+          this.lastCloseCode = event.code;
+          this.consecutiveCloseCodes = 1;
+        }
+        if (
+          this.consecutiveCloseCodes >=
+            DiscordGatewayClient.CONSECUTIVE_CLOSE_THRESHOLD
+        ) {
+          console.warn(
+            `[Discord] Close code ${event.code} received ${this.consecutiveCloseCodes} times consecutively — escalating backoff`,
+          );
+        }
         this.cleanupHeartbeat();
         if (this.skipNextClose) {
           this.skipNextClose = false;
@@ -415,6 +437,8 @@ export class DiscordGatewayClient {
             this.botUserId = ready.user.id;
             this.botUsername = ready.user.username;
             this.reconnectAttempts = 0;
+            this.lastCloseCode = null;
+            this.consecutiveCloseCodes = 0;
             console.log(
               `[Discord] Ready: logged in as ${ready.user.username} (${ready.user.id})`,
             );
@@ -423,6 +447,8 @@ export class DiscordGatewayClient {
             break;
           }
           case "RESUMED":
+            this.lastCloseCode = null;
+            this.consecutiveCloseCodes = 0;
             console.log("[Discord] Session resumed");
             readyResolve?.();
             break;
@@ -477,6 +503,12 @@ export class DiscordGatewayClient {
 
   private startHeartbeat(intervalMs: number): void {
     this.cleanupHeartbeat();
+    // Fresh socket: reset the ack flag. A heartbeat left in flight when the
+    // previous socket died leaves lastHeartbeatAcked === false; carrying it
+    // into the new socket makes the first tick declare "not ACKed" before
+    // any heartbeat is even sent — Discord reaps the mute session ~40s later
+    // and the resume loop never self-heals (2026-11-13 flap incident).
+    this.lastHeartbeatAcked = true;
     // Discord recommends a small random jitter
     const jittered = intervalMs * (0.9 + Math.random() * 0.2);
 
@@ -599,9 +631,14 @@ export class DiscordGatewayClient {
     // the old 10-attempt window would leave the entity dark forever. The
     // watchdog also relies on this never refusing — any swallowed close
     // gets retried within watchdogIntervalMs.
+    const escalated = this.consecutiveCloseCodes >=
+      DiscordGatewayClient.CONSECUTIVE_CLOSE_THRESHOLD;
+    const maxDelay = escalated
+      ? DiscordGatewayClient.ESCALATED_BACKOFF_MS
+      : 30000;
     const delay = Math.min(
       1000 * Math.pow(2, this.reconnectAttempts) + Math.random() * 1000,
-      30000,
+      maxDelay,
     );
     this.reconnectAttempts++;
     console.log(

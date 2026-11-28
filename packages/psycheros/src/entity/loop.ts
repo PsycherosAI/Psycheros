@@ -73,12 +73,18 @@ import {
   loadSkill,
 } from "../skills/mod.ts";
 import { applyContextBudget, type BudgetResult } from "./token-budget.ts";
+import { buildWardrobeIndex } from "../tools/avatar.ts";
+import { buildSceneIndex } from "../tools/scene.ts";
+import { withSnapshotOption } from "../tools/generate-image.ts";
+import { snapshotAdvertised } from "../tools/snapshot.ts";
 import { buildGraphContext, formatChatHistoryForContext } from "../rag/mod.ts";
 import { generateUIUpdates } from "../server/ui-updates.ts";
+import { notifyEntityTurn } from "../notifications/mod.ts";
 import { acquireLock } from "../utils/conversation-lock.ts";
 import { createCollector, finalize, setFinishReason } from "../metrics/mod.ts";
 import type { PluginManager } from "../plugins/mod.ts";
 import type { FluxManager } from "../../../entity-flux/src/mod.ts";
+import { clearDeliberateMood, noteEntityMood } from "../avatar/mod.ts";
 
 /**
  * Escape special XML characters in a string.
@@ -125,6 +131,10 @@ export interface ProcessOptions {
    *  Set automatically for Pulse turns so automated messages
    *  don't consume sticky duration earned by real user conversation. */
   skipStickyDecrement?: boolean;
+  /** When true, the turn's input text is not the user's own words (Pulse
+   *  prompt, engaged-workspace relay) — lorebook trigger scanning skips it so
+   *  entries fire only on what the user actually said. */
+  skipTriggerScan?: boolean;
   /** Source type for this turn */
   sourceType?: "web" | "discord" | "pulse";
   /** Discord channel metadata (when sourceType is "discord") */
@@ -218,6 +228,8 @@ export interface EntityConfig {
   homeSettings?: HomeSettings;
   /** Optional image generation settings */
   imageGenSettings?: ImageGenSettings;
+  /** Optional voice settings — `audio_clip` speaks through them */
+  voiceSettings?: import("../llm/voice-settings.ts").VoiceSettings;
   /** Optional Lovense device control settings */
   lovenseSettings?: import("../llm/lovense-settings.ts").LovenseSettings;
   /** Optional Buttplug device control settings */
@@ -226,6 +238,12 @@ export interface EntityConfig {
   bleSettings?: import("../llm/ble-settings.ts").BLESettings;
   /** Device status cache for connected devices SA signal */
   deviceStatusCache?: import("../server/device-cache.ts").DeviceStatusCache;
+  /** Builds the `<avatar>` SA stanza for a conversation (undefined when
+   * the avatar system is disabled) — server-wired to the avatar store. */
+  buildAvatarStanza?: (conversationId: string) => string | undefined;
+  /** Builds the `<scene>` SA stanza for a conversation (undefined when
+   * nothing is staged) — server-wired to the stage store. */
+  buildSceneStanza?: (conversationId: string) => string | undefined;
   /** Model context window size in tokens (from active LLM profile) */
   contextLength?: number;
   /** Context placement style from the LLM profile: "regular" (dynamic
@@ -253,8 +271,8 @@ export interface EntityConfig {
   pluginManager?: PluginManager;
   /**
    * Optional entity-flux nervous-system manager. Feeds the tool-execution
-   * context (the modulation tools — pay_attention, mindfulness,
-   * tune_attention — read it at execution time). NEVER touches the
+   * context (the modulation tool `mindfulness` reads it at execution
+   * time). NEVER touches the
    * situational-awareness block: flux state reaches conversations only
    * through the Flux session's briefings, never SA (SA injection would
    * leak the undercurrent into every classic conversation while flux
@@ -262,13 +280,13 @@ export interface EntityConfig {
    */
   fluxManager?: FluxManager;
   /**
-   * One-line MODE flag for classic turns: when
-   * flux is enabled in settings, the entity is told whether its
-   * subconscious is active, paused, or off RIGHT NOW — so it cannot
-   * hallucinate a running nervous system from memory when the State is
-   * off ("Entity Flux is off, I operate on standard turns…"). This is a
-   * mode descriptor, not flux content — the SA-content rule stands.
-   * Undefined when flux is disabled (baseline Psycheros: no block).
+   * The Flux block of a standard turn — a whole <flux_state> element, never
+   * bare text (flux/mode-note.ts builds it). Off in every conversation but
+   * the one hosting Flux, so the entity cannot hallucinate a subconscious
+   * where none runs ("Flux is off in this conversation — I operate on
+   * standard turns…"). This is a state descriptor, not flux content — the
+   * SA-content rule stands. Undefined when flux is disabled (baseline
+   * Psycheros: no block).
    */
   /** Static text or a live getter (flux state changes after config
    *  construction — the server reads it at turn time). */
@@ -306,7 +324,14 @@ export type EntityYield =
   }
   | { type: "metrics"; metrics: TurnMetrics }
   | { type: "context"; context: LLMContextSnapshot }
-  | { type: "message_id"; role: "user" | "assistant"; id: string }
+  | {
+    /** `content` rides along for an audio attachment only: the route
+     * renders it so the bubble on screen shows what was heard. */
+    type: "message_id";
+    role: "user" | "assistant";
+    id: string;
+    content?: string;
+  }
   | {
     type: "image_generated";
     imagePath: string;
@@ -488,13 +513,17 @@ export class EntityTurn {
         const historyForLorebook = history.map((msg) => ({
           role: msg.role,
           content: msg.content,
+          fromUser: msg.role === "user" && !msg.pulseId,
         }));
 
         const result = this.config.lorebookManager.evaluate(
           ragQuery,
           historyForLorebook,
           conversationId,
-          { skipStickyDecrement: options?.skipStickyDecrement },
+          {
+            inputFromUser: !options?.skipTriggerScan,
+            skipStickyDecrement: options?.skipStickyDecrement,
+          },
         );
 
         if (result.context) {
@@ -572,6 +601,9 @@ export class EntityTurn {
     // Search vault for relevant documents if manager is available
     let vaultContent: string | undefined;
     if (this.config.vaultManager) {
+      // Obsidian mode: adopt external vault edits so RAG sees them (no-op
+      // when off / throttled).
+      await this.config.vaultManager.reconcile().catch(() => {});
       console.debug("[Vault] Searching for:", ragQuery.substring(0, 50));
       try {
         const vaultResults = await this.config.vaultManager.search(
@@ -610,6 +642,8 @@ export class EntityTurn {
       lovenseSettings: this.config.lovenseSettings,
       buttplugSettings: this.config.buttplugSettings,
       bleSettings: this.config.bleSettings,
+      avatarStanza: this.config.buildAvatarStanza?.(conversation.id),
+      sceneStanza: this.config.buildSceneStanza?.(conversation.id),
     });
 
     // Build Discord channel context block
@@ -742,9 +776,7 @@ Discord interaction:
       const fluxNote = typeof this.config.fluxModeNote === "function"
         ? this.config.fluxModeNote()
         : this.config.fluxModeNote;
-      if (fluxNote) {
-        modeParts.push(`<flux_mode>${fluxNote}</flux_mode>`);
-      }
+      if (fluxNote) modeParts.push(fluxNote);
       if (options?.systemPromptSuffix) {
         modeParts.push(options.systemPromptSuffix);
       }
@@ -799,6 +831,9 @@ Discord interaction:
         // Note: This must succeed before we proceed, as it's the foundation of the turn
         // Store the message ID for chat RAG indexing
         try {
+          // A new turn begins: the previous turn's deliberate avatar
+          // emote stops suppressing mood inference.
+          clearDeliberateMood(conversationId);
           // Generate ID upfront so we can use it for chat RAG indexing
           userMessageId = crypto.randomUUID();
           this.db.addMessage(conversationId, {
@@ -810,7 +845,14 @@ Discord interaction:
           }, userMessageId);
 
           // Yield user message ID so the frontend can attach edit capability
-          yield { type: "message_id", role: "user", id: userMessageId };
+          yield {
+            type: "message_id",
+            role: "user",
+            id: userMessageId,
+            content: displayContent.startsWith("[USER_AUDIO:")
+              ? displayContent
+              : undefined,
+          };
 
           // Index the user message for chat RAG (non-blocking, non-fatal)
           // Skip for Discord and other non-web source turns, and for
@@ -865,25 +907,58 @@ Discord interaction:
         : this.tools().getDefinitions({
           conversationId,
           db: this.db,
+          // visibleIn predicates may need the turn config (the scene tool
+          // checks configured image generators).
+          config: this.config,
         });
       // Append the skills index to the skill tool's description so the
       // catalog loads with the tools array, where the model considers calling
       // it. Cloned, never mutated in place — the registry's canonical
       // definition (Settings UI) stays clean and nothing accumulates across
-      // turns.
-      const toolDefinitions = baseToolDefinitions && skillsIndexContent
-        ? baseToolDefinitions.map((d) =>
-          d.function.name === "skill"
-            ? {
+      // turns. The avatar tool gets the same treatment with the entity's
+      // actual wardrobe (a small list; per the owner's ruling it rides
+      // every turn rather than behind a discovery call).
+      const wardrobeContent = buildWardrobeIndex();
+      const sceneIndexContent = buildSceneIndex();
+      const snapshotOn = snapshotAdvertised();
+      const toolDefinitions = baseToolDefinitions
+        ? baseToolDefinitions.map((d) => {
+          if (
+            d.function.name === "generate_image" && snapshotOn
+          ) {
+            return withSnapshotOption(d);
+          }
+          if (d.function.name === "skill" && skillsIndexContent) {
+            return {
               ...d,
               function: {
                 ...d.function,
                 description:
                   `${d.function.description}\n\n${skillsIndexContent}`,
               },
-            }
-            : d
-        )
+            };
+          }
+          if (d.function.name === "avatar" && wardrobeContent) {
+            return {
+              ...d,
+              function: {
+                ...d.function,
+                description: `${d.function.description}\n\n${wardrobeContent}`,
+              },
+            };
+          }
+          if (d.function.name === "scene" && sceneIndexContent) {
+            return {
+              ...d,
+              function: {
+                ...d.function,
+                description:
+                  `${d.function.description}\n\n${sceneIndexContent}`,
+              },
+            };
+          }
+          return d;
+        })
         : baseToolDefinitions;
 
       // Build the messages array for the LLM. Cache-friendly profiles
@@ -1169,6 +1244,26 @@ Discord interaction:
                     : undefined,
                   isVoice: options?.messagePrefix === "[Voice Chat] ",
                 }, messageId);
+                // Mood emote: score the entity's expressed turn (thinking
+                // if present, else the visible message) per conversation.
+                noteEntityMood(conversationId, {
+                  thinking: assistantReasoning,
+                  content: cleanedAssistantContent,
+                }).catch(() => {});
+                // Desktop notification (fire-and-forget, same rule as the
+                // mood hook: the entity's expressed turn, this persist site
+                // plus Flux's Ego rows, covers every user-facing surface).
+                notifyEntityTurn(
+                  this.config.dataRoot,
+                  this.db.getRawDb(),
+                  {
+                    conversationId,
+                    content: cleanedAssistantContent,
+                    isVoice: options?.messagePrefix === "[Voice Chat] ",
+                    isDiscord: !!this.config.discordContext,
+                    isWorkspace: conversation?.sourceType === "workspace",
+                  },
+                ).catch(() => {});
                 if (
                   this.config.chatRAG && messageId && assistantContent &&
                   !this.config.discordContext &&

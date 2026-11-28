@@ -180,8 +180,8 @@ via a `[System — Pulse "name"]` prefix rather than a user message.
 
 ## Identity Tools
 
-The entity can modify its identity files through a unified maintenance tool and
-a custom file tool.
+The entity can modify their identity files through a unified maintenance tool
+and a custom file tool.
 
 ### maintain_identity
 
@@ -332,9 +332,10 @@ unsupported image type errors.
 
 ## Discord Gateway: Structured Replies
 
-When the entity participates in Discord channels via the Gateway, it has access
-to structured reply capabilities that don't require separate tool calls. These
-are parsed from the entity's natural text output before posting to Discord.
+When the entity participates in Discord channels via the Gateway, they have
+access to structured reply capabilities that don't require separate tool calls.
+These are parsed from the entity's natural text output before posting to
+Discord.
 
 ### Message Context Format
 
@@ -403,7 +404,7 @@ Custom emoji use Discord's `:name:id` format (e.g.
 
 These capabilities are **optional** — the entity uses them only when they feel
 natural. Responses are plain channel messages by default (no reply threading, no
-user pings). When someone @mentions the entity, it should respond using
+user pings). When someone @mentions the entity, they should respond using
 `::reply` to that message rather than tagging the user back with `<@userId>` —
 Discord's threading already shows who's being addressed. Direct user pings
 (`<@userId>`) are reserved for when the entity specifically needs someone's
@@ -507,7 +508,7 @@ settings. Settings are persisted to `.psycheros/image-gen-settings.json`
 
 **Anchor Images:** Reference images stored in `.psycheros/anchors/` with
 metadata in the `anchor_images` SQLite table. The entity sees available anchor
-IDs in its system context and can reference them by ID for style/character
+IDs in their system context and can reference them by ID for style/character
 consistency.
 
 **Chat Attachments:** Users can attach images to messages via a clip icon button
@@ -532,9 +533,9 @@ render via the retained legacy parser — no backfill migration.
 
 **Context Fading (removed):** Image descriptions used to fade from longform to
 shortform after 5 turns in LLM context. The fading machinery was removed
-2026-09-26 — the entity was imitating the truncation markers in its own prompts.
-Descriptions now persist verbatim in context until ordinary token-budget FIFO
-trims them; the shortform remains for UI display.
+2026-09-26 — the entity was imitating the truncation markers in their own
+prompts. Descriptions now persist verbatim in context until ordinary
+token-budget FIFO trims them; the shortform remains for UI display.
 
 **Data flow:** Entity calls `generate_image` → server reads generator config →
 dispatches to provider (OpenRouter or Gemini API) → saves image to disk →
@@ -569,7 +570,7 @@ All auto-captioning produces both a **longform** (detailed, thorough) and
 **shortform** (single sentence, under 15 words) description. Both are stored in
 the message content in the database. (Context fading — swapping longform for
 shortform after 5 turns — was removed 2026-09-26: the entity was imitating the
-truncation markers in its own prompts. Descriptions now persist verbatim in
+truncation markers in their own prompts. Descriptions now persist verbatim in
 context until ordinary token-budget FIFO trims them; the shortform remains for
 UI display.)
 

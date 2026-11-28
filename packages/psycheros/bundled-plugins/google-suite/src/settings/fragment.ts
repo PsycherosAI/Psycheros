@@ -291,14 +291,14 @@ export async function renderSettingsFragment(
 
     <section class="theme-section">
       <h3 class="theme-section-title">Calendar & Tasks Display</h3>
-      <p class="theme-section-desc">How the entity refers to this calendar in its today's-schedule context. The label is fully free-form — use whatever fits. Examples: "Sarah's calendar", "Our family schedule", "Band practice times", "Work calendar". Use <code>{'{userName}'}</code> as a placeholder for the configured user name if you want substitution. Default "Today's schedule" doesn't presume whose calendar this is.</p>
+      <p class="theme-section-desc">How the entity refers to this calendar in its today's-schedule context. The label is fully free-form — use whatever fits. Examples: "Sarah's calendar", "Our family schedule", "Band practice times", "Work calendar". Use <code>{'{userName}'}</code> as a placeholder for the configured user name if you want substitution. Default "Schedule" doesn't presume whose calendar this is; the current date always rides along next to it.</p>
       <form class="llm-fields" hx-post="/api/plugins/google-suite/save-settings" hx-target="#gs-settings-status" hx-swap="innerHTML">
         <div class="llm-field">
           <label for="gs-calendar-label">Calendar label</label>
           <input type="text" id="gs-calendar-label" name="calendarLabel" class="input-field llm-input"
                  value="${
     escapeAttr(config.calendarLabel)
-  }" placeholder="Today's schedule" />
+  }" placeholder="Schedule" />
         </div>
         <div class="llm-field">
           <label for="gs-calendar-lookahead">Calendar lookahead (days)</label>

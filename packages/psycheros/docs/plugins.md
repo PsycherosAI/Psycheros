@@ -1,5 +1,12 @@
 # Trusted Local Plugins
 
+> **Related — external MCP servers:** Settings > Plugins also hosts the MCP
+> Servers section: the entity connecting OUT to external MCP servers
+> (tools/resources/prompts arrive as capabilities, per-tool opt-in). That system
+> lives in `src/mcp-servers/` with its own design doc,
+> [`docs/design/mcp-servers.md`](design/mcp-servers.md). Plugins and MCP servers
+> share the trust model (operator-chosen code) but not the machinery.
+
 Plugins extend my Psycheros embodiment and my canonical entity-core without
 forking source. They live under:
 
@@ -71,8 +78,8 @@ letting a plugin into my embodiment.
   context is descriptive ("Current weather: …", "Recent activity from …"), not
   directive.
 - Any reference to `Deno.env.set`, `Deno.writeFile` outside the plugin's own
-  `state/` directory, or `fetch()` to URLs not declared in the manifest or
-  visible in the source.
+  `state/` directory or the folder of an avatar look it draws, or `fetch()` to
+  URLs not declared in the manifest or visible in the source.
 - Browser scripts that touch `localStorage`, session cookies, or DOM outside
   their own UI surface.
 - A plugin that tries to set `PSYCHEROS_*` env vars (other than its own
@@ -170,6 +177,48 @@ and cannot escape the plugin directory.
 `apiVersion` is `2` (current). Version `1` manifests still load unchanged; the
 `discordMedia` capability below requires version 2 and fails validation on a
 version 1 manifest.
+
+### Declaring avatar sources
+
+Optional `avatarSources` lists the avatar source ids my plugin owns — lowercase
+slugs matching the ids my browser script registers via
+`window.PsycherosAvatar.registerSource(id, impl)`. Declaring an id makes it a
+first-class avatar LOOK source: it appears in the create-look form under "Custom
+pipelines (from plugins)", and my plugin's `lookFragment(look, ctx)` export
+renders the ASSETS section inside each look's edit view (the plugin owns its
+looks' asset UI end to end). While my plugin is disabled, its ids drop from
+creation and its looks show a quiet note instead of the section.
+
+```json
+{
+  "id": "puppet-stage",
+  "avatarSources": ["puppet-stage"]
+}
+```
+
+A complete, tested template plugin — a renderer registered from a browser
+script, a look's files kept in the look's folder and served from a plugin route,
+what each `setState` payload carries — is
+[`docs/avatar-pipelines.md`](avatar-pipelines.md). Two things it relies on: the
+composed avatar settings carry `lookKey` (which look is worn — two looks can
+share one source), and my services carry `dataRoot` (a look's files live at
+`<dataRoot>/.psycheros/avatar/looks/<key>/`).
+
+Registration timing: plugin browser scripts load in `<head>` BEFORE
+`web/js/avatar.js` (body end) defines `window.PsycherosAvatar` — register on
+`DOMContentLoaded`, or at once when the API is already there (a late load); a
+late registration re-activates the avatar, so no ordering pain either way. Do
+not decide by `document.readyState`: a module script never runs while the
+document is still loading, so that shortcut fires before `avatar.js` exists.
+
+A performed pipeline owns voice playback too: the browser source sets
+`takesOverVoicePlayback: true` on its impl (the client then skips raw TTS audio
+for conversations wearing that look), and the daemon subscribes to
+`onReplyAudio` (exported from `src/voice/mod.ts`) to receive each voice turn's
+full utterance as PCM16 WAV the moment it completes — generate the performance,
+then `getBroadcaster().broadcastEvent(...)`; the source's own SSE listener plays
+the result. Raw audio still streams when the look isn't worn — nothing changes
+for anyone else.
 
 ### Declaring dependencies on other plugins
 
@@ -475,6 +524,11 @@ first-person convention.
   secrets in the file are preserved.
 - `readSecrets(): Promise<Record<string, string>>` — bulk read of this plugin's
   secrets. Empty object if no file exists.
+- `dataRoot: string` — the install's data root. My own files belong in
+  `statePath`. The one other place I write is a custom avatar pipeline's
+  per-look files, inside that look's directory
+  (`<dataRoot>/.psycheros/avatar/looks/<key>/`) — see
+  [`docs/avatar-pipelines.md`](avatar-pipelines.md).
 - `discord?: { sendAttachments(params) }` — present only when the manifest
   declares `capabilities.discordMedia.send: true`. Posts one message with file
   attachments to Discord on the entity's behalf

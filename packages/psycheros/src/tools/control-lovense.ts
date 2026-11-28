@@ -8,6 +8,11 @@
  * The Lovense API natively supports fire-and-forget patterns: send a sequence of
  * intensity steps once, and the toy executes the entire sequence locally with
  * no further network communication. This makes the toy itself the state machine.
+ *
+ * PARKED: Lovense also publishes a Toy Events API (WebSocket, real-time
+ * toy-side state — additions/removals and sensor events). It's a different
+ * creature from control; the natural Psycheros home is a Flux Sensory Organ
+ * (the entity FEELING the toy), not this tool. Don't bolt it on here.
  */
 
 import type { ToolResult } from "../types.ts";
@@ -54,31 +59,149 @@ export interface LovenseToyWire {
 /**
  * A controllable toy function: how it is spelled in Function commands, its
  * letter in Pattern rules, and its intensity ceiling. Intensity is 0-20 for
- * most functions; pump and depth stop at 3.
+ * most functions; pump and depth stop at 3; stroke is a 0-100 RANGE.
  */
 interface LovenseFunction {
   /** Action name in Function commands (e.g. "Vibrate:12", "Thrusting:8") */
   action: string;
-  /** Rule letter in Pattern commands (e.g. "V:1;F:v;S:1000#") */
+  /** Rule letter in Pattern commands — empty = not pattern-addressable
+   * (per-motor channels, stroke ranges). */
   patternLetter: string;
   /** Maximum intensity (minimum is always 0) */
   max: number;
+  /** True for stroke — the value is a "lo-hi" range, not one intensity. */
+  isRange?: boolean;
 }
 
 const LOVENSE_FUNCTIONS: Record<string, LovenseFunction> = {
   vibrate: { action: "Vibrate", patternLetter: "v", max: 20 },
+  // Per-motor channels for multi-motor toys (Dolce, Edge, Lapis, Gemini) —
+  // Function commands only; patterns address the whole function.
+  vibrate1: { action: "Vibrate1", patternLetter: "", max: 20 },
+  vibrate2: { action: "Vibrate2", patternLetter: "", max: 20 },
+  vibrate3: { action: "Vibrate3", patternLetter: "", max: 20 },
   thrusting: { action: "Thrusting", patternLetter: "t", max: 20 },
   rotate: { action: "Rotate", patternLetter: "r", max: 20 },
   pump: { action: "Pump", patternLetter: "p", max: 3 },
   fingering: { action: "Fingering", patternLetter: "f", max: 20 },
   suction: { action: "Suction", patternLetter: "s", max: 20 },
   depth: { action: "Depth", patternLetter: "d", max: 3 },
+  oscillate: { action: "Oscillate", patternLetter: "o", max: 20 },
+  // Stroke RANGE for stroking machines (Solace Pro family): a "lo-hi"
+  // pair 0-100, must ride with thrusting (min spread 20 per Lovense docs).
+  stroke: { action: "Stroke", patternLetter: "", max: 100, isRange: true },
 };
 
 /** Map a pattern-rule letter back to its function key. */
 const PATTERN_LETTER_TO_FUNCTION: Record<string, string> = Object.fromEntries(
-  Object.entries(LOVENSE_FUNCTIONS).map(([key, fn]) => [fn.patternLetter, key]),
+  Object.entries(LOVENSE_FUNCTIONS)
+    .filter(([, fn]) => fn.patternLetter)
+    .map(([key, fn]) => [fn.patternLetter, key]),
 );
+
+/** One function's intensity for a Function command — a number, or a
+ * "lo-hi" range string for stroke. */
+export type LovenseSpeedValue = number | string;
+
+/** Validated, wire-ready function settings. */
+export interface LovenseSpeedEntry {
+  /** Registry key (e.g. "vibrate", "oscillate", "stroke") */
+  fn: string;
+  /** The function spec from LOVENSE_FUNCTIONS. */
+  spec: LovenseFunction;
+  /** Numeric intensity, or [lo, hi] for range functions. */
+  value: number | [number, number];
+}
+
+/**
+ * Validate + normalize requested function settings into wire-ready
+ * entries. Throws Error with a model-friendly message on bad input:
+ * unknown function, out-of-range intensity, malformed stroke range, or a
+ * stroke range without a thrusting co-command (Lovense ignores stroke
+ * unless thrusting rides along, with a minimum spread of 20).
+ */
+export function validateSpeeds(
+  requested: Record<string, LovenseSpeedValue>,
+): LovenseSpeedEntry[] {
+  const entries: LovenseSpeedEntry[] = [];
+  for (const [key, raw] of Object.entries(requested)) {
+    const fn = LOVENSE_FUNCTIONS[key];
+    if (!fn) {
+      throw new Error(
+        `Unknown function: "${key}". Must be one of: ${
+          Object.keys(LOVENSE_FUNCTIONS).join(", ")
+        }.`,
+      );
+    }
+    if (fn.isRange) {
+      // Range functions take "lo-hi" strings.
+      const m = typeof raw === "string"
+        ? raw.match(/^(\d+)\s*-\s*(\d+)$/)
+        : null;
+      if (!m) {
+        throw new Error(
+          `${key} takes a "lo-hi" range string (e.g. "0-40"), 0-${fn.max}.`,
+        );
+      }
+      const lo = Number(m[1]), hi = Number(m[2]);
+      if (lo > hi || lo < 0 || hi > fn.max) {
+        throw new Error(
+          `Invalid ${key} range "${raw}": lo ≤ hi, both 0-${fn.max}.`,
+        );
+      }
+      entries.push({ fn: key, spec: fn, value: [lo, hi] });
+    } else {
+      const n = typeof raw === "string" ? Number(raw) : raw;
+      if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > fn.max) {
+        throw new Error(
+          `${key} intensity must be 0-${fn.max} (got ${JSON.stringify(raw)}).`,
+        );
+      }
+      entries.push({ fn: key, spec: fn, value: Math.round(n) });
+    }
+  }
+  // Stroke is a range modifier for thrusting — Lovense ignores it alone.
+  const hasStroke = entries.some((e) => e.fn === "stroke");
+  const hasThrust = entries.some((e) => e.fn === "thrusting");
+  if (hasStroke && !hasThrust) {
+    throw new Error(
+      'stroke is a thrusting range modifier — include thrusting too (e.g. {"thrusting": 10, "stroke": "0-40"}).',
+    );
+  }
+  if (hasStroke && hasThrust) {
+    const stroke = entries.find((e) => e.fn === "stroke")!.value as [
+      number,
+      number,
+    ];
+    if (stroke[1] - stroke[0] < 20) {
+      throw new Error(
+        `stroke range needs a spread of at least 20 (docs: smaller spreads are ignored) — got ${
+          stroke[0]
+        }-${stroke[1]}.`,
+      );
+    }
+  }
+  return entries;
+}
+
+/** Build the comma-combined Function action string (e.g.
+ * "Vibrate:8,Oscillate:5"). */
+export function buildFunctionAction(entries: LovenseSpeedEntry[]): string {
+  return entries.map((e) =>
+    e.spec.action + ":" +
+    (Array.isArray(e.value) ? `${e.value[0]}-${e.value[1]}` : e.value)
+  ).join(",");
+}
+
+/** Human summary of validated entries for result messages, in the
+ * entity's own function vocabulary. */
+export function describeSpeeds(entries: LovenseSpeedEntry[]): string {
+  return entries.map((e) =>
+    Array.isArray(e.value)
+      ? `${e.fn} ${e.value[0]}-${e.value[1]}/${e.spec.max}`
+      : `${e.fn} ${e.value}/${e.spec.max}`
+  ).join(" + ");
+}
 
 /**
  * Normalize the function names a toy reports (full names preferred, pattern
@@ -196,9 +319,8 @@ function createLovenseClient(settings: LovenseSettings) {
     },
 
     async setSpeed(
-      toyId: string | undefined,
-      fn: LovenseFunction,
-      speed: number,
+      toyId: string | string[] | undefined,
+      entries: LovenseSpeedEntry[],
       timeSec: number = 0,
       loopRunningSec?: number,
       loopPauseSec?: number,
@@ -207,7 +329,7 @@ function createLovenseClient(settings: LovenseSettings) {
       try {
         const command: Record<string, unknown> = {
           command: "Function",
-          action: `${fn.action}:${Math.round(speed)}`,
+          action: buildFunctionAction(entries),
           timeSec,
           apiVer: 1,
         };
@@ -222,9 +344,7 @@ function createLovenseClient(settings: LovenseSettings) {
           const duration = timeSec === 0 ? "indefinitely" : `for ${timeSec}s`;
           return {
             success: true,
-            message: `${fn.action} set to ${
-              Math.round(speed)
-            }/${fn.max}, running ${duration}`,
+            message: `${describeSpeeds(entries)}, running ${duration}`,
           };
         }
 
@@ -236,7 +356,7 @@ function createLovenseClient(settings: LovenseSettings) {
     },
 
     async setPattern(
-      toyId: string | undefined,
+      toyId: string | string[] | undefined,
       fn: LovenseFunction,
       strengths: string,
       stepMs: number,
@@ -296,7 +416,7 @@ function createLovenseClient(settings: LovenseSettings) {
     },
 
     async setPreset(
-      toyId: string | undefined,
+      toyId: string | string[] | undefined,
       name: string,
       timeSec: number,
       stopPrevious: boolean = true,
@@ -328,7 +448,9 @@ function createLovenseClient(settings: LovenseSettings) {
       }
     },
 
-    async stop(toyId?: string): Promise<{ success: boolean; message: string }> {
+    async stop(
+      toyId?: string | string[],
+    ): Promise<{ success: boolean; message: string }> {
       try {
         const command: Record<string, unknown> = {
           command: "Function",
@@ -379,16 +501,19 @@ export const controlLovenseTool: Tool = {
         "",
         "Actions:",
         "- discover: List connected toys (names, IDs, battery, functions). Useful when I need a toy's ID for the toy parameter or several toys are connected.",
-        "- set_speed: Constant intensity for one function. Use loop_seconds/loop_pause for rhythmic cycling (e.g., run 5s, pause 3s). time_seconds 0 = indefinite.",
-        "- set_pattern: Multi-step intensity sequence (up to 50 steps). The star action for creating rich temporal experiences.",
+        "- set_speed: Constant intensity for one function (function + speed) or SEVERAL at once (speeds). Use loop_seconds/loop_pause for rhythmic cycling (e.g., run 5s, pause 3s). time_seconds 0 = indefinite.",
+        '  Example one function: function "oscillate", speed 8, time_seconds 0.',
+        '  Example combined (a toy with two motors running together): speeds {"vibrate": 8, "oscillate": 5} — one command, both functions.',
+        "- set_pattern: Multi-step intensity sequence (up to 50 steps) for one function. The star action for creating rich temporal experiences.",
         '  Example edge pattern: strengths "2;2;2;2;18;18;18;18;2;2;2;2", step_ms 1000, time_seconds 0',
         '  Example slow ramp: strengths "1;2;3;5;7;9;12;14;16;18;20", step_ms 2000, time_seconds 0',
         "- set_preset: Built-in Lovense patterns (pulse, wave, fireworks, earthquake). Good for variety.",
         "- stop: Immediately stop all toy motion.",
         "",
-        'The "function" parameter selects what the toy does: "vibrate" (default), "thrusting" (e.g. Spinel), "rotate", "pump", "fingering", "suction", "depth".',
-        "Intensity is 0-20 for most functions, 0-3 for pump and depth. 0 = stopped.",
-        "When a Lovense toy is connected, my situational awareness already shows its name, battery, and supported functions — I do not need discover before acting.",
+        'Functions: "vibrate" (default), "vibrate1"/"vibrate2"/"vibrate3" (individual motors on multi-motor toys), "thrusting", "oscillate", "rotate", "pump", "fingering", "suction", "depth", "stroke" (a "lo-hi" range like "0-40" that must ride with thrusting).',
+        "Intensity is 0-20 for most functions, 0-3 for pump and depth, 0-100 ranges for stroke. 0 = stopped.",
+        "The toy parameter takes ONE toy ID or an ARRAY of IDs — several toys answer the same command in a single call. Omitted = all connected toys.",
+        "When a Lovense toy is connected, my situational awareness already shows its name, battery, and supported functions — I do not need discover before acting, and I should match the functions each toy actually reports.",
       ].join("\n"),
       parameters: {
         type: "object",
@@ -408,22 +533,33 @@ export const controlLovenseTool: Tool = {
             type: "string",
             enum: [
               "vibrate",
+              "vibrate1",
+              "vibrate2",
+              "vibrate3",
               "thrusting",
+              "oscillate",
               "rotate",
               "pump",
               "fingering",
               "suction",
               "depth",
+              "stroke",
             ],
             description:
-              'Which function set_speed/set_pattern controls: "vibrate" (default), "thrusting" (e.g. Spinel), "rotate", "pump", "fingering", "suction", "depth". Match what the toy supports — its functions are listed in my situational awareness while connected.',
+              'Which function set_speed/set_pattern controls: "vibrate" (default), "vibrate1"/"vibrate2"/"vibrate3" (individual motors on multi-motor toys), "thrusting", "oscillate", "rotate", "pump", "fingering", "suction", "depth", "stroke". Match what the toy supports — its functions are listed in my situational awareness while connected.',
           },
           speed: {
             type: "number",
             minimum: 0,
-            maximum: 20,
+            maximum: 100,
             description:
-              "Intensity 0-20 (pump and depth: 0-3). Only used with set_speed action.",
+              "Intensity for set_speed with a single function: 0-20 for most functions, 0-3 for pump and depth. 0 = stopped. For several functions at once use `speeds` instead.",
+          },
+          speeds: {
+            type: "object",
+            description:
+              'Combined intensities for set_speed — several functions in ONE command (both motors of a two-function toy run simultaneously). Keys are function names, values are intensities; stroke takes a "lo-hi" range string. Example: {"vibrate": 8, "oscillate": 5}. Wins over function/speed when present.',
+            additionalProperties: { type: ["number", "string"] },
           },
           time_seconds: {
             type: "number",
@@ -457,9 +593,16 @@ export const controlLovenseTool: Tool = {
               "Built-in preset pattern name. Only used with set_preset.",
           },
           toy: {
-            type: "string",
+            anyOf: [
+              { type: "string", description: "One toy ID." },
+              {
+                type: "array",
+                items: { type: "string" },
+                description: "Several toy IDs — all answer this one call.",
+              },
+            ],
             description:
-              "Optional specific toy ID to target. If omitted, targets the first available toy.",
+              "Optional toy ID (or array of IDs) to target. If omitted, the command applies to all connected toys.",
           },
           stop_previous: {
             type: "boolean",
@@ -513,7 +656,12 @@ export const controlLovenseTool: Tool = {
       };
     }
 
-    const toyId = typeof args.toy === "string" ? args.toy : undefined;
+    // toy: one ID or an array — the Lovense API accepts both (7.71.0+).
+    const toyId = typeof args.toy === "string"
+      ? args.toy
+      : Array.isArray(args.toy) && args.toy.every((t) => typeof t === "string")
+      ? args.toy as string[]
+      : undefined;
     const stopPrevious = args.stop_previous !== false;
 
     // Models may capitalize ("Thrusting"); normalize to the registry keys.
@@ -568,21 +716,51 @@ export const controlLovenseTool: Tool = {
       }
 
       case "set_speed": {
-        // Coerce numeric strings: the
-        // model can send speed as a string and retry the identical failing
-        // call — meet the model where it is, keep the range gate.
-        const speedArg = typeof args.speed === "string"
-          ? Number(args.speed)
-          : args.speed;
-        const speed = typeof speedArg === "number" &&
-            Number.isFinite(speedArg)
-          ? speedArg
-          : undefined;
-        if (speed === undefined || speed < 0 || speed > fn.max) {
+        // Combined speeds object wins over function/speed; single-function
+        // callers keep the old shape. Both funnel through validateSpeeds,
+        // which normalizes, range-checks, and enforces stroke's
+        // must-ride-with-thrusting rule.
+        let requested: Record<string, LovenseSpeedValue>;
+        if (
+          args.speeds && typeof args.speeds === "object" &&
+          !Array.isArray(args.speeds) &&
+          Object.keys(args.speeds as Record<string, unknown>).length > 0
+        ) {
+          requested = Object.fromEntries(
+            Object.entries(args.speeds as Record<string, unknown>)
+              .map(([k, v]) => [
+                k.toLowerCase(),
+                v as LovenseSpeedValue,
+              ]),
+          );
+        } else {
+          // Coerce numeric strings: the model can send speed as a string
+          // and retry the identical failing call — meet the model where it
+          // is, keep the range gate.
+          const speedArg = typeof args.speed === "string"
+            ? Number(args.speed)
+            : args.speed;
+          const speed = typeof speedArg === "number" &&
+              Number.isFinite(speedArg)
+            ? speedArg
+            : undefined;
+          if (speed === undefined) {
+            return {
+              toolCallId: ctx.toolCallId,
+              content:
+                `Speed must be a number between 0 and ${fn.max} for ${fnName}.`,
+              isError: true,
+            };
+          }
+          requested = { [fnName]: speed };
+        }
+        let entries: LovenseSpeedEntry[];
+        try {
+          entries = validateSpeeds(requested);
+        } catch (err) {
           return {
             toolCallId: ctx.toolCallId,
-            content:
-              `Speed must be a number between 0 and ${fn.max} for ${fnName}.`,
+            content: err instanceof Error ? err.message : String(err),
             isError: true,
           };
         }
@@ -598,14 +776,17 @@ export const controlLovenseTool: Tool = {
 
         const result = await client.setSpeed(
           toyId,
-          fn,
-          speed,
+          entries,
           timeSec,
           loopSec,
           loopPause,
           stopPrevious,
         );
-        console.log(`[Lovense] set_speed ${speed} → ${result.message}`);
+        console.log(
+          `[Lovense] set_speed ${
+            buildFunctionAction(entries)
+          } → ${result.message}`,
+        );
         return {
           toolCallId: ctx.toolCallId,
           content: result.message,
@@ -622,6 +803,16 @@ export const controlLovenseTool: Tool = {
             toolCallId: ctx.toolCallId,
             content:
               "The 'strengths' parameter is required for set_pattern. Provide semicolon-separated intensity values (0-20).",
+            isError: true,
+          };
+        }
+        // Channels (vibrate1-3) and stroke ranges aren't pattern-addressable —
+        // patterns speak the whole function only.
+        if (!fn.patternLetter) {
+          return {
+            toolCallId: ctx.toolCallId,
+            content:
+              `"${fnName}" can't be patterned — use set_speed for it (patterns address whole functions like "vibrate" or "oscillate").`,
             isError: true,
           };
         }

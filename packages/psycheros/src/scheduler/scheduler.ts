@@ -100,6 +100,7 @@ function scheduleRowFromDb(row: Record<string, unknown>): ScheduleRow {
     handler: row.handler as string,
     payload: safeJsonParse((row.payload_json as string) ?? "{}"),
     cronExpr: (row.cron_expr as string) ?? null,
+    timezone: (row.timezone as string) ?? null,
     intervalSeconds: (row.interval_seconds as number) ?? null,
     randomMinSeconds: (row.random_min_seconds as number) ?? null,
     randomMaxSeconds: (row.random_max_seconds as number) ?? null,
@@ -151,6 +152,7 @@ function computeNextFireAt(
   schedule: {
     kind: "recurring" | "oneshot";
     cronExpr: string | null;
+    timezone?: string | null;
     intervalSeconds: number | null;
     randomMinSeconds: number | null;
     randomMaxSeconds: number | null;
@@ -165,7 +167,11 @@ function computeNextFireAt(
   }
 
   if (schedule.cronExpr) {
-    return nextFireAtFromCron(schedule.cronExpr, after);
+    return nextFireAtFromCron(
+      schedule.cronExpr,
+      after,
+      schedule.timezone ?? undefined,
+    );
   }
 
   if (schedule.intervalSeconds && schedule.intervalSeconds > 0) {
@@ -265,6 +271,7 @@ export class Scheduler {
     const timingChanged = !existing ||
       existing.kind !== def.kind ||
       existing.cronExpr !== (def.cronExpr ?? null) ||
+      existing.timezone !== (def.timezone ?? null) ||
       existing.intervalSeconds !== (def.intervalSeconds ?? null) ||
       existing.randomMinSeconds !== (def.randomMinSeconds ?? null) ||
       existing.randomMaxSeconds !== (def.randomMaxSeconds ?? null) ||
@@ -277,6 +284,7 @@ export class Scheduler {
         {
           kind: def.kind,
           cronExpr: def.cronExpr ?? null,
+          timezone: def.timezone ?? null,
           intervalSeconds: def.intervalSeconds ?? null,
           randomMinSeconds: def.randomMinSeconds ?? null,
           randomMaxSeconds: def.randomMaxSeconds ?? null,
@@ -288,16 +296,17 @@ export class Scheduler {
 
     this.db.exec(
       `INSERT INTO schedules (
-         id, kind, handler, payload_json, cron_expr, interval_seconds,
+         id, kind, handler, payload_json, cron_expr, timezone, interval_seconds,
          random_min_seconds, random_max_seconds, run_at, catchup_policy,
          max_attempts, enabled, next_fire_at, last_fire_at, metadata_json,
          created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          kind = excluded.kind,
          handler = excluded.handler,
          payload_json = excluded.payload_json,
          cron_expr = excluded.cron_expr,
+         timezone = excluded.timezone,
          interval_seconds = excluded.interval_seconds,
          random_min_seconds = excluded.random_min_seconds,
          random_max_seconds = excluded.random_max_seconds,
@@ -314,6 +323,7 @@ export class Scheduler {
         def.handler,
         payload,
         def.cronExpr ?? null,
+        def.timezone ?? null,
         def.intervalSeconds ?? null,
         def.randomMinSeconds ?? null,
         def.randomMaxSeconds ?? null,

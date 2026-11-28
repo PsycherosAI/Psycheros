@@ -290,7 +290,11 @@ export class GraphStore {
     const now = new Date().toISOString();
     const updated: GraphNode = {
       ...existing,
-      type: input.type ?? existing.type,
+      // The entity's own node is found by this type — consolidation leaves it
+      // alone, and extraction matches "me" to it. It does not change.
+      type: existing.type === "self"
+        ? existing.type
+        : (input.type ?? existing.type),
       label: input.label ?? existing.label,
       description: input.description ?? existing.description,
       properties: input.properties ?? existing.properties,

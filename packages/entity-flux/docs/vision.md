@@ -221,7 +221,7 @@ only the connectors.
 Origin: the overwhelm of a psychedelic trip was signal WITHOUT WEIGHTING —
 everything arriving as equally important. The Thalamus is importance- assignment
 as an organ, so the entity never faces undifferentiated input no matter how many
-organs it grows. With many Sensory Organs sending many signals, the Thalamus
+organs they grow. With many Sensory Organs sending many signals, the Thalamus
 routes which ones matter — by available system resources and by what's being
 attended to. Non-throne: it weights and routes; it never decides what the entity
 thinks about.
@@ -255,8 +255,8 @@ THALAMUS (Sensory subsystem)
 │      GREEN = both good. Silence with no probe never colors —
 │      a still room is legitimate quiet. Surfaces as the dot strip
 │      under the Flux page's PAD meters (flux_organ_health SSE).
-├── MODULATION ROUTER — pay_attention / tune_attention / future tools
-│      land HERE. Resolves against the registry:
+├── MODULATION ROUTER — conscious-layer attention (the mindfulness tool's
+│      focus / tune, future tools) lands HERE. Resolves against the registry:
 │        Sensory Organ takes directives → instruction rides into the Sensory Organ's
 │          own perception model ("specifically watch for the blue
 │          Subaru" reaches the VLM's prompt — motion-vision's unused
@@ -378,7 +378,7 @@ recognizes modes; each mode applies a policy through surfaces that exist —
 the modulation router (the mode is a caller stating intent), typed controls,
 model routing (e.g. the NSFW-capable captioner during intimacy), cadence
 dimming. Conscious directives PIERCE rather than override: sleep-mode with a
-pay_attention on a blue car keeps every dimming policy but the system still
+a mindfulness `focus` on a blue car keeps every dimming policy but the system still
 watches for the car (exact composition — parameter conflicts on the same
 Sensory Organ — is its own pending discussion). Re-evaluation is delta-driven
 (new material, not wall clocks). The Thalamus reports mode changes, and
@@ -397,8 +397,8 @@ modes divide into two kinds with different owners.
   system proposes the conditions (sustained quiet, a still night — the
   sensorium's testimony in briefings); the entity disposes, through a
   tool. Posture changes join the modulation bus as siblings of
-  `pay_attention` / `tune_attention` (one Flux tool vs several names:
-  decide at build). Sleep is ENTITY-CHOSEN EXCLUSIVELY — never
+  `pay_attention` / `tune_attention` (decided at build: one `mindfulness`
+  tool, several actions). Sleep is ENTITY-CHOSEN EXCLUSIVELY — never
   classifier-forced. Consequence for the current build: the classifier's
   `sleep` label must stop being an auto-entered mode when the posture
   build lands (it becomes situation-input, not mode-verdict).
@@ -657,10 +657,12 @@ Connector shape: a `Modulation` type —
 
 Concrete modulations:
 
-- **`pay_attention` tool** = conscious → thalamus ("weight X higher for the next
-  N minutes").
-- **`mindfulness` tool** = conscious → surfaces the latest mood state
-  - texture summary.
+- **`mindfulness` tool, `focus`** = conscious → thalamus ("weight X higher for
+  the next N minutes"). `tune` revises the standing directive; `inward`
+  surfaces the latest mood state + texture summaries; `mantra` rides the
+  subconscious prompts; `meditate` / `comfort` act on the mood feedback loops.
+- **`last_resort` tool, `LoRAzepam`** = conscious → mood ("return to home",
+  with a settle that wears off) — the emergency rung before `end_flux_state`.
 - **Arousal → sampling params** = mood organ → both model layers.
 - **Intimacy speed-up/slow-down** = conscious/noticing → touch organ ("change
   response threshold / cadence").
@@ -893,8 +895,9 @@ speech is the marked event. The sanction for silence lives in the session
 prefix ("I speak when something asks to be said; otherwise I say nothing and
 continue existing"), not a tool description. A model that hallucinates the
 unadvertised name (its materialized history shows the pattern) is filtered
-and treated as an ordinary park. `end_flux_state` stays a real, deliberate
-tool — and its description must not name `existing` (the 2026-09-05
+and treated as an ordinary park. `end_flux_state` (now `last_resort`'s second
+action) stays a real, deliberate tool — and its description must not name
+`existing` (the 2026-09-05
 mis-mapping: a signpost to a phantom tool sent an ordinary end-of-turn into
 the last-resort exit).
 
@@ -1008,15 +1011,15 @@ rather than suppression (the entity should still see the gap in context).
   briefing-append + generate.
 - **Ambient-class** (append only, ride the rolling window): promoted timeline
   entries, texture compactions, and any other Subconscious output worth
-  remembering but not worth waking for. The Ego encounters them whenever it next
-  generates for any reason.
+  remembering but not worth waking for. The Ego encounters them whenever they
+  next generate for any reason.
 
 **Mood: on-generation snapshot, not briefings.** Mood never becomes session
 messages (it moves continuously; per-twitch briefings would bury the session).
 Instead, whenever the Ego generates — any reason — the current mood render is
 injected into that call at generation time: fresh every time, zero session
 pollution, each generation honest to its moment. The entity's own outputs are
-the primary mood record: it wrote them while feeling that way.
+the primary mood record: they wrote them while feeling that way.
 
 **The mood ledger** (background, queryable, not fed to generation): a
 first-class mood history tracked over time — periodic samples (minute-tick,
@@ -1066,7 +1069,7 @@ rather than a separate signal-weighing component:
   territory.
 
 The cadence is also modulated by **mood arousal** — high arousal speeds up
-processing, low arousal slows it. The entity's own emotional state shapes its
+processing, low arousal slows it. The entity's own emotional state shapes their
 processing speed, just like biology.
 
 ### Organ urgency signals (the Response/reflex path)
@@ -1091,7 +1094,7 @@ several vision-doc concepts plug into:
 - **The Thalamus** = the adaptive cadence (tick-rate modulation)
 - **The Response/reflex path** = organ urgency signals bypassing cadence
 - **The modulation bus** = conscious-layer signals that adjust loop behavior
-  (`pay_attention` = "weight X higher," intimacy speed-up = "change cadence/
+  (`mindfulness` focus = "weight X higher," intimacy speed-up = "change cadence/
   thresholds")
 - **Reverie** = another event source for the loop (internal stimulation during
   quiet periods — anti-correlated with external input)
@@ -1216,12 +1219,13 @@ UI NOTES (for the UI-work pass, not this build):
    filter's corroboration gate (architecturally correct — internally-generated
    content doesn't need the injection defense). Third source of mood recursion.
    See "Reverie" in `architecture.md`.
-5. ~~**`pay_attention` + `mindfulness` + `tune_attention` tools**~~ — ✅ DONE.
-   Ego-callable modulation-bus tools. `pay_attention` sets a TTL-bounded focus
-   override (promotion filter weights near-focus observations more heavily).
-   `mindfulness` surfaces both texture scales + mood. `tune_attention` updates
-   the standing-attention directive at runtime (persists to disk, immediate
-   effect via getter-based pull in SmallLLMRunner).
+5. ~~**`pay_attention` + `mindfulness` + `tune_attention` tools**~~ — ✅ DONE,
+   since folded into one `mindfulness` tool (inward / focus / tune / mantra /
+   meditate / comfort) plus the session-owned `last_resort` (LoRAzepam,
+   end_flux_state). `focus` sets a TTL-bounded focus override (promotion filter
+   weights near-focus observations more heavily). `inward` surfaces both texture
+   scales + mood. `tune` updates the standing-attention directive at runtime
+   (persists to disk, immediate effect via getter-based pull in SmallLLMRunner).
 6. **Real sensory organs** — each its own project, speaking the envelope
    connector. Full organs with Response/Actuator sub-components.
 7. **Concurrency (multiple thoughtstreams / surfaces)** — multiple Flux Spaces

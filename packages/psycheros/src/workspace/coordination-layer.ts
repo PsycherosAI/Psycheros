@@ -14,15 +14,144 @@
 
 import { isAbsolute, join, resolve as resolvePath } from "@std/path";
 import type { DBClient } from "../db/client.ts";
+import type { Granularity } from "../memory/types.ts";
+import type { MCPClient } from "../mcp-client/mod.ts";
 import type { WorkspaceSession } from "../types.ts";
-import { createWorkerClient } from "../llm/mod.ts";
 import type { LLMClient } from "../llm/client.ts";
 import { getApprovalQueue } from "./approval-queue.ts";
-import type { DiffPreview, EntityDataType } from "./approval-queue.ts";
+import type {
+  ApprovalProposal,
+  DiffPreview,
+  EntityDataType,
+} from "./approval-queue.ts";
 import { getQueryQueue } from "./query-queue.ts";
 import { reflectOnProposal } from "./reflection.ts";
+import { workerFrom } from "./summary.ts";
 import { classifyPath } from "./permissions.ts";
 import { getWorkspaceSupervisor } from "./supervisor.ts";
+
+/**
+ * Read-only view of the entity's memories for the workspace, served by
+ * entity-core. The workspace never opens a memory file — entity-core stays
+ * the one reader — and nothing on this surface writes.
+ */
+export interface WorkspaceMemoryReader {
+  /** Search; each hit is a short excerpt. */
+  search(query: string, maxResults: number): Promise<
+    Array<{ granularity: string; date: string; excerpt: string }>
+  >;
+  /** One memory in full; null when none exists for that date. */
+  read(granularity: string, date: string): Promise<string | null>;
+  /** What exists, as granularity + date. */
+  list(
+    granularity: string | undefined,
+    limit: number,
+  ): Promise<Array<{ granularity: string; date: string }>>;
+  /** Text search across memories; each hit with surrounding context. */
+  grep(text: string, maxResults: number): Promise<
+    Array<
+      { granularity: string; date: string; title?: string; context: string }
+    >
+  >;
+}
+
+/**
+ * How much a memory read hands back. A result lands in another process's
+ * context, so hits default small, cap low, and long text is clipped — read
+ * one memory in full by date when the excerpt isn't enough.
+ */
+const MEMORY_LIMITS = {
+  searchDefault: 10,
+  searchMax: 25,
+  grepDefault: 20,
+  grepMax: 50,
+  listDefault: 200,
+  listMax: 1000,
+  excerptChars: 600,
+  contextChars: 400,
+  readChars: 20_000,
+} as const;
+
+const MEMORY_GRANULARITIES = [
+  "daily",
+  "weekly",
+  "monthly",
+  "yearly",
+  "significant",
+];
+
+function clipMemoryText(text: string, max: number): string {
+  const t = text.trim();
+  if (t.length <= max) return t;
+  const more = t.length - max;
+  return `${
+    t.slice(0, max)
+  }… [clipped, ${more} more characters — read this memory in full with granularity + date]`;
+}
+
+function boundedInt(
+  args: Record<string, unknown>,
+  name: string,
+  fallback: number,
+  max: number,
+): number {
+  const n = typeof args[name] === "number" && Number.isFinite(args[name])
+    ? Math.round(args[name] as number)
+    : fallback;
+  return Math.max(1, Math.min(max, n));
+}
+
+function optionalString(
+  args: Record<string, unknown>,
+  name: string,
+): string | undefined {
+  const v = args[name];
+  return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+/**
+ * Adapt the daemon's entity-core client to the workspace's memory reader.
+ */
+export function memoryReaderFromMcp(
+  client: Pick<
+    MCPClient,
+    "readMemory" | "searchMemories" | "grepMemories" | "listMemories"
+  >,
+): WorkspaceMemoryReader {
+  return {
+    async search(query, maxResults) {
+      const hits = await client.searchMemories(query, { maxResults });
+      return hits.map(({ granularity, date, excerpt }) => ({
+        granularity,
+        date,
+        excerpt,
+      }));
+    },
+    async read(granularity, date) {
+      const entry = await client.readMemory(granularity as Granularity, date);
+      return entry?.content ?? null;
+    },
+    async list(granularity, limit) {
+      const { memories } = await client.listMemories(
+        granularity as Granularity | undefined,
+        limit,
+      );
+      return memories.map(({ granularity: g, date }) => ({
+        granularity: g,
+        date,
+      }));
+    },
+    async grep(text, maxResults) {
+      const hits = await client.grepMemories(text, { maxResults });
+      return hits.map(({ granularity, date, title, context }) => ({
+        granularity,
+        date,
+        ...(title ? { title } : {}),
+        context,
+      }));
+    },
+  };
+}
 
 /**
  * Context the coordination layer needs to handle requests. Constructed
@@ -35,6 +164,13 @@ export interface WorkspaceCoordinationConfig {
   projectRoot: string;
   /** dataRoot — identity files live under `<dataRoot>/identity/`. */
   dataRoot: string;
+  /** Memories, read-only through entity-core. Absent when entity-core
+   *  isn't connected — memory reads then say so. */
+  memory?: WorkspaceMemoryReader;
+  /** The workspace's worker model, for the reflection on a write proposal.
+   *  Absent — the env-keyed client is tried, and without it a proposal is
+   *  not reflected on. */
+  createWorker?: () => LLMClient | null;
 }
 
 /**
@@ -166,11 +302,26 @@ function listToolDefinitions(): unknown[] {
           type: {
             type: "string",
             description:
-              'Category. Common: "messages" (list by conversation — needs conversation_id, optional role + limit), "message" (single by ID), "message_search" (text search), "conversation" (list conversations), "identity" (identity files).',
+              'Category. Common: "messages" (list by conversation — needs conversation_id, optional role + limit), "message" (single by ID), "message_search" (text search), "conversation" (list conversations), "identity" (identity files), "memory" (my memories, read-only: no query = what exists; query = search, clipped excerpts; grep:true + query = text search; date (+ optional granularity) = one memory in full).',
           },
           query: {
             type: "string",
             description: "Optional filter or selector (search text, ID, etc.)",
+          },
+          date: {
+            type: "string",
+            description:
+              'For type:"memory" — the memory to read in full, as YYYY-MM-DD.',
+          },
+          granularity: {
+            type: "string",
+            description:
+              'For type:"memory" — daily, weekly, monthly, yearly, or significant.',
+          },
+          grep: {
+            type: "boolean",
+            description:
+              'For type:"memory" — with query, search for that text across memories.',
           },
           conversation_id: {
             type: "string",
@@ -194,7 +345,8 @@ function listToolDefinitions(): unknown[] {
     {
       name: "write_entity_data",
       description:
-        "Modify my own data — repair a glitched message, correct an outdated memory. " +
+        "Modify my own messages — repair a glitched one, delete or restore one. " +
+        "Only messages can be written from the workspace; memories and identity files are read-only here. " +
         "Routes back to main context for approval before applying. " +
         "For batch operations (e.g. fixing malformed content across many messages), " +
         "pass `items` instead of `id`+`changes` — all items share one " +
@@ -202,7 +354,10 @@ function listToolDefinitions(): unknown[] {
       inputSchema: {
         type: "object",
         properties: {
-          type: { type: "string" },
+          type: {
+            type: "string",
+            description: 'What to modify. Only "message" can be written.',
+          },
           id: {
             type: "string",
             description:
@@ -300,8 +455,9 @@ async function dispatchToolCall(
  * Read entity data. Supports:
  *   - type="identity": reads identity files from <dataRoot>/identity/
  *   - type="conversation": lists conversations from local DB
- *   - type="message": reads a specific message by ID
- * Memory/graph reads go through entity-core MCP (not wired here).
+ *   - type="message" / "messages" / "message_search": the message layer
+ *   - type="memory": the entity's memories, read-only through entity-core
+ * Graph reads are not wired.
  */
 async function readEntityData(
   ctx: WorkspaceRequestContext,
@@ -428,16 +584,110 @@ async function readEntityData(
       );
     }
 
-    case "memory":
+    case "memory": {
+      // Read-only, and always through entity-core — the sandbox never
+      // opens a memory file. With a `date`: that one memory in full.
+      // With `grep`: text search. With a `query`: search. Otherwise: what
+      // exists. Every answer is bounded (MEMORY_LIMITS).
+      const memory = ctx.memory;
+      if (!memory) {
+        throw new Error(
+          'type="memory" needs entity-core connected — it is not, so memories can\'t be read from the workspace right now.',
+        );
+      }
+      const granularity = optionalString(args, "granularity");
+      if (granularity && !MEMORY_GRANULARITIES.includes(granularity)) {
+        throw new Error(
+          `Unknown memory granularity "${granularity}". Use one of: ${
+            MEMORY_GRANULARITIES.join(", ")
+          }.`,
+        );
+      }
+      const date = optionalString(args, "date");
+
+      if (date) {
+        const g = granularity ?? "daily";
+        const full = await memory.read(g, date);
+        if (full === null) throw new Error(`No ${g} memory for ${date}`);
+        return textResult(clipMemoryText(full, MEMORY_LIMITS.readChars));
+      }
+
+      if (args.grep === true) {
+        if (!query) {
+          throw new Error(
+            'type="memory" with grep needs `query` (the text to find)',
+          );
+        }
+        const hits = await memory.grep(
+          query,
+          boundedInt(
+            args,
+            "limit",
+            MEMORY_LIMITS.grepDefault,
+            MEMORY_LIMITS.grepMax,
+          ),
+        );
+        return textResult(
+          JSON.stringify(
+            hits.map((h) => ({
+              ...h,
+              context: clipMemoryText(h.context, MEMORY_LIMITS.contextChars),
+            })),
+            null,
+            2,
+          ),
+        );
+      }
+
+      if (query) {
+        const hits = await memory.search(
+          query,
+          boundedInt(
+            args,
+            "limit",
+            MEMORY_LIMITS.searchDefault,
+            MEMORY_LIMITS.searchMax,
+          ),
+        );
+        if (hits.length === 0) {
+          return textResult(`No memories match "${query}".`);
+        }
+        return textResult(
+          JSON.stringify(
+            hits.map((h) => ({
+              ...h,
+              excerpt: clipMemoryText(h.excerpt, MEMORY_LIMITS.excerptChars),
+            })),
+            null,
+            2,
+          ),
+        );
+      }
+
+      const listed = await memory.list(
+        granularity,
+        boundedInt(
+          args,
+          "limit",
+          MEMORY_LIMITS.listDefault,
+          MEMORY_LIMITS.listMax,
+        ),
+      );
+      return textResult(
+        listed.length === 0
+          ? "No memories exist yet."
+          : JSON.stringify(listed, null, 2),
+      );
+    }
+
     case "graph":
       throw new Error(
-        `type="${type}" requires entity-core MCP integration (not wired). ` +
-          `Identity and conversation reads are available.`,
+        'type="graph" is not wired — the knowledge graph can\'t be read from the workspace. Memories can (`type:"memory"`).',
       );
 
     default:
       throw new Error(
-        `Unknown entity data type: "${type}". Supported: identity, conversation, message.`,
+        `Unknown entity data type: "${type}". Supported: identity, conversation, message, messages, message_search, memory.`,
       );
   }
 }
@@ -622,7 +872,7 @@ async function askOriginConversation(
   }
   // Query still pending after wait resolved = signalSuspend was called
   // (toast idle timer fired). The session is being marked suspended; the
-  // user can still answer via the FAB `!` recovery path which will resume
+  // user can still answer from the workspace list, which resumes it
   // via --continue.
   return textResult(
     `[Question timed out — workspace suspending until the user answers via the workspace indicator. End your turn now; do not call more tools.]`,
@@ -635,9 +885,10 @@ async function askOriginConversation(
  * Workspace proposes a change → reflection LLM pass → enqueue to approval
  * queue → entity/user decides (via SSE-broadcast toast) → apply or reject.
  *
- * type="message" is fully implemented (content updates + soft deletes via
- * the local DB). Identity/memory/conversation writes route to entity-core
- * MCP (not wired).
+ * Only type="message" is writable from the workspace (content updates, soft
+ * delete, restore, glitch flags — via the local DB). Every other type is
+ * refused up front: it used to pass reflection, get the user's approval, and
+ * then quietly not apply. Memories and identity files are read-only here.
  */
 async function writeEntityData(
   ctx: WorkspaceRequestContext,
@@ -652,6 +903,12 @@ async function writeEntityData(
   if (!justification) {
     throw new Error(
       "write_entity_data requires `justification` — explain why this change is needed",
+    );
+  }
+
+  if (type !== "message") {
+    return textResult(
+      `[write_entity_data refused: only messages can be written from the workspace (type:"message"), not type:"${type}". Memories and identity files can be read here (read_entity_data) but not changed.]`,
     );
   }
 
@@ -690,6 +947,18 @@ async function writeEntityData(
     }
   }
 
+  // A retry of a batch that is already waiting joins that proposal —
+  // one approval, applied once (and no reflection calls).
+  const identity = {
+    sessionId: ctx.session.id,
+    type,
+    targetId: items[0].targetId,
+    changes: items[0].changes,
+    items,
+  };
+  const waiting = getApprovalQueue().findPendingTwin(identity);
+  if (waiting) return joinProposal(waiting, "batch");
+
   // Start a backup batch so all snapshots from this operation share a batch_id.
   const { initBackupService } = await import("../backup/mod.ts");
   const backupService = initBackupService(ctx.dataRoot);
@@ -703,12 +972,7 @@ async function writeEntityData(
 
   // Run reflection on each item. If ANY item's reflection says "deny",
   // reject the whole batch — safer than partially applying.
-  let reflectionLlm: LLMClient | null = null;
-  try {
-    reflectionLlm = createWorkerClient();
-  } catch {
-    // Will fall back to default "approve" recommendation
-  }
+  const reflectionLlm = workerFrom(ctx.createWorker);
 
   const batchItems: Array<{
     targetId: string;
@@ -752,10 +1016,14 @@ async function writeEntityData(
     });
   }
 
+  // Unless an identical batch arrived while this one was reflecting. The
+  // lookup and the enqueue are adjacent and both synchronous.
+  const arrived = getApprovalQueue().findPendingTwin(identity);
+  if (arrived) return joinProposal(arrived, "batch");
+
   // Enqueue ONE proposal covering all items. The approval toast shows
   // the batch summary; approve/deny applies to all items.
-  const queue = getApprovalQueue();
-  const proposal = queue.enqueue({
+  const proposal = getApprovalQueue().enqueue({
     sessionId: ctx.session.id,
     conversationId: ctx.session.conversationId,
     originConversationId: ctx.session.originConversationId ?? null,
@@ -773,7 +1041,7 @@ async function writeEntityData(
   });
 
   // Block until the entity/user decides.
-  const resolved = await queue.waitForResolution(proposal.id);
+  const resolved = await getApprovalQueue().waitForResolution(proposal.id);
 
   if (resolved.status !== "approved") {
     return textResult(
@@ -803,6 +1071,28 @@ async function writeEntityData(
 }
 
 /**
+ * Wait on a proposal that is already waiting for the same write, and
+ * return its outcome for this caller. Two proposals for one write meant
+ * two approvals and two applications — harmless for a content edit, not
+ * for anything with history behind it.
+ *
+ * Finding the twin is the caller's synchronous `findPendingTwin` call:
+ * it must sit directly beside the enqueue with nothing awaited between,
+ * or two calls can both find nothing and both propose.
+ */
+async function joinProposal(
+  twin: ApprovalProposal,
+  what: "write" | "batch",
+): Promise<{ content: Array<{ type: "text"; text: string }> }> {
+  const joined = await getApprovalQueue().waitForResolution(twin.id);
+  return textResult(
+    joined.status === "approved"
+      ? `[write_entity_data ${what} approved — the same ${what} was already proposed (${twin.id}) and is applied by that one. It was not applied twice.]`
+      : `[write_entity_data ${what} ${joined.status} — the same ${what} was already proposed (${twin.id}).]`,
+  );
+}
+
+/**
  * Single-write path — the existing flow, extracted for clarity.
  */
 async function writeEntityDataSingle(
@@ -816,13 +1106,13 @@ async function writeEntityDataSingle(
     throw new Error("write_entity_data requires `type` and `id`");
   }
 
+  // 0. A retry of a write that is already waiting joins that proposal
+  // (and skips the reflection call below).
+  const identity = { sessionId: ctx.session.id, type, targetId, changes };
+  const waiting = getApprovalQueue().findPendingTwin(identity);
+  if (waiting) return joinProposal(waiting, "write");
+
   // 1. Reflection pass
-  let reflectionLlm: LLMClient | null = null;
-  try {
-    reflectionLlm = createWorkerClient();
-  } catch {
-    // Will fall back to default "approve" recommendation
-  }
   const reflection = await reflectOnProposal(
     {
       goal: ctx.session.briefing.goal,
@@ -836,7 +1126,7 @@ async function writeEntityDataSingle(
         targetId,
       ),
     },
-    reflectionLlm,
+    workerFrom(ctx.createWorker),
   );
 
   if (reflection.action === "deny") {
@@ -854,9 +1144,12 @@ async function writeEntityDataSingle(
   // 2. Build diff preview for the UI.
   const diffPreview = await buildDiffPreview(ctx, type, targetId, changes);
 
-  // 3. Enqueue the proposal.
-  const queue = getApprovalQueue();
-  const proposal = queue.enqueue({
+  // 3. Enqueue the proposal — unless an identical one arrived while this
+  // call was reflecting. The lookup and the enqueue are adjacent and both
+  // synchronous, so two calls cannot both find nothing and both propose.
+  const arrived = getApprovalQueue().findPendingTwin(identity);
+  if (arrived) return joinProposal(arrived, "write");
+  const proposal = getApprovalQueue().enqueue({
     sessionId: ctx.session.id,
     conversationId: ctx.session.conversationId,
     originConversationId: ctx.session.originConversationId ?? null,
@@ -869,7 +1162,7 @@ async function writeEntityDataSingle(
   });
 
   // 4. Block until decided.
-  const resolved = await queue.waitForResolution(proposal.id);
+  const resolved = await getApprovalQueue().waitForResolution(proposal.id);
 
   if (resolved.status !== "approved") {
     return textResult(
@@ -940,10 +1233,8 @@ async function buildDiffPreview(
 }
 
 /**
- * Apply an approved write. Per-type dispatch.
- *
- * type="message" routes to the local DB. Other types return a note —
- * entity-core MCP routing is its own piece.
+ * Apply an approved write to the local DB. Only type="message" gets this
+ * far — every other type is refused before it can be proposed.
  */
 async function applyWrite(
   ctx: WorkspaceRequestContext,
@@ -952,13 +1243,12 @@ async function applyWrite(
   changes: Record<string, unknown>,
   justification?: string,
 ): Promise<string> {
-  if (type === "message") {
-    return applyMessageWrite(ctx, targetId, changes, justification);
+  if (type !== "message") {
+    throw new Error(
+      `write_entity_data cannot apply type "${type}" from the workspace`,
+    );
   }
-
-  return `${
-    type.charAt(0).toUpperCase() + type.slice(1)
-  } writes route to entity-core MCP (not wired). (Proposal was approved; apply step returned gracefully.)`;
+  return applyMessageWrite(ctx, targetId, changes, justification);
 }
 
 /**
@@ -979,6 +1269,10 @@ async function applyMessageWrite(
     const reason = typeof changes.reason === "string"
       ? changes.reason
       : undefined;
+    const existing = ctx.db.getMessageById(messageId);
+    if (existing?.deletedAt) {
+      return `Message ${messageId} was already soft-deleted — nothing changed (the first delete's archive stands).`;
+    }
     const result = ctx.db.softDeleteMessage(messageId, {
       deletedBy: "entity",
       reason,

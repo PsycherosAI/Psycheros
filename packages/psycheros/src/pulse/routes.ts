@@ -16,13 +16,7 @@ import {
   renderPulseLog,
   renderPulseSettings,
 } from "./templates.ts";
-import {
-  getDisplayTimezone,
-  localDatetimeLocalToUtcIso,
-  localMonthlyToUtcCron,
-  localTimeToUtcCron,
-  localWeeklyToUtcCron,
-} from "./timezone.ts";
+import { getDisplayTimezone, localDatetimeLocalToUtcIso } from "./timezone.ts";
 
 // =============================================================================
 // Form Translation Helpers
@@ -32,10 +26,16 @@ import {
  * Translate friendly form fields into backend-compatible values.
  * Handles: trigger_type, cron_expression, interval_seconds, run_at,
  * inactivity_threshold_seconds from the new user-friendly UI fields.
+ *
+ * Cron presets are stored as LOCAL wall-clock in the display timezone —
+ * the scheduler evaluates them DST-aware. No save-time UTC conversion;
+ * that conversion froze the save-day offset and drifted an hour on
+ * every clock change.
  */
 function translateFormData(body: Record<string, unknown>): {
   triggerType: string;
   cronExpression: string | null;
+  scheduleTimezone: string | null;
   intervalSeconds: number | null;
   runAt: string | null;
   inactivityThresholdSeconds: number | null;
@@ -55,6 +55,7 @@ function translateFormData(body: Record<string, unknown>): {
       return {
         triggerType: "cron",
         cronExpression: null,
+        scheduleTimezone: null,
         intervalSeconds: Math.round(minutes * 60),
         runAt: null,
         inactivityThresholdSeconds: null,
@@ -66,16 +67,10 @@ function translateFormData(body: Record<string, unknown>): {
     if (preset === "daily") {
       const time = (body.dailyTime as string) || "09:00";
       const [hour, min] = time.split(":").map(Number);
-      const tz = getDisplayTimezone();
-      let utcHour = hour, utcMin = min;
-      if (tz) {
-        const converted = localTimeToUtcCron(hour, min, tz);
-        utcHour = converted.utcHour;
-        utcMin = converted.utcMin;
-      }
       return {
         triggerType: "cron",
-        cronExpression: `${utcMin} ${utcHour} * * *`,
+        cronExpression: `${min} ${hour} * * *`,
+        scheduleTimezone: getDisplayTimezone() ?? null,
         intervalSeconds: null,
         runAt: null,
         inactivityThresholdSeconds: null,
@@ -88,17 +83,10 @@ function translateFormData(body: Record<string, unknown>): {
       const time = (body.weeklyTime as string) || "09:00";
       const day = parseInt((body.weeklyDay as string) || "1", 10);
       const [hour, min] = time.split(":").map(Number);
-      const tz = getDisplayTimezone();
-      let utcDay = day, utcHour = hour, utcMin = min;
-      if (tz) {
-        const converted = localWeeklyToUtcCron(day, hour, min, tz);
-        utcDay = converted.utcDayOfWeek;
-        utcHour = converted.utcHour;
-        utcMin = converted.utcMin;
-      }
       return {
         triggerType: "cron",
-        cronExpression: `${utcMin} ${utcHour} * * ${utcDay}`,
+        cronExpression: `${min} ${hour} * * ${day}`,
+        scheduleTimezone: getDisplayTimezone() ?? null,
         intervalSeconds: null,
         runAt: null,
         inactivityThresholdSeconds: null,
@@ -111,17 +99,10 @@ function translateFormData(body: Record<string, unknown>): {
       const time = (body.monthlyTime as string) || "09:00";
       const date = parseInt((body.monthlyDate as string) || "1", 10);
       const [hour, min] = time.split(":").map(Number);
-      const tz = getDisplayTimezone();
-      let utcDate = date, utcHour = hour, utcMin = min;
-      if (tz) {
-        const converted = localMonthlyToUtcCron(date, hour, min, tz);
-        utcDate = converted.utcDayOfMonth;
-        utcHour = converted.utcHour;
-        utcMin = converted.utcMin;
-      }
       return {
         triggerType: "cron",
-        cronExpression: `${utcMin} ${utcHour} ${utcDate} * *`,
+        cronExpression: `${min} ${hour} ${date} * *`,
+        scheduleTimezone: getDisplayTimezone() ?? null,
         intervalSeconds: null,
         runAt: null,
         inactivityThresholdSeconds: null,
@@ -134,6 +115,7 @@ function translateFormData(body: Record<string, unknown>): {
       return {
         triggerType: "cron",
         cronExpression: (body.cronExpression as string) || null,
+        scheduleTimezone: getDisplayTimezone() ?? null,
         intervalSeconds: null,
         runAt: null,
         inactivityThresholdSeconds: null,
@@ -146,6 +128,7 @@ function translateFormData(body: Record<string, unknown>): {
     return {
       triggerType: "cron",
       cronExpression: null,
+      scheduleTimezone: null,
       intervalSeconds: 1800,
       runAt: null,
       inactivityThresholdSeconds: null,
@@ -166,6 +149,7 @@ function translateFormData(body: Record<string, unknown>): {
     return {
       triggerType: "cron",
       cronExpression: null,
+      scheduleTimezone: null,
       intervalSeconds: null,
       runAt,
       inactivityThresholdSeconds: null,
@@ -190,6 +174,7 @@ function translateFormData(body: Record<string, unknown>): {
       return {
         triggerType: "inactivity",
         cronExpression: null,
+        scheduleTimezone: null,
         intervalSeconds: null,
         runAt: null,
         inactivityThresholdSeconds: thresholdSeconds,
@@ -201,6 +186,7 @@ function translateFormData(body: Record<string, unknown>): {
     return {
       triggerType: "inactivity",
       cronExpression: null,
+      scheduleTimezone: null,
       intervalSeconds: null,
       runAt: null,
       inactivityThresholdSeconds: thresholdSeconds,
@@ -213,6 +199,7 @@ function translateFormData(body: Record<string, unknown>): {
   return {
     triggerType,
     cronExpression: null,
+    scheduleTimezone: null,
     intervalSeconds: null,
     runAt: null,
     inactivityThresholdSeconds: null,
@@ -381,6 +368,7 @@ export async function handleCreatePulse(
         | "webhook"
         | "filesystem",
       cronExpression: schedule.cronExpression,
+      scheduleTimezone: schedule.scheduleTimezone,
       intervalSeconds: schedule.intervalSeconds,
       runAt: schedule.runAt,
       inactivityThresholdSeconds: schedule.inactivityThresholdSeconds,
@@ -464,6 +452,7 @@ export async function handleUpdatePulse(
         | "webhook"
         | "filesystem",
       cronExpression: schedule.cronExpression,
+      scheduleTimezone: schedule.scheduleTimezone,
       intervalSeconds: schedule.intervalSeconds,
       runAt: schedule.runAt,
       inactivityThresholdSeconds: schedule.inactivityThresholdSeconds,
@@ -492,6 +481,54 @@ export async function handleUpdatePulse(
     const updated = ctx.db.getPulse(pulseId)!;
     const conversations = ctx.db.listConversations();
     const html = renderPulseEditor(updated, conversations);
+    return new Response(html, {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return new Response(JSON.stringify({ error: msg }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+}
+
+/**
+ * Handle POST /api/pulses/:id/toggle — Flip a pulse's enabled state
+ * from the list view, without opening the editor. Re-registers (or
+ * removes) the pulse's trigger surface exactly like a full edit save.
+ * Returns the refreshed Pulse settings view (HTMX swap of #chat).
+ */
+export async function handleTogglePulse(
+  ctx: RouteContext,
+  pulseId: string,
+): Promise<Response> {
+  const existing = ctx.db.getPulse(pulseId);
+  if (!existing) {
+    return new Response(JSON.stringify({ error: "Pulse not found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  try {
+    await ctx.db.updatePulse(pulseId, { enabled: !existing.enabled });
+
+    const engine =
+      (ctx as RouteContext & { pulseEngine?: PulseEngine }).pulseEngine;
+    const updated = ctx.db.getPulse(pulseId);
+    if (engine && updated) {
+      engine.removeTriggers(existing);
+      if (updated.enabled) {
+        engine.registerTriggers(updated);
+      }
+    }
+
+    const pulses = ctx.db.listPulses();
+    const html = renderPulseSettings(
+      pulses,
+      (id) => ctx.db.getPulseStats(id),
+    );
     return new Response(html, {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });

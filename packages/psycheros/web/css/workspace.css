@@ -9,75 +9,6 @@
  */
 
 /* ============================================================================
- * FAB — floating action button next to voice call
- * ========================================================================== */
-
-.workspace-fab {
-  transition: opacity 200ms ease, transform 200ms ease;
-}
-
-.workspace-fab.is-shown {
-  display: flex !important;
-}
-
-.workspace-fab.is-active {
-  border-color: var(--c-accent);
-  background-color: var(--c-accent-muted);
-}
-
-.workspace-fab.is-active::after {
-  content: "";
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 2px solid var(--c-accent);
-  opacity: 0.5;
-  animation: workspace-pulse 1.8s ease-in-out infinite;
-  pointer-events: none;
-}
-
-@keyframes workspace-pulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.5;
-  }
-  50% {
-    transform: scale(1.18);
-    opacity: 0;
-  }
-}
-
-/**
- * Stalled state — amber border + slower pulse. Purely informational: the
- * supervisor's heartbeat watchdog marks a session stalled when no OpenCode
- * events have fired for ~90s and it isn't waiting on a user query/approval.
- * The 5-min hard timeout still kills the subprocess; this is the early
- * warning so the user knows "running" actually means "stuck."
- */
-.workspace-fab.is-stalled {
-  border-color: var(--c-warning);
-  background-color: var(--c-warning-subtle);
-}
-
-.workspace-fab.is-stalled.is-active::after {
-  border-color: var(--c-warning);
-  animation: workspace-stalled-pulse 3s ease-in-out infinite;
-}
-
-@keyframes workspace-stalled-pulse {
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.6;
-  }
-  50% {
-    transform: scale(1.12);
-    opacity: 0.2;
-  }
-}
-
-/* ============================================================================
  * Workspace conversation body — terminal aesthetic
  * Applied when body has .workspace-mode class (set by JS when conversation
  * sourceType === "workspace").
@@ -287,7 +218,7 @@ body.workspace-mode .chat::before {
 }
 
 /* ============================================================================
- * Workspace session list — dropdown when FAB clicked
+ * Workspace session list — opened from the state sub-bar or the drawer row
  * ========================================================================== */
 
 .workspace-list-dropdown {
@@ -374,7 +305,7 @@ body.workspace-mode .chat::before {
 }
 
 /* Pending questions section — recovery path for suspended queries (plan §14).
- * Reuses session-row patterns with amber accent to match the FAB `!` badge. */
+ * Reuses session-row patterns with an amber accent. */
 .workspace-list-dropdown .list-header-pending {
   color: var(--c-warning);
   border-bottom-color: var(--c-warning-subtle);
@@ -482,12 +413,27 @@ body.workspace-mode .chat::before {
  * NOT top-right (crowded on mobile).
  * ========================================================================== */
 
-.workspace-toast {
+/* One stack holds every workspace toast — approvals and questions — and
+   owns the fixed position. Each toast used to pin itself to this spot, so
+   the second landed on top of the first and hid it. */
+.workspace-toast-stack {
   position: fixed;
   bottom: calc(76px + env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
   width: min(420px, calc(100vw - 24px));
+  /* The stack scrolls internally rather than growing past the chat bar. */
+  max-height: calc(100vh - 100px - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 200;
+}
+
+.workspace-toast {
+  flex: 0 0 auto;
+  width: 100%;
   /* Cap height so long questions don't push input/buttons off-screen.
      Scroll internally if content overflows. */
   max-height: calc(100vh - 100px - env(safe-area-inset-bottom));
@@ -500,18 +446,17 @@ body.workspace-mode .chat::before {
   font-size: 0.85em;
   color: var(--c-text-terminal);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-  z-index: 200;
   animation: workspace-toast-in 220ms ease-out;
   cursor: pointer;
 }
 
 @keyframes workspace-toast-in {
   from {
-    transform: translate(-50%, 20px);
+    transform: translateY(20px);
     opacity: 0;
   }
   to {
-    transform: translate(-50%, 0);
+    transform: translateY(0);
     opacity: 1;
   }
 }
@@ -725,7 +670,7 @@ body.workspace-mode .chat::before {
 
 @keyframes workspace-toast-out {
   to {
-    transform: translate(-50%, 20px);
+    transform: translateY(20px);
     opacity: 0;
   }
 }
@@ -739,13 +684,13 @@ body.workspace-mode .chat::before {
     width: 420px;
   }
 
-  .workspace-toast {
+  .workspace-toast-stack {
     bottom: auto;
     top: calc(60px + env(safe-area-inset-top));
     right: 12px;
     left: auto;
     transform: none;
-    /* Desktop: cap height to viewport minus top offset + safe margins. */
+    /* Desktop: cap the stack at the viewport minus top offset + margins. */
     max-height: calc(100vh - 100px - env(safe-area-inset-top));
     width: 360px;
   }
@@ -1116,26 +1061,6 @@ body.workspace-mode .chat::before {
   50% {
     opacity: 0;
   }
-}
-
-/**
- * Completion flash — brief green state when a workspace finishes. Driven by
- * flashFabComplete() on the workspace_async_complete SSE event; the next
- * status poll re-evaluates (and hides the FAB if no sessions remain).
- */
-.workspace-fab.is-complete {
-  border-color: var(--c-success);
-  background-color: var(--c-success-subtle);
-}
-
-.workspace-fab.is-complete::after {
-  content: "";
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 2px solid var(--c-success);
-  opacity: 0.4;
-  pointer-events: none;
 }
 
 /* ============================================================================

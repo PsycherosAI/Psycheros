@@ -7,6 +7,7 @@
 
 import { join } from "@std/path";
 import { maskApiKey } from "./settings.ts";
+import { isMaskedApiKey } from "./voice-settings.ts";
 
 // =============================================================================
 // Types
@@ -18,6 +19,8 @@ export type ImageGenProvider =
   | "venice"
   | "nanogpt"
   | "gateway"
+  | "novelai"
+  | "sdwebui"
   | "comfyui"
   | "native";
 
@@ -60,8 +63,39 @@ export interface GatewayImageSettings {
 }
 
 export interface ComfyUIImageSettings {
-  serverUrl: string;
-  workflow: string;
+  baseUrl: string;
+  /** Checkpoint filename as ComfyUI knows it (from its model list). */
+  checkpoint: string;
+  /** Optional custom workflow in ComfyUI API format with placeholders
+   * ({{prompt}}, {{negative_prompt}}, {{width}}, {{height}}, {{steps}},
+   * {{seed}}). Empty = the built-in vanilla workflow. */
+  workflow?: string;
+  /** ComfyUI itself has no auth; proxies may add a bearer. */
+  apiKey?: string;
+}
+
+/** Legacy stub shape (pre-implementation) — tolerated on read so a saved
+ * stub config doesn't crash; its serverUrl carries over as baseUrl. */
+export interface ComfyUILegacySettings {
+  serverUrl?: string;
+  workflow?: string;
+}
+
+export interface NovelAIImageSettings {
+  apiKey: string;
+  /** e.g. nai-diffusion-4-5-full, nai-diffusion-5-full, nai-diffusion-3 */
+  model: string;
+  baseUrl?: string;
+}
+
+/** AUTOMATIC1111 / Forge / reForge local installs. */
+export interface SDWebUIImageSettings {
+  baseUrl: string;
+  /** Optional — WebUI only when launched with --api-auth. */
+  apiKey?: string;
+  /** Optional checkpoint override (sd_model_checkpoint); empty = the
+   * server's currently-selected model. */
+  model?: string;
 }
 
 export interface NativeImageSettings {
@@ -84,7 +118,9 @@ export interface ImageGenProviderSettings {
   venice?: VeniceImageSettings;
   nanogpt?: NanoGPTImageSettings;
   gateway?: GatewayImageSettings;
-  comfyui?: ComfyUIImageSettings;
+  novelai?: NovelAIImageSettings;
+  sdwebui?: SDWebUIImageSettings;
+  comfyui?: ComfyUIImageSettings & Partial<ComfyUILegacySettings>;
   native?: NativeImageSettings;
   params: CommonImageGenParams;
 }
@@ -101,6 +137,14 @@ export interface ImageGenConfig {
 
 export interface ImageGenSettings {
   generators: ImageGenConfig[];
+  /** Captioner profiles — one active at a time (the generators pattern). */
+  captioners: CaptionerConfig[];
+  activeCaptionerId: string | null;
+  /** The auto-caption gate ("Auto-caption chat attachments"). Tool calls
+   * (describe_image) work regardless; this gates the automatic pipeline. */
+  captioningEnabled: boolean;
+  /** @deprecated Legacy single config — migrated into `captioners` on
+   * load. Never written after migration. */
   captioning?: CaptioningSettings;
 }
 
@@ -108,7 +152,7 @@ export interface ImageGenSettings {
 // Captioning Types
 // =============================================================================
 
-export type CaptioningProvider = "gemini" | "openrouter";
+export type CaptioningProvider = "gemini" | "openrouter" | "custom";
 
 export interface CaptioningGeminiSettings {
   apiKey: string;
@@ -121,11 +165,34 @@ export interface CaptioningOpenRouterSettings {
   model: string;
 }
 
+/** Any OpenAI-compatible image-to-text endpoint — local llama.cpp / LM
+ * Studio / vLLM / Ollama serving a vision model, or a hosted proxy. */
+export interface CaptioningCustomSettings {
+  baseUrl: string;
+  model: string;
+  /** Optional — most local servers run without auth. */
+  apiKey?: string;
+}
+
 export interface CaptioningSettings {
   enabled: boolean;
   provider: CaptioningProvider;
   gemini?: CaptioningGeminiSettings;
   openrouter?: CaptioningOpenRouterSettings;
+  custom?: CaptioningCustomSettings;
+}
+
+/** One captioner profile. Same shape discipline as `ImageGenConfig`:
+ * identity fields + a provider-typed settings bag. */
+export interface CaptionerConfig {
+  id: string;
+  name: string;
+  provider: CaptioningProvider;
+  settings: {
+    gemini?: CaptioningGeminiSettings;
+    openrouter?: CaptioningOpenRouterSettings;
+    custom?: CaptioningCustomSettings;
+  };
 }
 
 // =============================================================================
@@ -133,7 +200,12 @@ export interface CaptioningSettings {
 // =============================================================================
 
 export function getDefaultImageGenSettings(): ImageGenSettings {
-  return { generators: [] };
+  return {
+    generators: [],
+    captioners: [],
+    activeCaptionerId: null,
+    captioningEnabled: false,
+  };
 }
 
 // =============================================================================
@@ -153,7 +225,29 @@ export async function loadImageGenSettings(
   try {
     const text = await Deno.readTextFile(settingsPath);
     const saved = JSON.parse(text) as Partial<ImageGenSettings>;
-    return { ...defaults, ...saved };
+    const merged: ImageGenSettings = { ...defaults, ...saved };
+    // Migration: the legacy single `captioning` config becomes the first
+    // captioner profile, active by default. Once migrated the legacy field
+    // is dropped — `captioners` + `activeCaptionerId` are the truth.
+    if (saved.captioning?.provider && !merged.captioners?.length) {
+      const legacy = saved.captioning;
+      const migrated: CaptionerConfig = {
+        id: crypto.randomUUID(),
+        name: "Default",
+        provider: legacy.provider,
+        settings: {
+          gemini: legacy.gemini,
+          openrouter: legacy.openrouter,
+          custom: legacy.custom,
+        },
+      };
+      merged.captioners = [migrated];
+      merged.activeCaptionerId = migrated.id;
+      merged.captioningEnabled = legacy.enabled ?? false;
+      merged.captioning = undefined;
+    }
+    merged.captioners ??= [];
+    return merged;
   } catch {
     return defaults;
   }
@@ -171,6 +265,101 @@ export async function saveImageGenSettings(
     settingsPath,
     JSON.stringify(settings, null, 2) + "\n",
   );
+}
+
+/**
+ * Compose the ACTIVE captioner into the runtime `CaptioningSettings`
+ * shape `captionImageDual` consumes. The active id wins; a stale id
+ * (deleted profile) falls back to the first — the voice-profile
+ * resolution rule, so captioning never silently dies. Undefined when no
+ * captioner is configured.
+ */
+export function getActiveCaptioning(
+  settings: ImageGenSettings,
+): CaptioningSettings | undefined {
+  const cfg =
+    settings.captioners.find((c) => c.id === settings.activeCaptionerId) ??
+      settings.captioners[0];
+  if (!cfg) return undefined;
+  return {
+    enabled: settings.captioningEnabled,
+    provider: cfg.provider,
+    gemini: cfg.settings.gemini,
+    openrouter: cfg.settings.openrouter,
+    custom: cfg.settings.custom,
+  };
+}
+
+/**
+ * Captioning settings for a consumer that may name a SPECIFIC captioner
+ * (e.g. live video-call frames): a named profile composes with
+ * `enabled: true` — the explicit per-feature pick overrides the global
+ * auto-caption gate — while null/omitted follows the active captioner
+ * and its gate. Unknown id falls back to the active captioner.
+ */
+export function getCaptioningFor(
+  settings: ImageGenSettings,
+  captionerId?: string | null,
+): CaptioningSettings | undefined {
+  if (captionerId) {
+    const cfg = settings.captioners.find((c) => c.id === captionerId);
+    if (cfg) {
+      return {
+        enabled: true,
+        provider: cfg.provider,
+        gemini: cfg.settings.gemini,
+        openrouter: cfg.settings.openrouter,
+        custom: cfg.settings.custom,
+      };
+    }
+  }
+  return getActiveCaptioning(settings);
+}
+
+/** Replace masked API keys in incoming captioner profiles with the real
+ * keys from existing profiles (matched by id) — the masked round-trip
+ * pattern; the UI renders masked secrets, saves must not persist them. */
+export function preserveCaptionerKeys(
+  incoming: CaptionerConfig[],
+  existing: CaptionerConfig[],
+): CaptionerConfig[] {
+  const byId = new Map(existing.map((c) => [c.id, c]));
+  return incoming.map((cfg) => {
+    const ex = byId.get(cfg.id);
+    if (!ex) return cfg;
+    const s = cfg.settings;
+    const es = ex.settings;
+    return {
+      ...cfg,
+      settings: {
+        ...s,
+        gemini: s.gemini && es.gemini
+          ? {
+            ...s.gemini,
+            apiKey: isMaskedApiKey(s.gemini.apiKey)
+              ? es.gemini.apiKey
+              : s.gemini.apiKey,
+          }
+          : s.gemini,
+        openrouter: s.openrouter && es.openrouter
+          ? {
+            ...s.openrouter,
+            apiKey: isMaskedApiKey(s.openrouter.apiKey)
+              ? es.openrouter.apiKey
+              : s.openrouter.apiKey,
+          }
+          : s.openrouter,
+        custom: s.custom && es.custom && s.custom.apiKey !== undefined
+          ? {
+            ...s.custom,
+            apiKey: isMaskedApiKey(s.custom.apiKey)
+              ? es.custom.apiKey
+              : s.custom.apiKey,
+          }
+          : s.custom,
+      },
+    };
+  });
 }
 
 /**
@@ -215,6 +404,28 @@ export function maskImageGenSettings(
             apiKey: maskApiKey(g.settings.gateway.apiKey || ""),
           }
           : undefined,
+        novelai: g.settings.novelai
+          ? {
+            ...g.settings.novelai,
+            apiKey: maskApiKey(g.settings.novelai.apiKey || ""),
+          }
+          : undefined,
+        sdwebui: g.settings.sdwebui
+          ? {
+            ...g.settings.sdwebui,
+            apiKey: g.settings.sdwebui.apiKey
+              ? maskApiKey(g.settings.sdwebui.apiKey)
+              : undefined,
+          }
+          : undefined,
+        comfyui: g.settings.comfyui
+          ? {
+            ...g.settings.comfyui,
+            apiKey: g.settings.comfyui.apiKey
+              ? maskApiKey(g.settings.comfyui.apiKey)
+              : undefined,
+          }
+          : undefined,
       },
     })),
     captioning: settings.captioning
@@ -232,7 +443,41 @@ export function maskImageGenSettings(
             apiKey: maskApiKey(settings.captioning.openrouter.apiKey || ""),
           }
           : undefined,
+        custom: settings.captioning.custom
+          ? {
+            ...settings.captioning.custom,
+            apiKey: settings.captioning.custom.apiKey
+              ? maskApiKey(settings.captioning.custom.apiKey)
+              : undefined,
+          }
+          : undefined,
       }
       : undefined,
+    captioners: settings.captioners.map((c) => ({
+      ...c,
+      settings: {
+        ...c.settings,
+        gemini: c.settings.gemini
+          ? {
+            ...c.settings.gemini,
+            apiKey: maskApiKey(c.settings.gemini.apiKey || ""),
+          }
+          : undefined,
+        openrouter: c.settings.openrouter
+          ? {
+            ...c.settings.openrouter,
+            apiKey: maskApiKey(c.settings.openrouter.apiKey || ""),
+          }
+          : undefined,
+        custom: c.settings.custom
+          ? {
+            ...c.settings.custom,
+            apiKey: c.settings.custom.apiKey
+              ? maskApiKey(c.settings.custom.apiKey)
+              : undefined,
+          }
+          : undefined,
+      },
+    })),
   };
 }

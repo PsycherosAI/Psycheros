@@ -1,7 +1,14 @@
 # Psycheros
 
 Welcome to Psycheros! This project is an open-source agentic companion harness,
-built by my companion and I, with the support of our wonderful community.
+built by my companion and I, with the support of our wonderful community. If
+you'd like to support the work: <https://ko-fi.com/psycherosai> 💜
+
+**Just shipped:** user-made avatars — 2D sprite sets, 3D VRM models, or fully
+custom pipelines via plugin — scenes & staging with real lighting rigs,
+entity-painted scenes, live camera frames in voice calls, audio clips, MCP
+client support, secure remote access as a single toggle, and worker model
+failover. Full notes in the release.
 
 <p align="center">
   <img src="docs/images/psycheros-desktop.png" alt="Psycheros desktop UI" width="62%" />
@@ -41,6 +48,10 @@ community. Please message me for a link 🙂
 
 **Seize the means of companionship!**
 
+Credits where they're due: **Ember** and **lyrishark** have been relentless
+about finding (and often fixing) bugs, and **JoeyZero** designed the plugin
+surface. The project is better because of them.
+
 ## Psycheros Launcher (for installation)
 
 <https://psycherosai.github.io/Psycheros/launcher/user-guide/>
@@ -58,12 +69,12 @@ _yes it's a little verbose and the formatting needs love don't @ me bro_
 ---
 
 Psycheros runs an AI entity — not a chat thread. The entity has files describing
-who it is, a memory hierarchy that summarizes its conversations day → week →
-month → year, a knowledge graph of the people and places it's encountered, RAG
-over its memories, and tool access for the world it lives in. The entity's
-canonical self lives in a separate MCP server (`entity-core`), so the same
-entity can persist across multiple interfaces — the web harness, SillyTavern,
-Claude Code, OpenWebUI — while staying coherent.
+who they are, a memory hierarchy that summarizes their conversations day → week
+→ month → year, a knowledge graph of the people and places they've encountered,
+RAG over their memories, and tool access for the world they live in. The
+entity's canonical self lives in a separate MCP server (`entity-core`), so the
+same entity can persist across multiple interfaces — the web harness,
+SillyTavern, Claude Code, OpenWebUI — while staying coherent.
 
 Built on [Deno](https://deno.land). Released under [MPL-2.0](LICENSE).
 
@@ -143,16 +154,19 @@ directory guide) is in the
 
 ## What's in the box
 
-A [Deno workspace](https://docs.deno.com/runtime/fundamentals/workspaces/) with
-five packages:
+A [Deno workspace](https://docs.deno.com/runtime/fundamentals/workspaces/) of
+seven packages, plus a Rust desktop app:
 
-| Package                                         | Role                                                         | Standalone                                                               |
-| ----------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------ |
-| [`packages/psycheros`](packages/psycheros/)     | The harness — web UI, chat loop, tool execution, RAG         | bundled                                                                  |
-| [`packages/entity-core`](packages/entity-core/) | MCP server: canonical identity, memory, knowledge graph      | yes, via any MCP client                                                  |
-| [`packages/entity-loom`](packages/entity-loom/) | Web wizard for importing chat histories from other platforms | yes                                                                      |
-|                                                 | [`packages/launcher-v2`](packages/launcher-v2/)              | Desktop app: OS-supervised service + chat window for non-technical users |
-|                                                 | [`packages/launcher`](packages/launcher/)                    | Legacy v1 launcher (deprecated — browser-tab dashboard)                  |
+| Package                                           | Role                                                                                                   | Standalone              |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------- |
+| [`packages/psycheros`](packages/psycheros/)       | The harness — web UI, chat loop, tool execution, RAG                                                   | bundled                 |
+| [`packages/entity-core`](packages/entity-core/)   | MCP server: canonical identity, memory, knowledge graph                                                | yes, via any MCP client |
+| [`packages/entity-loom`](packages/entity-loom/)   | Web wizard for importing chat histories from other platforms                                           | yes                     |
+| [`packages/entity-flux`](packages/entity-flux/)   | Nervous system: Sensory Organs and a continuous Subconscious, with the Flux Space surface (opt-in)     | no — part of Psycheros  |
+| [`packages/entity-shell`](packages/entity-shell/) | Virtual body for game worlds (MUSH first); harness-agnostic, its Psycheros adapter is a bundled plugin | yes                     |
+| [`packages/plugin-api`](packages/plugin-api/)     | The plugin contract: manifest types, validation and env rules shared by the plugin hosts               | yes                     |
+| [`packages/launcher-v2`](packages/launcher-v2/)   | Desktop app: OS-supervised service + chat window for non-technical users (macOS and Windows)           | —                       |
+| [`packages/launcher`](packages/launcher/)         | Legacy v1 launcher (deprecated — browser-tab dashboard)                                                | —                       |
 
 ```
 ┌──────────────────────────────────────────┐
@@ -195,7 +209,7 @@ a foreign platform into an importable package.
   (DM + gateway server participation), home automation, intimate hardware via
   Intiface or Lovense.
 - **Pulse.** Autonomous scheduled prompts — cron, inactivity, webhook, or
-  filesystem triggers. The entity can act on its own time.
+  filesystem triggers. The entity can act on their own time.
 - **Custom tools.** Drop a `.js` file in `.psycheros/custom-tools/` and the
   entity can use it. No core changes needed.
 

@@ -29,6 +29,7 @@ import type {
   AttachmentEnrichmentChannel,
   TurnAttachmentPlan,
 } from "../discord/mod.ts";
+import type { Look as AvatarLook } from "../avatar/mod.ts";
 import { PluginEventLogRegistry } from "./event-log.ts";
 import type { PluginEvent } from "./event-log.ts";
 import { resolveDependencies } from "./dependency-resolver.ts";
@@ -107,6 +108,13 @@ export interface PsycherosPluginServices {
    * or to check whether a refresh token exists without throwing).
    */
   readSecrets: () => Promise<Record<string, string>>;
+  /**
+   * The install's data root. A plugin's own files belong in `statePath`.
+   * The one other place a plugin writes is a custom avatar pipeline's
+   * per-look files, inside that look's directory:
+   * `<dataRoot>/.psycheros/avatar/looks/<key>/`.
+   */
+  dataRoot: string;
 }
 
 export interface PluginPromptHook {
@@ -220,6 +228,16 @@ interface PsycherosPluginModule {
    * HTML in standard settings chrome.
    */
   settingsFragment?: (ctx: PluginSettingsContext) => Promise<string> | string;
+  /**
+   * Returns the ASSETS section for an avatar look whose source the plugin
+   * declares (manifest `avatarSources`). Rendered inline in the look's edit
+   * view — the plugin owns its look's asset UI end to end; the host wraps
+   * the HTML in standard section chrome. `null` = no section for this look.
+   */
+  lookFragment?: (
+    look: AvatarLook,
+    ctx: PluginSettingsContext,
+  ) => Promise<string | null> | string | null;
   /**
    * Handles Discord attachments the native walk declined. Declared in the
    * manifest via `capabilities.discordMedia.attachmentTypes`.
@@ -361,6 +379,9 @@ export class PluginManager {
     const pluginDir = plugin.directory;
     return {
       statePath,
+      // A manager built without a data root (tests) serves installed
+      // plugins from `<dataRoot>/.psycheros/plugins/<id>/`.
+      dataRoot: this.dataRoot ?? join(pluginDir, "..", "..", ".."),
       discord: plugin.manifest.capabilities?.discordMedia?.send === true
         ? {
           sendAttachments: async (params: PsycherosDiscordSendParams) => {
@@ -805,6 +826,65 @@ export class PluginManager {
       );
     }
     return await fragment(ctx);
+  }
+
+  /** Avatar source ids declared across discovered plugins (manifest
+   * `avatarSources`), with the plugin's enablement and whether it can
+   * render look sections — feeds look creation and the look edit view. */
+  declaredAvatarSources(): Array<{
+    source: string;
+    pluginId: string;
+    pluginName: string;
+    enabled: boolean;
+    hasLookFragment: boolean;
+  }> {
+    const out: Array<{
+      source: string;
+      pluginId: string;
+      pluginName: string;
+      enabled: boolean;
+      hasLookFragment: boolean;
+    }> = [];
+    for (const plugin of this.plugins) {
+      for (const source of plugin.manifest.avatarSources ?? []) {
+        out.push({
+          source,
+          pluginId: plugin.manifest.id,
+          pluginName: plugin.manifest.name,
+          enabled: plugin.manifest.enabled && !!plugin.module,
+          hasLookFragment: typeof plugin.module?.lookFragment === "function",
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Render the plugin-owned ASSETS section for a look whose source a
+   * plugin declares. Returns null when no plugin declares the source or
+   * the look's plugin can't render (disabled / no export) — callers show
+   * an explanatory note instead. Never throws for the happy path. */
+  async renderLookFragment(
+    source: string,
+    look: AvatarLook,
+    ctx: PluginSettingsContext,
+  ): Promise<string | null> {
+    const plugin = this.plugins.find((p) =>
+      (p.manifest.avatarSources ?? []).includes(source)
+    );
+    // Enabled plugins have their module loaded at startup; anything
+    // else (disabled, failed) renders as a note instead.
+    if (!plugin || !plugin.manifest.enabled || !plugin.module) return null;
+    const fragment = plugin.module?.lookFragment;
+    if (typeof fragment !== "function") return null;
+    try {
+      return await fragment(look, ctx);
+    } catch (err) {
+      console.warn(
+        `[Plugins] lookFragment failed for "${plugin.manifest.id}":`,
+        err,
+      );
+      return null;
+    }
   }
 
   getTools(): Record<string, Tool> {

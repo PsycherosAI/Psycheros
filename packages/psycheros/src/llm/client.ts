@@ -23,6 +23,7 @@ import { recordChunk, recordFirstByte } from "../metrics/mod.ts";
 import {
   detectModelCapabilities,
   filterSamplingParams,
+  supportsReasoningEffortParam,
 } from "./model-capabilities.ts";
 
 /**
@@ -92,6 +93,33 @@ function estimateContentChars(content: ChatContent): number {
     // for request logging without pretending data URL bytes are prompt text.
     return sum + 1200;
   }, 0);
+}
+
+/**
+ * Endpoint-and-model pairs whose provider refused function tools together
+ * with reasoning, and that now get `reasoning_effort: "none"` whenever a
+ * request carries tools. OpenAI's gpt-5.6 family does this on chat
+ * completions, and there the model's default reasoning already counts: a
+ * request with no effort setting at all is refused too, so no profile setting
+ * could avoid it. Learned from the provider's own rejection, so a model name
+ * needs no rule here.
+ */
+const reasoningOffWithTools = new Set<string>();
+
+/** The provider's message when it refused tools with reasoning, else null. */
+async function reasoningWithToolsRefusal(
+  copy: Response,
+): Promise<string | null> {
+  try {
+    const body = await copy.json();
+    const message = body?.error?.message;
+    return typeof message === "string" &&
+        /function tools with reasoning_effort are not supported/i.test(message)
+      ? message
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -487,6 +515,25 @@ export class LLMClient {
         request.reasoning = {};
       }
       // Other providers: reasoning tokens returned automatically if model supports them
+
+      // Reasoning effort — free-form write-in, sent verbatim when the
+      // family accepts the param (or OpenRouter normalizes it). Known
+      // families without the param drop it: a stale effort value after a
+      // model switch must not 400 the turn.
+      const effort = this.config.reasoningEffort?.trim();
+      if (effort) {
+        if (
+          provider === "openrouter" || baseUrl.includes("openrouter.ai")
+        ) {
+          request.reasoning = { ...(request.reasoning ?? {}), effort };
+        } else if (supportsReasoningEffortParam(this.config.model)) {
+          request.reasoning_effort = effort;
+        } else {
+          console.warn(
+            `[LLM] Model "${this.config.model}" does not support a reasoning-effort parameter — "${effort}" stripped from request`,
+          );
+        }
+      }
     }
 
     if (tools && tools.length > 0) {
@@ -499,13 +546,17 @@ export class LLMClient {
       this.config.temperature;
     const effectiveMaxTokens = options?.maxTokens ?? this.config.maxTokens;
 
-    // Filter parameters against the model's capabilities
-    const { params, stripped } = filterSamplingParams(this.config.model, {
+    // Filter parameters against the model's capabilities. With the
+    // default-sampling switch on, only the token limit goes in.
+    const sampling = this.config.useDefaultSampling === true ? {} : {
       temperature: effectiveTemperature,
       topP: this.config.topP,
       topK: this.config.topK,
       frequencyPenalty: this.config.frequencyPenalty,
       presencePenalty: this.config.presencePenalty,
+    };
+    const { params, stripped } = filterSamplingParams(this.config.model, {
+      ...sampling,
       maxTokens: effectiveMaxTokens,
     });
 
@@ -554,12 +605,18 @@ export class LLMClient {
    * Make the HTTP request to the API with a connection timeout.
    * Retries on transient errors (rate limit, 5xx, network) with exponential backoff.
    *
+   * A 400 that refuses function tools with reasoning sends the request once more
+   * with reasoning off, and remembers that for the model.
    * @throws LLMError on permanent failures or after exhausting retries
    */
   private async makeRequest(request: ChatRequest): Promise<Response> {
     const maxRetries = this.config.maxRetries ?? 3;
     const baseDelayMs = 1000;
     const jitterMs = 500;
+    const endpoint = `${this.config.baseUrl}|${this.config.model}`;
+    if (request.tools?.length && reasoningOffWithTools.has(endpoint)) {
+      request.reasoning_effort = "none";
+    }
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const connectTimeout = this.config.connectTimeout ?? 180_000;
@@ -649,6 +706,22 @@ export class LLMClient {
         }
         // Exhausted retries — return the error response and let the caller handle it
         return response;
+      }
+
+      // A model that refused tools with reasoning goes again with reasoning
+      // off — once. A second refusal is returned for the caller to raise.
+      if (
+        status === 400 && request.tools?.length &&
+        request.reasoning_effort !== "none"
+      ) {
+        const refusal = await reasoningWithToolsRefusal(response.clone());
+        if (refusal) {
+          reasoningOffWithTools.add(endpoint);
+          console.warn(
+            `[LLM] ${this.config.model} at ${this.config.baseUrl} refused function tools with reasoning on: "${refusal}" — sending reasoning_effort "none" with tools from now on`,
+          );
+          return await this.makeRequest(request);
+        }
       }
 
       return response;
@@ -922,11 +995,22 @@ export function createWorkerClient(
 }
 
 /**
+ * The most a worker model is ever allowed to answer with. The worker does
+ * small jobs — titles, daily memories, summaries — and a main model's token
+ * limit can exceed what a smaller worker accepts.
+ */
+export const WORKER_MAX_TOKENS = 8_192;
+
+/**
  * Create an LLM client from a connection profile.
  *
  * @param profile - The connection profile to use
  * @param options - Optional overrides:
- *   - useWorker: Use the profile's workerModel instead of the main model
+ *   - useWorker: Use the profile's workerModel instead of the main model.
+ *     A worker takes none of the connection's sampling settings and none of
+ *     its thinking settings — only a token limit, capped at
+ *     WORKER_MAX_TOKENS: it is often a different model behind the same
+ *     connection, and one that refuses a setting would fail every small job.
  *   - thinkingEnabled: Override the profile's thinking setting
  *   - persistentReasoningIntraTurn: Override the profile's persistent-reasoning setting
  * @throws LLMError if the profile has no API key
@@ -946,29 +1030,114 @@ export function createClientFromProfile(
     );
   }
 
+  const worker = options?.useWorker === true;
   const config: LLMConfig = {
     baseUrl: profile.baseUrl,
     apiKey: profile.apiKey,
-    model: options?.useWorker && profile.workerModel
-      ? profile.workerModel
-      : profile.model,
+    model: worker && profile.workerModel ? profile.workerModel : profile.model,
     thinkingEnabled: options?.thinkingEnabled ??
-      (options?.useWorker ? false : profile.thinkingEnabled),
+      (worker ? false : profile.thinkingEnabled),
+    // Effort rides only the main model with thinking on — worker clients
+    // run thinking off, and the client gates the send behind thinkingEnabled.
+    ...(worker || options?.thinkingEnabled === false
+      ? {}
+      : { reasoningEffort: profile.reasoningEffort }),
     persistentReasoningIntraTurn: resolvePersistentReasoningIntraTurn(
       profile,
       options,
     ),
     provider: profile.provider,
-    temperature: profile.temperature,
-    topP: profile.topP,
-    topK: profile.topK,
-    frequencyPenalty: profile.frequencyPenalty,
-    presencePenalty: profile.presencePenalty,
-    maxTokens: profile.maxTokens,
+    ...(worker
+      ? {
+        // No sampling setting reaches a worker — not even a per-call
+        // temperature, which the default-sampling switch withholds too.
+        maxTokens: Math.min(profile.maxTokens, WORKER_MAX_TOKENS),
+        useDefaultSampling: true,
+      }
+      : {
+        temperature: profile.temperature,
+        topP: profile.topP,
+        topK: profile.topK,
+        frequencyPenalty: profile.frequencyPenalty,
+        presencePenalty: profile.presencePenalty,
+        maxTokens: profile.maxTokens,
+        useDefaultSampling: profile.useDefaultSampling,
+      }),
     ...parseTimeoutEnvVars(),
   };
 
+  // A worker with a main model behind it hands a failed job to that model.
+  // With no worker named, the client is the main model already.
+  if (worker && profile.workerModel && profile.workerModel !== profile.model) {
+    return new WorkerClient(
+      config,
+      profile.workerModel,
+      () => createClientFromProfile(profile),
+    );
+  }
   return new LLMClient(config);
+}
+
+/**
+ * Whether a failed worker job is worth asking the main model for. A refused
+ * key is not: the main model stands behind the same one.
+ */
+function handsOver(error: unknown): boolean {
+  return !(error instanceof LLMError &&
+    (error.statusCode === 401 || error.statusCode === 403));
+}
+
+/**
+ * A worker client that hands its job to the main model when the worker fails
+ * before producing anything.
+ *
+ * The worker is often a different model behind the same connection — its
+ * name mistyped, since retired, out of room for the request — and the jobs
+ * it does (titles, daily memories, result summaries) matter more than which
+ * model does them. `chatStream` makes its request before it yields a chunk,
+ * so every such failure lands with nothing written yet and the main model
+ * can start the job clean. A failure after text has begun stays the
+ * caller's, as it is for any client.
+ */
+class WorkerClient extends LLMClient {
+  private main: LLMClient | null = null;
+
+  constructor(
+    config: LLMConfig,
+    private readonly workerModel: string,
+    private readonly buildMain: () => LLMClient,
+  ) {
+    super(config);
+  }
+
+  override async *chatStream(
+    messages: ChatMessage[],
+    tools?: ToolDefinition[],
+    options?: {
+      temperature?: number;
+      maxTokens?: number;
+      metricsCollector?: MetricsCollector;
+    },
+  ): AsyncGenerator<StreamChunk, void, unknown> {
+    const worker = super.chatStream(messages, tools, options)
+      [Symbol.asyncIterator]();
+    let first: IteratorResult<StreamChunk>;
+    try {
+      first = await worker.next();
+    } catch (error) {
+      if (!handsOver(error)) throw error;
+      console.warn(
+        `[LLM] Worker model "${this.workerModel}" failed (${
+          error instanceof Error ? error.message : String(error)
+        }) — the main model is doing this job instead`,
+      );
+      this.main ??= this.buildMain();
+      yield* this.main.chatStream(messages, tools, options);
+      return;
+    }
+    if (!first.done) yield first.value;
+    yield* worker;
+  }
 }
 
 /**

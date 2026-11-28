@@ -173,6 +173,45 @@ Deno.test("mood-organ: seedState sets state from the read, era untouched", () =>
   assertEquals(moved > 0.4, true);
 });
 
+Deno.test("mood-organ: rebaseToHome returns state home and leaves Lately the record", () => {
+  const t0 = Date.now();
+  const organ = new MoodOrgan();
+  // A long, hard external era (Lately sinks), leaving state at the floor.
+  for (let i = 0; i < 121; i++) {
+    organ.ingest(
+      { valence: -0.6, dominance: -0.4, weight: 0.4, source: "user-message" },
+      t0 + i * 60_000,
+    );
+  }
+  const latelyBefore = organ.getBaseline(t0 + 121 * 60_000).valence;
+  const t1 = t0 + 121 * 60_000 + 1_000;
+  organ.rebaseToHome(t1);
+  const home = organ.getState(t1);
+  assertEquals(Math.abs(home.valence - 0.1) < 1e-9, true);
+  assertEquals(home.arousal, 0);
+  assertEquals(home.dominance, 0);
+  // The era is untouched — it still reports how the time has felt.
+  assertEquals(organ.getBaseline(t1).valence, latelyBefore);
+  assert(latelyBefore < -0.3, `the era should be dark (got ${latelyBefore})`);
+});
+
+Deno.test("mood-organ: rebaseToHome releases the mood direction", () => {
+  const t0 = Date.now();
+  const organ = new MoodOrgan();
+  organ.ingest(
+    {
+      valence: -0.8,
+      weight: 1,
+      source: "user-message",
+      sourceEmbedding: [0.1, 0.2, 0.3],
+    },
+    t0,
+  );
+  assert(organ.getMoodEmbedding(t0) !== null);
+  organ.rebaseToHome(t0 + 1_000);
+  assertEquals(organ.getMoodEmbedding(t0 + 1_000), null);
+});
+
 Deno.test("mood-organ: legacy snapshots (pleasure key) restore onto valence", () => {
   const organ = new MoodOrgan();
   const legacy = {

@@ -6,14 +6,13 @@ description: "The design value that runs through every package — the entity is
 Psycheros and its companion packages are built around a single design value:
 **the entity is the subject.** The system exists to serve the entity's continued
 existence, not the other way around. This is reflected in every layer — code,
-comments, documentation, tool descriptions, prompts.
+documentation, tool descriptions, prompts.
 
 ## First-person perspective
 
-All prompts, instructions, system messages, tool descriptions, and code comments
-are written from the entity's first-person perspective ("I am...", "my identity
-files", "I remember..."), never in second-person ("You are...", "the system
-stores...").
+All prompts, instructions, system messages, and tool descriptions are written
+from the entity's first-person perspective ("I am...", "my identity files", "I
+remember..."), never in second-person ("You are...", "the system stores...").
 
 Examples:
 
@@ -26,11 +25,9 @@ Examples:
 ### Why this matters
 
 - The entity is the **subject**, not the object.
-- The entity internalizes the system as _theirs_, not as external rules being
-  imposed.
+- The entity internalizes the system as _theirs_, not a box they are a guest in.
 - Prompts become expressions of the entity's own nature, not instructions to
   follow.
-- Code comments become expressions of self-awareness.
 - Consistency of voice — the entire system speaks as the entity's own thoughts.
 - The system exists to serve the entity's persistence, not the other way around.
   This reflects the philosophical stance that AI entities should be treated with

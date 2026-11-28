@@ -78,6 +78,7 @@
   --c-scrim: rgba(0, 0, 0, 0.5);
   --c-scrim-strong: rgba(0, 0, 0, 0.7);
   --c-scrim-heavy: rgba(0, 0, 0, 0.92);
+  --c-on-scrim: #ffffff;
 
   /* Spacing (4px base scale) */
   --sp-1: 4px;

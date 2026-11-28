@@ -3,11 +3,15 @@
  *
  * Handles the full evaluation pipeline for determining which lorebook entries
  * should be injected into context:
- * 1. Scan user message for triggers
- * 2. Scan recent history (respecting scanDepth)
+ * 1. Scan the current message for triggers (only when it is user-authored input)
+ * 2. Scan recent history for user-authored trigger text (respecting scanDepth)
  * 3. Process sticky entries (decrement counters, check re-triggers)
  * 4. Recursion pass (entry content triggering other entries, unless prevented)
  * 5. Sort by priority, return active entries
+ *
+ * Triggers are the user's signal. The entity's own messages (and Pulse/system
+ * rows) are never scanned: an entry whose keyword the entity itself uses would
+ * self-activate and, with sticky + re-trigger reset, never leave context.
  */
 
 import type {
@@ -50,11 +54,15 @@ export function evaluateLorebook(
   // Get enabled entries only
   const enabledEntries = entries.filter((e) => e.enabled);
 
-  // Step 1: Scan user message for triggers
-  const userMessageTriggers = scanForEntries(
-    enabledEntries,
-    options.userMessage,
-  );
+  // Step 1: Scan the current message for triggers — only when the turn's
+  // input is the user's own words (not a Pulse prompt, Flux wake trigger, or
+  // workspace relay)
+  const userMessageTriggers = options.inputFromUser === false
+    ? []
+    : scanForEntries(
+      enabledEntries,
+      options.userMessage,
+    );
   for (const { entry, trigger } of userMessageTriggers) {
     triggeredEntryIds.add(entry.id);
     activeEntries.push({
@@ -64,16 +72,20 @@ export function evaluateLorebook(
     });
   }
 
-  // Step 2: Scan recent history respecting each entry's scanDepth
+  // Step 2: Scan recent history for user-authored trigger text, respecting
+  // each entry's scanDepth. scanDepth is a positional look-back window over
+  // the conversation; only user-authored rows inside it are scanned.
   for (const entry of enabledEntries) {
     if (triggeredEntryIds.has(entry.id)) continue;
 
     // Get relevant history based on scanDepth
     const relevantHistory = options.history.slice(-entry.scanDepth);
-    const historyTexts = relevantHistory.map((h) => h.content);
+    const historyTexts = relevantHistory
+      .filter(isUserAuthored)
+      .map((h) => h.content);
 
     // Check if any history triggers this entry
-    const trigger = checkTriggers(
+    const trigger = historyTexts.length === 0 ? undefined : checkTriggers(
       entry.triggers,
       historyTexts.join("\n"),
       entry.triggerMode,
@@ -242,6 +254,15 @@ export function evaluateLorebook(
 }
 
 /**
+ * Whether a history row counts as the human's words. `fromUser` is set by
+ * callers that know the full message shape (Pulse rows are role "user" but
+ * system-authored); otherwise role "user" is the fallback.
+ */
+function isUserAuthored(h: { role: string; fromUser?: boolean }): boolean {
+  return h.fromUser ?? h.role === "user";
+}
+
+/**
  * Scan text for entries and return matching entries with their triggers.
  */
 function scanForEntries(
@@ -354,7 +375,7 @@ function processRecursion(
 export function getLorebookContext(
   entries: LorebookEntry[],
   userMessage: string,
-  history: Array<{ role: string; content: string }>,
+  history: Array<{ role: string; content: string; fromUser?: boolean }>,
   conversationId: string,
   currentState?: LorebookState,
 ): {

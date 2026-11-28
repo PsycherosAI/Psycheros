@@ -17,8 +17,14 @@ export const MAX_TITLE_LENGTH = 50;
 // Request Body Limits
 // =============================================================================
 
-/** Maximum request body size for JSON/form endpoints (1MB) */
-export const MAX_REQUEST_BODY_SIZE = 1 * 1024 * 1024;
+/**
+ * Maximum request body size for JSON/form endpoints. Self-hosted software —
+ * no artificial cap (a former 1MB limit here silently rejected legitimate
+ * large payloads like avatar models before their handlers ever ran; upload
+ * routes were always exempt). The middleware seam stays in server.ts in
+ * case a real limit is ever wanted.
+ */
+export const MAX_REQUEST_BODY_SIZE = Infinity;
 
 /**
  * Maximum request body size for file upload endpoints.

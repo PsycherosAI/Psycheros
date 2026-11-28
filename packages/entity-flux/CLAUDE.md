@@ -52,6 +52,8 @@ src/
 ├── driver.ts           # FluxDriver (the Thalamus role) — the tick loop; Sensory Organs own their cadences
 ├── organs/system-state/ # system-state Sensory Organ — the user's machine (input/lock/logins), SSH-friendly probes (2026-09-21)
 ├── posture.ts          # PostureState — sleep, the entity-chosen posture: raised wake threshold, dream-fragment cycles (2026-09-23; dreams v1 2026-09-25)
+├── mantra.ts           # Mantra — the one held thought for the subconscious (pure bookkeeping)
+├── settle.ts           # the settle curve — how damped the thought → mood feedback is (meditation, a dose)
 ├── dreamer.ts          # The Dreamer — the sleep interior's generation loop: associative walk, per-cycle carry, wake summary (2026-09-25/26)
 ├── situation.ts        # SituationDetector — the mode layer: narration in, hysteresis-gated mode out (2026-09-21)
 └── flux-manager.ts     # FluxManager — the orchestrator (noticing, musing, promotion, Ego wake, reverie, dreams, compaction)
@@ -173,9 +175,9 @@ the flux profile's main model, thinking preserved per profile settings.
   wire's salience floor (0.90) exactly meets `SLEEP_ESCALATION_THRESHOLD` —
   change either number alone and engagement stops reaching a sleeping entity.
 - **One mouth (2026-10-10, ledger #29).** During a voice call on the host
-  conversation, the Ego's spoken voice is his only output channel: `requestWake`
-  consults the host seam's `voiceCallState` AFTER pool bookkeeping —
-  user-speaking/busy holds the wake (the trigger rides context as an ambient
+  conversation, the Ego's spoken voice is their only output channel:
+  `requestWake` consults the host seam's `voiceCallState` AFTER pool bookkeeping
+  — user-speaking/busy holds the wake (the trigger rides context as an ambient
   briefing through each caller's untinted degrade path; the pool still notes it
   — it was surfaced), quiet lets it fire, and `runEgoWake` speaks the reply into
   the call via the `speakSpontaneous` seam. Covers all door-passing trigger
@@ -244,16 +246,34 @@ the flux profile's main model, thinking preserved per profile settings.
   modifiers gets its description classified through the Mood Organ's classifier
   seam at ingest (`classifyPerceptionMood`, weight 0.2, same-description
   dedupe). Opting out of the generic service = declaring your own modifiers.
-- **Modulation bus (conscious → subconscious).** Two Ego-callable tools
-  (`pay_attention`, `tune_attention`) in `psycheros/src/tools/` give the entity
-  agency over its nervous system. They call FluxManager methods:
-  `setFocusOverride()` (TTL-bounded promotion-filter focus) and
-  `setAttentionDirective()` (runtime directive update). The directive is pulled
-  live by the SmallLLMRunner via `getAttentionDirective()` — getter-based, same
-  pattern as mood and texture. (A third tool, `mindfulness.ts`, sits
-  unregistered in `psycheros/src/tools/` — parked with the file retained,
-  2026-10-22; its consumers were `getTextureSummary()` /
-  `getLongformTextureSummary()` + `renderMood()`.)
+- **Modulation bus (conscious → subconscious).** One Ego-callable tool,
+  `mindfulness` (`psycheros/src/tools/mindfulness.ts`), gives the entity agency
+  over their nervous system: `inward` (read-only survey of textures + felt
+  mood), `focus` (`routeAttention()` / `setFocusOverride()` — TTL-bounded
+  promotion-filter focus, with organ routing), `tune`
+  (`setAttentionDirective()`), `mantra`, `meditate`, `comfort`. `last_resort`
+  (session-owned, like `sleep` — never in the registry) carries the emergency
+  acts: `LoRAzepam` (`takeLoRAzepam()`) and `end_flux_state`. The directive and
+  the mantra are pulled live by the SmallLLMRunner via getters — same pattern as
+  mood and texture. Load-bearing details of the three primitives:
+  - **The mantra rides prompts only.** `Mantra` (`mantra.ts`) is pure
+    bookkeeping; the runner's `buildSystem` appends it LAST (before the base
+    prompt) on noticing/musing/reverie passes — compaction passes pass
+    `withMantra=false` (a texture summarizes what happened). It never joins a
+    retrieval query: a standing thought in the search would narrow the mind onto
+    one topic.
+  - **The settle gates three sites, and only those.** `settleAt()` (`settle.ts`)
+    derives the settle from one timestamp (when the sitting ends): full while
+    sitting, easing to the after-calm cap, then a 2h half-life. It multiplies (1
+    − settle) into the reverie feedback weight and the Ego's own reasoning
+    feedback weight (`thoughtFeedback()`), and `requestWake` holds INTERIOR
+    wakes while the settle is at or above the cap (`interiorSettled()`). User
+    messages and perceptions are never damped — the senses stay open.
+  - **A dose must survive a restart.** `doseWornOffAt` rides the volatile
+    snapshot (`regulation`), the mood renders carry the mark ("I took a
+    LoRAzepam; it hasn't worn off yet") while it's live, and
+    `seedMoodFromConversation()` stands down during it — otherwise startup
+    re-seeds the mood from the last eight messages, mid-dose.
 
 ## Traps that bite
 

@@ -19,3 +19,6 @@ pnpm-debug.log*
 
 # macOS-specific files
 .DS_Store
+
+# generated authoring-guide copies (sync-guides.mjs)
+src/content/docs/guides/

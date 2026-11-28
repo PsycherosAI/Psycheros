@@ -55,6 +55,13 @@ export interface FluxSettings {
   shorthandIdentity?: string;
 
   /**
+   * Instructions written for me while my Flux State is on. They ride the
+   * `<flux_state>` block of each turn in the conversation hosting Flux.
+   * Optional — absent or blank sends nothing.
+   */
+  customInstructions?: string;
+
+  /**
    * Tier-1 retention in days. The ambient working stream ages out
    * observations older than this. Default 7 ("security footage"
    * lookback window). Lower for constrained storage.
@@ -179,6 +186,10 @@ export interface FluxSettings {
 
   /** Enabled Sensory Organ IDs. */
   enabledOrgans: string[];
+  /** Organs switched off at runtime via the timeline chip — persisted,
+   *  but NEVER touched by the settings UI (the enable toggle owns
+   *  membership; this owns the light switch). */
+  runtimeOffOrgans: string[];
 
   /**
    * Saved values for out-of-tree Sensory Organ plugins:
@@ -381,6 +392,7 @@ export function getDefaultFluxSettings(): FluxSettings {
     dreamCycleFragments: 7,
     promotionThresholds: getDefaultPromotionThresholds(),
     enabledOrgans: [],
+    runtimeOffOrgans: [],
     // Thalamus defaults — the slot is the resource knob (max wait, NOT
     // a timeline rate limiter): 3s keeps near-real-time narration.
     thalamusSlotMs: 3_000,
@@ -399,6 +411,32 @@ export function getDefaultFluxSettings(): FluxSettings {
  * fields get filled in from older persisted settings. Also normalizes
  * the promotion thresholds sub-object.
  */
+
+/**
+ * Promotion thresholds are all finite positive millisecond/count values.
+ * A corrupted settings file (seen in production: corroborationWindowMs
+ * 1.8e+53) must fall back to the default, not sail into every promotion
+ * batch as `Invalid time value`.
+ */
+function normalizeThresholds(
+  merged: PromotionThresholds,
+  defaults: PromotionThresholds,
+): PromotionThresholds {
+  const out = { ...defaults };
+  for (const key of Object.keys(defaults) as Array<keyof PromotionThresholds>) {
+    const v = merged[key];
+    // Upper sanity bound (one year in ms): the observed corruption was a
+    // finite positive 1.8e+53 — positivity alone lets it through.
+    if (
+      typeof v === "number" && Number.isFinite(v) && v > 0 &&
+      v <= 31_536_000_000
+    ) {
+      out[key] = v as never;
+    }
+  }
+  return out;
+}
+
 export function normalizeFluxSettings(
   saved: Partial<FluxSettings>,
 ): FluxSettings {
@@ -485,14 +523,19 @@ export function normalizeFluxSettings(
       : defaults.moodClassifierRepoId,
     // Merge threshold sub-object field-by-field so a partial override
     // doesn't drop the defaults for unmentioned fields.
-    promotionThresholds: {
-      ...defaults.promotionThresholds,
-      ...savedThresholds,
-    },
+    promotionThresholds: normalizeThresholds(
+      { ...defaults.promotionThresholds, ...savedThresholds },
+      defaults.promotionThresholds,
+    ),
     enabledOrgans: (saved.enabledOrgans ?? defaults.enabledOrgans)
       // synthetic-test is retired — strip it from saved lists so it
       // never ghosts around.
       .filter((id) => id !== "synthetic-test"),
+    runtimeOffOrgans: Array.isArray(saved.runtimeOffOrgans)
+      ? saved.runtimeOffOrgans.filter((id): id is string =>
+        typeof id === "string"
+      )
+      : [],
     // Sensory Organ setting values (shipped and plugin alike) pass
     // through with the legacy migration applied — the field shape is
     // organ-declared, so normalization is existence-only beyond that.
@@ -503,6 +546,11 @@ export function normalizeFluxSettings(
       ? saved.sensoryModes
       : undefined,
     situationClassifierUrl: saved.situationClassifierUrl?.trim() || undefined,
+    // My instructions are the person's text or nothing — anything else from
+    // a hand-edited file must not reach the block.
+    customInstructions: typeof saved.customInstructions === "string"
+      ? saved.customInstructions
+      : undefined,
   };
   // Drop the migrated legacy keys — the spread above still carries them
   // when the file predates the bag.

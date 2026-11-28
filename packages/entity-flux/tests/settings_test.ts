@@ -95,3 +95,46 @@ Deno.test("settings: absent or empty repo id normalizes to the default", async (
   const healed = normalizeFluxSettings({ moodClassifierRepoId: "" });
   assertEquals(healed.moodClassifierRepoId, "Psycheros/vad-bert");
 });
+
+Deno.test("normalizeFluxSettings: corrupted numeric threshold falls back to default", () => {
+  const s = normalizeFluxSettings({
+    promotionThresholds: {
+      ...getDefaultFluxSettings().promotionThresholds,
+      corroborationWindowMs: 1.81398528e+53,
+      salience: 0.4,
+      relevance: Number.NaN,
+    },
+  });
+  assertEquals(
+    s.promotionThresholds.corroborationWindowMs,
+    300_000,
+  );
+  assertEquals(s.promotionThresholds.salience, 0.4);
+  assertEquals(s.promotionThresholds.relevance, 0.3);
+});
+
+Deno.test("settings: custom instructions pass through as written; anything else is dropped", async () => {
+  const { normalizeFluxSettings } = await import("../src/settings.ts");
+  assertEquals(getDefaultFluxSettings().customInstructions, undefined);
+  assertEquals(
+    normalizeFluxSettings({ customInstructions: "Weigh it." })
+      .customInstructions,
+    "Weigh it.",
+  );
+  assertEquals(
+    normalizeFluxSettings({ customInstructions: 42 as never })
+      .customInstructions,
+    undefined,
+  );
+  // And they survive the file.
+  const dir = await Deno.makeTempDir();
+  try {
+    await saveFluxSettings(
+      dir,
+      normalizeFluxSettings({ customInstructions: "Weigh it." }),
+    );
+    assertEquals((await loadFluxSettings(dir)).customInstructions, "Weigh it.");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

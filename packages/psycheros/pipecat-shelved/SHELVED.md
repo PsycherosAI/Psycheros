@@ -19,6 +19,11 @@ runs 10–15s:
 - Overseas LLM first token: 3–5s
 - Cloud TTS: 2–4s
 
+Those figures date from the shelving decision (June 2026) and describe one
+stack: a Whisper model run locally, an LLM endpoint an ocean away, a cloud TTS
+service. They say nothing about Pipecat itself or about a faster setup — the
+verdict below is about pairing real-time turn management with a stack that slow.
+
 By the time the entity finished responding, the user had already said more
 things, the aggregator queued them as separate turns, and the LLM generated
 cascading responses. Band-aids (`BotSpeakingTurnGate`, `BotSpeakingTurnLock`,

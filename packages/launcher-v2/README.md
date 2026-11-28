@@ -19,8 +19,8 @@ when you want to talk to your entity.
 ## What it does
 
 - **Installs Psycheros as an OS service.** Click "Install autostart" → the app
-  writes a launchd plist / systemd unit / scheduled task, registers it, and
-  starts the daemon. From then on Psycheros runs at every login and is
+  writes a launchd plist (macOS) or a scheduled task (Windows), registers it,
+  and starts the daemon. From then on Psycheros runs at every login and is
   auto-restarted by the OS if it crashes.
 - **Embeds the chat UI.** Once the daemon is up, the launcher's window navigates
   to the live Psycheros chat at `localhost:3000`. No browser tab; no separate

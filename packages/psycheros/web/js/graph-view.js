@@ -820,13 +820,53 @@ function setupDeleteModalListeners(opts) {
 
 // ─── Edit Modal ──────────────────────────────────────────────────────────────
 
+/**
+ * Show the node's own type in the Type dropdown.
+ *
+ * The dropdown lists the suggested types; a node of any other type — the Self
+ * node, or one the extraction typed freely — has no option to hold its type.
+ * With none, the form could not be saved (the field is required), and choosing
+ * one of the listed types replaced the node's. The node's own type is always an
+ * option, and the Self node's is locked: the graph finds the entity by it.
+ *
+ * The entity's node is labelled "me", and one that lost its type to this form
+ * is offered Self back. Nothing else is: a second Self node helps no one.
+ */
+function setEditTypeOptions(type, label) {
+  const select = document.getElementById('edit-node-type');
+  if (!select) return;
+  select.querySelectorAll('option[data-node-own]').forEach(option => option.remove());
+  select.disabled = type === 'self';
+  if (!type) {
+    select.value = '';
+    return;
+  }
+  if (type !== 'self' && label === 'me') {
+    const back = document.createElement('option');
+    back.value = 'self';
+    back.dataset.nodeOwn = '';
+    back.textContent = 'Self';
+    select.prepend(back);
+  }
+  if (Array.from(select.options).some(option => option.value === type)) {
+    select.value = type;
+    return;
+  }
+  const own = document.createElement('option');
+  own.value = type;
+  own.dataset.nodeOwn = '';
+  own.textContent = type === 'self' ? 'Self' : type;
+  select.appendChild(own);
+  select.value = type;
+}
+
 function openEditModal(nodeId) {
   const node = graphData.nodes.find(n => n.id === nodeId);
   if (!node) return;
   const modal = document.getElementById('graph-edit-modal');
   if (!modal) return;
   document.getElementById('edit-node-id').value = node.id;
-  document.getElementById('edit-node-type').value = node.type;
+  setEditTypeOptions(node.type, node.label);
   document.getElementById('edit-node-label').value = node.label;
   document.getElementById('edit-node-description').value = node.description || '';
   renderEditConnections(node.id);

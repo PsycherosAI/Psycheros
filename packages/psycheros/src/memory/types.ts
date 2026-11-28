@@ -109,6 +109,42 @@ export interface DateFormatInfo {
  * ISO weeks start on Monday. Week 1 contains the year's first Thursday.
  * The ISO year may differ from the calendar year near year boundaries.
  */
+/**
+ * The consolidation period that CONSUMES a given period, if any —
+ * daily→its ISO week, weekly→the Monday's month, monthly→its year,
+ * yearly→null. Reroll flows use this to warn that a downstream
+ * consolidation holds text derived from the version being replaced.
+ */
+export function getDownstreamPeriod(
+  granularity: Granularity,
+  date: string,
+): { granularity: "weekly" | "monthly" | "yearly"; date: string } | null {
+  switch (granularity) {
+    case "daily": {
+      const iso = getISOWeek(new Date(date + "T00:00:00Z"));
+      return {
+        granularity: "weekly",
+        date: `${iso.year}-W${String(iso.week).padStart(2, "0")}`,
+      };
+    }
+    case "weekly": {
+      const m = date.match(/^(\d{4})-W(\d{2})$/);
+      if (!m) return null;
+      const monday = getISOWeekMonday(Number(m[1]), Number(m[2]));
+      return {
+        granularity: "monthly",
+        date: `${monday.getUTCFullYear()}-${
+          String(monday.getUTCMonth() + 1).padStart(2, "0")
+        }`,
+      };
+    }
+    case "monthly":
+      return { granularity: "yearly", date: date.slice(0, 4) };
+    default:
+      return null;
+  }
+}
+
 export function getISOWeek(date: Date): { year: number; week: number } {
   // Copy to avoid mutation, set to nearest Thursday (ISO week definition)
   const d = new Date(

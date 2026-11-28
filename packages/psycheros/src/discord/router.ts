@@ -11,6 +11,7 @@ import type {
   DiscordMessage,
 } from "./gateway.ts";
 import { planTurnAttachments } from "./images.ts";
+import { getDisplayTimezone } from "../pulse/timezone.ts";
 import type {
   AttachmentEnrichmentChannel,
   DiscordTurnImage,
@@ -575,6 +576,7 @@ export class MessageRouter {
   ): string {
     return messages.map((msg) => {
       const time = new Date(msg.timestamp).toLocaleTimeString([], {
+        timeZone: getDisplayTimezone(),
         hour: "numeric",
         minute: "2-digit",
         hour12: true,

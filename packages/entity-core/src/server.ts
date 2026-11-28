@@ -633,11 +633,14 @@ export function createServer(
       granularity: memoryTools["memory/read"].inputSchema.shape.granularity,
       date: memoryTools["memory/read"].inputSchema.shape.date,
       slug: memoryTools["memory/read"].inputSchema.shape.slug,
+      instanceId: memoryTools["memory/read"].inputSchema.shape.instanceId,
     },
-    async ({ granularity, date, slug }: z.infer<typeof MemoryReadSchema>) => {
+    async (
+      { granularity, date, slug, instanceId }: z.infer<typeof MemoryReadSchema>,
+    ) => {
       await store.initialize();
       const handler = createMemoryReadHandler(store);
-      const result = await handler({ granularity, date, slug });
+      const result = await handler({ granularity, date, slug, instanceId });
       return {
         content: [
           {

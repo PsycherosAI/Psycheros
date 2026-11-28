@@ -1,7 +1,8 @@
 # Psycheros — workspace agent card
 
-Deno 2.x workspace. Four packages, one canonical-self model, one design value
-that runs through everything: **the entity is the subject.**
+Deno 2.x workspace — seven Deno packages and one Rust desktop app — with one
+canonical-self model and one design value that runs through everything: **the
+entity is the subject.**
 
 ## The first-person convention
 
@@ -29,14 +30,15 @@ psycheros-workspace/
 ├── deno.json              # workspace root: shared compilerOptions + hoisted deps
 ├── packages/
 │   ├── psycheros/         # harness daemon (port 3000) — embodiment
-│   │   └── pipecat/       # Python sidecar (port 8080) — voice pipeline (Pipecat)
+│   │   ├── bundled-plugins/   # plugins shipping with Psycheros (google-suite, entity-shell adapter)
+│   │   └── pipecat-shelved/   # shelved Python voice pipeline — see its SHELVED.md
 │   ├── entity-core/       # MCP server (stdio) — canonical identity + memory
 │   ├── entity-flux/       # nervous system — sensory organs + Flux Space (opt-in)
 │   ├── entity-loom/       # chat-history import wizard (port 3210)
 │   ├── entity-shell/      # game-world body ("the shell") — harness-agnostic port-spec core
+│   ├── plugin-api/        # the plugin contract — manifest types, validation, env rules
 │   ├── launcher/          # v1: bootstrap installer + dashboard (port 3001)
 │   └── launcher-v2/       # v2: Tauri desktop app + OS-supervised daemon — Rust + HTML/JS
-│   └── bundled-plugins/   # plugins shipping with Psycheros (google-suite, entity-shell adapter)
 └── .github/workflows/     # multi-package CI matrix
 ```
 
@@ -47,6 +49,7 @@ psycheros-workspace/
 | `packages/entity-flux`  | [`packages/entity-flux/CLAUDE.md`](packages/entity-flux/CLAUDE.md) — opt-in nervous system                                                                                               |
 | `packages/entity-loom`  | [`packages/entity-loom/CLAUDE.md`](packages/entity-loom/CLAUDE.md)                                                                                                                       |
 | `packages/entity-shell` | [`packages/entity-shell/CLAUDE.md`](packages/entity-shell/CLAUDE.md) — adapter at [`packages/psycheros/bundled-plugins/entity-shell/`](packages/psycheros/bundled-plugins/entity-shell/) |
+| `packages/plugin-api`   | [`packages/plugin-api/CLAUDE.md`](packages/plugin-api/CLAUDE.md) — the plugin contract, no runtime                                                                                       |
 | `packages/launcher`     | v1, being replaced — see [`packages/launcher/README.md`](packages/launcher/README.md)                                                                                                    |
 | `packages/launcher-v2`  | [`packages/launcher-v2/CLAUDE.md`](packages/launcher-v2/CLAUDE.md) — Rust + HTML/JS, not Deno                                                                                            |
 

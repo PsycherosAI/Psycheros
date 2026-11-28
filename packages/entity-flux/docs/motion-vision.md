@@ -306,8 +306,8 @@ continues. Each declaration carries `subject` — the enrolled face id it's abou
 FluxSettings, id → [-1..+1]; connection component only, factor = 1 + affinity
 clamped [0..2]: +1 doubles a welcome, −1 nulls it, unset passes through
 unchanged). The Sensory Organ stays role-agnostic — who-is- favorable-to-whom
-never enters the camera. (Eventually the entity itself should set affinities;
-manual settings until then.)
+never enters the camera. (Eventually the entity themselves should set
+affinities; manual settings until then.)
 
 **Scene content — the classifier path (generic, USB-flavored).** Any envelope
 carrying no modifiers of its own has its description classified in
@@ -396,7 +396,7 @@ For an OpenAI-compatible LAN server (e.g. a self-hosted llama.cpp box), set:
 
 ```json
 "visionProvider": "openai-compatible",
-"visionModelUrl": "http://192.168.5.212:8080/v1",
+"visionModelUrl": "http://192.168.1.100:8080/v1",
 "visionModel": "gemma4-26b"
 ```
 

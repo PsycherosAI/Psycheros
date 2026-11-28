@@ -11,8 +11,10 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  /* Cancel parent .settings-content padding so we fill the full area */
-  margin: calc(-1 * var(--sp-4));
+  /* Cancel the parent .settings-content padding so we fill the full area.
+     It is the parent's own value: a fixed one overhung by 4px a side on
+     phones, where that padding is narrower. */
+  margin: calc(-1 * var(--settings-content-pad));
   background: var(--c-bg);
   color: var(--c-fg);
   font-family: var(--font-sans);

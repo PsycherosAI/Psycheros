@@ -274,92 +274,147 @@
     return div.innerHTML;
   }
 
-  /**
-   * Export entity data — fetches zip from the server and triggers a download.
-   */
-  window.adminExportEntity = async function (forcePartial) {
+  var EXPORT_PARTS = ["entity", "media", "settings"];
+  var EXPORT_BUTTON_HTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Export';
+
+  /** The parts ticked on the page, in the archive's order. */
+  function tickedExportParts() {
+    return EXPORT_PARTS.filter(function (part) {
+      var box = document.getElementById("admin-export-part-" + part);
+      return box && box.checked;
+    });
+  }
+
+  /** Where the browser downloads the ticked parts from. */
+  function exportUrl(parts) {
+    return "/api/admin/entity-data/export?parts=" + encodeURIComponent(parts.join(","));
+  }
+
+  /** The Export button only works when at least one part is ticked. */
+  window.adminExportPartsChanged = function () {
     var btn = document.getElementById("admin-export-btn");
+    if (btn) btn.disabled = tickedExportParts().length === 0;
+  };
+
+  function formatBytes(bytes) {
+    if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+    return bytes + " B";
+  }
+
+  /** What each part would hold right now, beside its switch. */
+  window.adminLoadExportSizes = async function () {
+    if (!document.getElementById("admin-export-size-entity")) return;
+    try {
+      var res = await fetch("/api/admin/entity-data/export/sizes");
+      var data = await res.json();
+      if (!data.success || !data.parts) return;
+      EXPORT_PARTS.forEach(function (part) {
+        var el = document.getElementById("admin-export-size-" + part);
+        var measure = data.parts[part];
+        if (!el || !measure) return;
+        el.textContent = measure.files > 0
+          ? "(" + measure.files + " file" + (measure.files === 1 ? "" : "s") + ", " + formatBytes(measure.bytes) + ")"
+          : "(nothing to export yet)";
+      });
+    } catch (_) {
+      /* the sizes are a nicety; the export works without them */
+    }
+  };
+
+  /**
+   * Export — hands the ticked parts to the browser's own download, which
+   * writes the archive to disk as it arrives in every browser. A download
+   * through script would have to hold the whole archive in memory first, or
+   * need a file picker only some browsers have. If entity-core cannot be
+   * reached, the tab that opens says so and offers the archive without it.
+   */
+  window.adminExportEntity = function () {
     var outputSection = document.getElementById("admin-entity-output-section");
     var outputEl = document.getElementById("admin-entity-output");
 
-    if (!btn || !outputEl) return;
+    if (!outputEl) return;
 
-    btn.disabled = true;
-    btn.innerHTML = '<span class="admin-action-spinner"></span> Exporting...';
-
+    var parts = tickedExportParts();
     if (outputSection) outputSection.style.display = "";
-
-    var partialUrl = forcePartial ? "/api/admin/entity-data/export?partial=1" : "/api/admin/entity-data/export";
-    if (forcePartial) {
-      outputEl.textContent = "Exporting Psycheros-only data (entity-core skipped)...\n";
-    } else {
-      outputEl.textContent = "Collecting entity data from entity-core and Psycheros...\n";
+    if (parts.length === 0) {
+      outputEl.innerHTML = '<div class="admin-action-output-header admin-action-error">Tick at least one part to export.</div>';
+      return;
     }
+    var url = exportUrl(parts);
 
-    try {
-      var res = await fetch(partialUrl, { method: "POST" });
+    // Opened inside the click, so no browser blocks it as a pop-up.
+    var a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 
-      if (!res.ok) {
-        var errorData = await res.json().catch(function () { return { error: res.statusText }; });
-
-        // Check for partial-export opportunity
-        if (errorData.partial) {
-          outputEl.innerHTML =
-            '<div class="admin-action-output-header admin-action-warning">Entity-core data unavailable</div>'
-            + '<div style="padding: var(--sp-3);">'
-            + '<p style="margin: 0 0 var(--sp-2) 0; color: var(--c-fg-muted);">' + escapeHtmlForOutput(errorData.message || errorData.error) + '</p>'
-            + '<div style="display: flex; gap: var(--sp-3); align-items: center;">'
-            + '<button class="admin-action-btn-danger" onclick="adminExportEntity(true)">Export Anyway (Psycheros only)</button>'
-            + '<button class="admin-action-btn-secondary" onclick="adminResetExportUI()">Cancel</button>'
-            + '</div>'
-            + '</div>';
-          btn.disabled = false;
-          btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Export Entity';
-          return;
-        }
-
-        throw new Error(errorData.error || "Export failed");
-      }
-
-      // Trigger browser download
-      var blob = await res.blob();
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement("a");
-      a.href = url;
-      a.download = res.headers.get("Content-Disposition")?.split("filename=")[1]?.replace(/"/g, "") || "entity-export.zip";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-
-      var sizeMB = (blob.size / (1024 * 1024)).toFixed(1);
-      var headerClass = forcePartial ? 'admin-action-warning' : '';
-      var warningNote = forcePartial
-        ? '<p style="color: var(--c-fg-muted); margin-top: var(--sp-2);">This export does NOT include entity-core data (identity, memories, knowledge graph).</p>'
-        : '';
-      outputEl.innerHTML = '<div class="admin-action-output-header ' + headerClass + '">Export complete — ' + escapeHtmlForOutput(sizeMB + " MB") + '</div>'
-        + '<div style="padding: var(--sp-3);">'
-        + '<p>File downloaded to your browser. Keep it in a safe location for backup or migration.</p>'
-        + warningNote
-        + '</div>';
-    } catch (err) {
-      outputEl.innerHTML = '<div class="admin-action-output-header admin-action-error">Export failed: ' + escapeHtmlForOutput(err.message) + '</div>';
-    }
-
-    btn.disabled = false;
-    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Export Entity';
+    var names = { entity: "Entity", media: "Media", settings: "Settings" };
+    outputEl.innerHTML = '<div class="admin-action-output-header">Export started — ' + parts.map(function (p) { return names[p]; }).join(" + ") + '</div>'
+      + '<div style="padding: var(--sp-3);">'
+      + '<p>The browser is saving the archive to your downloads; its name says what is inside. The tab it opened closes by itself once the download has begun.</p>'
+      + (parts.indexOf("settings") >= 0 ? '<p style="color: var(--c-fg-muted);">This archive holds API keys and bot tokens. Keep it somewhere other than this machine.</p>' : '')
+      + '<p style="color: var(--c-fg-muted); margin-bottom: 0;">If nothing was downloaded, the tab that opened explains why — or <a href="' + url + '" target="_blank" rel="noopener">start the download again</a>.</p>'
+      + '</div>';
   };
 
   /**
-   * Reset the export UI after cancelling a partial-export warning.
+   * What an archive holds, read from its name: the export names the parts.
+   * An older export has no parts in its name and is the entity alone.
    */
-  window.adminResetExportUI = function () {
-    var outputEl = document.getElementById("admin-entity-output");
-    if (outputEl) outputEl.innerHTML = "";
+  function describeArchive(filename) {
+    var match = /-export-([a-z+]+?)(?:-without-entity-core)?-\d{4}-\d\d-\d\dT/.exec(filename);
+    if (match) {
+      return {
+        known: true,
+        withoutEntityCore: filename.indexOf("-without-entity-core-") >= 0,
+        parts: match[1].split("+"),
+      };
+    }
+    if (/-export-\d{4}-\d\d-\d\dT/.test(filename)) {
+      return { known: true, withoutEntityCore: false, parts: ["entity"] };
+    }
+    return { known: false, withoutEntityCore: false, parts: [] };
+  }
+
+  var PART_WORDS = {
+    entity: "the entity — identity, memories, conversations, lorebooks, the Data Vault — replacing what is here now",
+    media: "pictures, avatar looks, scenes and sound clips — added, replacing only files with the same name",
+    settings: "settings files, API keys included — replaced, the old ones kept under .psycheros/backups; a restart applies them",
+  };
+
+  /** Says what the picked file holds, before anything is done with it. */
+  window.adminImportFilePicked = function () {
+    var input = document.getElementById("admin-import-file");
+    var summary = document.getElementById("admin-import-summary");
+    if (!input || !summary) return;
+    var file = input.files && input.files[0];
+    if (!file) {
+      summary.textContent = "";
+      summary.classList.remove("admin-action-warning");
+      return;
+    }
+    var archive = describeArchive(file.name);
+    var size = "(" + formatBytes(file.size) + ")";
+    if (!archive.known) {
+      summary.textContent = file.name + " " + size + " — not a name the export gives. The server reads the archive's own list of parts when restoring.";
+    } else {
+      summary.textContent = file.name + " " + size + " holds: " + archive.parts.join(", ") + (archive.withoutEntityCore ? " (made without entity-core's data)" : "") + ".";
+    }
+    if (file.size > 90 * 1024 * 1024) {
+      summary.textContent += " A file this size may be refused by a proxy between the browser and Psycheros (Cloudflare stops at 100 MB); if so, import it over your tailnet or local network.";
+      summary.classList.add("admin-action-warning");
+    } else {
+      summary.classList.remove("admin-action-warning");
+    }
   };
 
   /**
-   * Import entity data — shows confirmation dialog, uploads zip to server.
+   * Import — says what the archive will do, and asks before doing it.
    */
   window.adminImportEntity = function () {
     var fileInput = document.getElementById("admin-import-file");
@@ -374,13 +429,17 @@
       return;
     }
 
+    var archive = describeArchive(file.name);
+    var what = archive.known
+      ? archive.parts.map(function (part) { return "- " + PART_WORDS[part]; }).join("\n")
+      : "- The server reads the archive's own list of parts and restores each as above";
+    if (archive.known && archive.parts.indexOf("entity") >= 0) {
+      what += "\n- entity-core takes a snapshot before its files are replaced";
+    }
+
     if (!confirm(
-      "This will FULLY OVERWRITE all entity data:\n\n" +
-      "- Identity files, memories, and knowledge graph (via MCP)\n" +
-      "- Conversations, lorebooks, vault documents, and images\n\n" +
-      "A snapshot is taken before overwriting entity-core data.\n" +
-      "This action cannot be undone.\n\n" +
-      "Proceed with import of " + file.name + " (" + (file.size / (1024 * 1024)).toFixed(1) + " MB)?"
+      "This archive will be restored:\n\n" + what + "\n\n" +
+      "Import " + file.name + " (" + formatBytes(file.size) + ")?"
     )) {
       return;
     }
@@ -414,11 +473,12 @@
     outputEl.innerHTML = "";
 
     try {
-      var arrayBuffer = await file.arrayBuffer();
+      // The browser streams the file: an archive with the media part can be
+      // far larger than memory.
       var res = await fetch("/api/admin/entity-data/import", {
         method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: arrayBuffer,
+        headers: { "Content-Type": "application/zip" },
+        body: file,
       });
 
       if (!res.ok) {
@@ -435,7 +495,7 @@
       // actual emit order (entity-data.ts): conversations → lorebooks →
       // pulses → messages → vault → ... — pulses land before messages
       // because messages.pulse_id FKs pulses(id).
-      var phaseOrder = ["validate", "conversations", "lorebooks", "pulses", "messages", "vault", "images", "anchors", "entity-core", "restart", "sync", "cleanup"];
+      var phaseOrder = ["settings", "media", "validate", "conversations", "lorebooks", "pulses", "messages", "vault", "images", "anchors", "entity-core", "restart", "sync", "cleanup"];
       var currentPhaseIndex = 0;
 
       while (true) {
@@ -521,6 +581,18 @@
             }
             if (d.sync_pull) {
               lines.push("MCP sync pull: completed");
+            }
+            if (d.settings) {
+              lines.push("Settings files: " + d.settings.files + " (" + d.settings.backed_up + " old ones kept in " + d.settings.backup_dir + ")");
+            }
+            if (d.media) {
+              lines.push("Media files: " + d.media.files + (d.media.skipped ? " (" + d.media.skipped + " not recognized, left out)" : ""));
+            }
+            if (d.psycheros && d.psycheros.skill_files_restored !== undefined) {
+              lines.push("Skills: " + d.psycheros.skill_files_restored);
+            }
+            if (d.restart_required) {
+              lines.push("Settings were restored: restart Psycheros for them to take effect.");
             }
           }
           outputEl.innerHTML = '<div class="admin-action-output-header">Import successful</div>'
@@ -1120,12 +1192,16 @@
 
   // Format timestamps already on the page
   formatLocalTimes();
+  window.adminLoadExportSizes();
 
   // Register htmx:afterSettle listener once (guard against re-execution)
   if (!window._adminAfterSettleRegistered) {
     window._adminAfterSettleRegistered = true;
     document.body.addEventListener("htmx:afterSettle", function (event) {
       formatLocalTimes(event.detail.elt);
+      if (event.detail.elt && event.detail.elt.querySelector && event.detail.elt.querySelector("#admin-export-size-entity")) {
+        window.adminLoadExportSizes();
+      }
     });
   }
 })();

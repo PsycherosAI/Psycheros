@@ -14,9 +14,6 @@ import type { PulseRow } from "../types.ts";
 import {
   getDisplayTimezone,
   localDatetimeLocalToUtcIso,
-  localMonthlyToUtcCron,
-  localTimeToUtcCron,
-  localWeeklyToUtcCron,
 } from "../pulse/timezone.ts";
 
 // The PulseEngine instance is set at server startup. Typed narrowly here
@@ -238,59 +235,16 @@ function executeCreate(
     });
   }
 
-  // Convert local-time values to UTC using the display timezone
+  // Cron expressions are stored as LOCAL wall-clock in the display
+  // timezone; the scheduler evaluates them DST-aware. No save-time UTC
+  // conversion — that froze the save-day offset and drifted on every
+  // clock change.
   const tz = getDisplayTimezone();
-  let cronExpression: string | null = null;
+  const cronExpression: string | null =
+    typeof args.cron_expression === "string" && args.cron_expression.trim()
+      ? args.cron_expression.trim()
+      : null;
   let runAt: string | null = null;
-
-  if (typeof args.cron_expression === "string" && args.cron_expression.trim()) {
-    const rawExpr = args.cron_expression.trim();
-    cronExpression = rawExpr; // default: pass through unchanged
-
-    if (tz) {
-      const p = rawExpr.split(/\s+/);
-      const isSimpleMin = /^\d+$/.test(p[0]);
-      const isSimpleHour = p.length > 1 && /^\d+$/.test(p[1]);
-
-      if (p.length === 5 && isSimpleMin && isSimpleHour) {
-        const localMin = parseInt(p[0], 10);
-        const localHour = parseInt(p[1], 10);
-        const dayOfMonth = p[2];
-        const dayOfWeek = p[4];
-
-        if (
-          dayOfMonth !== "*" && /^\d+$/.test(dayOfMonth) && dayOfWeek === "*"
-        ) {
-          // Monthly: "min hour day * *" → convert day + time to UTC
-          const utc = localMonthlyToUtcCron(
-            parseInt(dayOfMonth, 10),
-            localHour,
-            localMin,
-            tz,
-          );
-          cronExpression =
-            `${utc.utcMin} ${utc.utcHour} ${utc.utcDayOfMonth} * *`;
-        } else if (
-          dayOfWeek !== "*" && /^\d+$/.test(dayOfWeek) && dayOfMonth === "*"
-        ) {
-          // Weekly: "min hour * * dow" → convert day + time to UTC
-          const utc = localWeeklyToUtcCron(
-            parseInt(dayOfWeek, 10),
-            localHour,
-            localMin,
-            tz,
-          );
-          cronExpression =
-            `${utc.utcMin} ${utc.utcHour} * * ${utc.utcDayOfWeek}`;
-        } else if (dayOfMonth === "*" && dayOfWeek === "*") {
-          // Daily: "min hour * * *" → convert time to UTC
-          const utc = localTimeToUtcCron(localHour, localMin, tz);
-          cronExpression = `${utc.utcMin} ${utc.utcHour} * * *`;
-        }
-        // else: complex pattern (ranges, steps, etc.) — pass through as-is
-      }
-    }
-  }
 
   if (typeof args.run_at === "string" && args.run_at.trim()) {
     const rawRunAt = args.run_at.trim();
@@ -315,6 +269,7 @@ function executeCreate(
     enabled: true,
     triggerType: triggerType as "cron" | "inactivity" | "webhook",
     cronExpression,
+    scheduleTimezone: cronExpression ? (tz ?? null) : null,
     intervalSeconds: typeof args.interval_seconds === "number"
       ? args.interval_seconds
       : null,

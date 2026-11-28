@@ -534,6 +534,9 @@ Gen and other settings.
   toggle)
 - Sampling parameters: temperature, top-p, top-k, frequency penalty, presence
   penalty
+- "Use the model's default sampling" switch (off by default): when on, no
+  sampling parameters are sent and the model uses its own defaults — for models
+  that reject them, such as newer Claude models
 - Token limits: max tokens, context length
 - Thinking toggle for chain-of-thought reasoning (sent as
   `thinking: { type: "enabled" }` to the API)
@@ -816,7 +819,7 @@ navigation pattern.
 ## Pulse System
 
 Autonomous prompt scheduling system accessible via Settings → Pulse in the
-sidebar. The entity can act on its own initiative by processing user-defined
+sidebar. The entity can act on their own initiative by processing user-defined
 prompts on schedules, timers, or external triggers.
 
 **Features:**
@@ -924,8 +927,8 @@ savePulse, updatePulseTriggerFields, pulse_complete handler),
 
 ## Situational Awareness
 
-Real-time signal feeds injected into the entity's context every turn, giving it
-awareness of the user's presence and environment. Access via Settings →
+Real-time signal feeds injected into the entity's context every turn, giving
+them awareness of the user's presence and environment. Access via Settings →
 Situational Awareness in the sidebar.
 
 **Settings UI:**
@@ -950,12 +953,14 @@ Situational Awareness in the sidebar.
   type is sent with each `/api/chat` request and included in the SA block as a
   simple `desktop` or `mobile` indicator.
 
-- **Connected Devices** — Shows which Lovense toys, Intiface devices, and home
-  smart devices are currently connected. A server-side `DeviceStatusCache`
-  probes Lovense Connect and Intiface Central every 30 seconds in the
-  background; home devices are read from settings (static config). The entity
-  sees connected devices without needing to call a discover tool. The section is
-  omitted from the SA block entirely when no devices are connected or
+- **Connected Devices** — Shows which Lovense toys, Intiface devices, home smart
+  devices, and Bluetooth devices are currently connected. A server-side
+  `DeviceStatusCache` probes Lovense Connect and Intiface Central every 30
+  seconds in the background; home devices are read from settings (static
+  config); Bluetooth devices (`<ble>`) come from bridge apps connected over the
+  wearable WebSocket and from the browser gateway, each with `last_seen`. The
+  entity sees connected devices without needing to call a discover tool. The
+  section is omitted from the SA block entirely when no devices are connected or
   configured.
 
 **Context Format:**
@@ -983,6 +988,9 @@ custom identity files and before lorebook/RAG content:
     <home>
       <device name="Coffee Maker" type="shelly-plug" />
     </home>
+    <ble>
+      <device name="Watch" type="watch" last_seen="just now" />
+    </ble>
   </connected_devices>
 </situational_awareness>
 ```

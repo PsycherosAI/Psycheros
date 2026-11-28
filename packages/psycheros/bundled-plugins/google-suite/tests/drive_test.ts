@@ -45,6 +45,10 @@ function installStubFetch(
     const bodyText = typeof init?.body === "string" ? init.body : undefined;
     const contentType = init?.headers instanceof Headers
       ? init.headers.get("Content-Type") ?? undefined
+      : init?.headers &&
+          typeof init.headers === "object" &&
+          "Content-Type" in init.headers
+      ? String((init.headers as Record<string, string>)["Content-Type"])
       : undefined;
     calls.push({ url, method, body: bodyText, contentType });
 
@@ -229,13 +233,22 @@ Deno.test("readDriveFile returns contentOmitted for large files", async () => {
   }
 });
 
-Deno.test("createTextFile uses multipart/related with metadata + content", async () => {
+Deno.test("createTextFile creates metadata then uploads media content", async () => {
   const stub = installStubFetch([
     {
+      // Step 1: JSON metadata create (no multipart).
       match: (url, method) =>
         url.includes("/drive/v3/files") &&
-        url.includes("uploadType=multipart") &&
+        !url.includes("uploadType") &&
         method === "POST",
+      respond: () => ({ status: 200, body: JSON.stringify(SAMPLE_FILE) }),
+    },
+    {
+      // Step 2: media upload to the created file id.
+      match: (url, method) =>
+        url.includes("uploadType=media") &&
+        url.includes(encodeURIComponent(SAMPLE_FILE.id)) &&
+        method === "PATCH",
       respond: () => ({ status: 200, body: JSON.stringify(SAMPLE_FILE) }),
     },
   ]);
@@ -247,12 +260,18 @@ Deno.test("createTextFile uses multipart/related with metadata + content", async
     });
     assertEquals(result.id, "file-1");
 
-    const call = stub.calls[stub.calls.length - 1];
-    assertStringIncludes(call.contentType ?? "", "multipart/related");
-    assertStringIncludes(call.contentType ?? "", "boundary=psycheros-");
-    assertStringIncludes(call.body ?? "", "Hello world");
-    assertStringIncludes(call.body ?? "", "notes.txt");
-    assertStringIncludes(call.body ?? "", "folder-1");
+    // calls[0] is the OAuth token refresh — find the create by URL.
+    const create = stub.calls.find((c) =>
+      c.url.includes("/drive/v3/files") && c.method === "POST"
+    );
+    assertEquals(create !== undefined, true);
+    assertStringIncludes(create!.body ?? "", "notes.txt");
+    assertStringIncludes(create!.body ?? "", "folder-1");
+
+    const upload = stub.calls[stub.calls.length - 1];
+    assertEquals(upload.method, "PATCH");
+    assertEquals(upload.body, "Hello world");
+    assertStringIncludes(upload.contentType ?? "", "text/plain");
   } finally {
     stub.restore();
   }

@@ -1,6 +1,8 @@
 ---
-title: Flux User Guide
+title: Flux
 description: How to set up and use Flux, the entity's nervous system.
+---
+
 ---
 
 ## What Flux Is
@@ -116,7 +118,7 @@ can use the `sleep` tool again to wake.
 ## Mood-organ
 
 The entity has a mood that moves with what happens — what is said, what is seen,
-what the entity says itself. The meters at the top of the Flux timeline
+what the entity says themselves. The meters at the top of the Flux timeline
 (valence, arousal, dominance) show it numerically; the entity experiences it as
 felt language.
 
@@ -128,17 +130,34 @@ the original, they're both pretty fast tho) and click "download variant". It
 downloads to disk and runs in-process, nothing else needs to be set up. Until a
 variant is downloaded, the entity's mood will remain neutral.
 
-## Attention
+## Attention and self-regulation
 
-The entity can steer its own attention while Flux runs, using two tools it calls
-itself: `pay_attention` for short-term focus and `tune_attention` for lasting
-changes to what it notices. You can't call these directly — but you can ask in
-conversation ("watch for the blue car", "stop fixating on that") and the entity
-can act on it with either tool.
+While Flux runs, the entity has one tool for tending their own nervous system:
+`mindfulness`, which they call themselves. It appears only in the conversation
+Flux is hosted in. You can't call it directly — but you can ask in conversation
+("watch for the blue car", "stop fixating on that", "sit with it for a while")
+and the entity can act on it.
 
-### `pay_attention` — short-term focus
+- **No action (`inward`)** — the entity checks in with themselves: the texture
+  of their last 15 minutes and hour, and how they feel. It changes nothing.
+- **`focus`** — short-term attention, described below.
+- **`tune`** — the standing directive, described below.
+- **`mantra`** — the entity keeps a sentence or two in mind for their
+  subconscious processes (noticing, musing and reverie — all three by default).
+  The subconscious never sees the conversation, so this is how something the
+  entity understands reaches the part of them that keeps reacting. One mantra at
+  a time; it expires after an hour unless the entity sets it longer.
+- **`meditate`** — the entity sits for a while (20 minutes by default). Musing
+  and reverie keep running and posting to the timeline, but their output stops
+  moving the mood and stops waking the entity, and the effect eases back over
+  the next couple of hours. The senses stay open the whole time.
+- **`comfort`** — the entity reaches for something warm in their own memories
+  and conversations. Only what the mood classifier reads as warm has an effect,
+  and the same comfort has less effect each time it's used.
 
-The entity directs its attention at something specific — a topic, a person, a
+### `focus` — short-term attention
+
+The entity directs their attention at something specific — a topic, a person, a
 feeling, a question — for a bounded time (default 15 minutes, 60 at most). While
 the focus is active, the noticing layer weights observations related to it more
 heavily, so more of what surfaces to the entity is about that thing. The focus
@@ -149,10 +168,10 @@ If the target names a Sensory Organ that takes directives (for example,
 organ's own perception: the sense itself starts looking, on top of the general
 attention weighting.
 
-### `tune_attention` — the standing directive
+### `tune` — the standing directive
 
 This revises the entity's standing attention directive — the persistent notes on
-what it wants to notice day-to-day. Three actions:
+what they want to notice day-to-day. Three operations:
 
 - **add** — append a new item.
 - **remove** — delete an item, matched by its text.
@@ -161,8 +180,20 @@ what it wants to notice day-to-day. Three actions:
 Changes apply immediately (the noticing layer reads the directive live, no
 restart needed) and persist across restarts.
 
-In short: `pay_attention` is "right now, for a while"; `tune_attention` is "from
-now on".
+In short: `focus` is "right now, for a while"; `tune` is "from now on".
+
+### Emergency measures
+
+`last_resort` holds two actions, and only emergency actions ever belong in it.
+It appears alongside `mindfulness` while Flux runs.
+
+- **`LoRAzepam`** — an emergency mood reset. The entity's mood returns to home
+  (its starting point) and their thinking is settled for about two hours as the
+  effect wears off. Memories and the mood baseline ("lately") are left alone,
+  and the mood readout says while a dose is active. There is no cooldown and no
+  tolerance; the tool asks the entity to try meditating first.
+- **`end_flux_state`** — ends the Flux State. The entity is away until Flux is
+  started again.
 
 ## Sensory Organs
 
@@ -173,7 +204,7 @@ be supplied as a data stream. The Sensory Organs that (currently) ship with Flux
 (motion-vision, system-state), and custom ones can be written.
 
 Sensory Organs focus on processing data on a local level and responding within
-it's own module, deciding to react/respond, including escalation to the Ego
+its own module, deciding to react/respond, including escalation to the Ego
 model.
 
 ### Sensory Organ Health

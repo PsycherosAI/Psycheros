@@ -4,11 +4,11 @@
  * Lookahead is configurable via `calendarLookaheadDays` (default 1 = today only).
  * When > 1, events are grouped by day:
  *
- *   Today's schedule (2026-07-22):
+ *   Schedule — Wed Jul 22:
  *     - 14:00: Standup
- *   Tomorrow (2026-07-23):
+ *   Thu Jul 23:
  *     - 09:00: Morning run
- *   Wed Jul 24:
+ *   Fri Jul 24:
  *     - 10:00: Doctor appointment
  *
  * Reads from the background-refresh cache (5 min interval). Mutations
@@ -22,6 +22,7 @@
 import type { PluginPromptHook } from "../../../../src/plugins/plugin-manager.ts";
 import { getConfig, getGoogleClient, getHookCache } from "../plugin-state.ts";
 import { type CalendarEvent, listEvents } from "../services/calendar.ts";
+import { formatDateLabel, formatTimeLabel } from "../date-format.ts";
 
 const TODAY_SCHEDULE_KEY = "today_schedule";
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
@@ -52,7 +53,7 @@ export const todayScheduleHook: PluginPromptHook = {
     const today = new Date().toDateString();
     if (cached.date !== today) return undefined;
 
-    const label = (config.calendarLabel ?? "Today's schedule").replace(
+    const label = (config.calendarLabel ?? "Schedule").replace(
       "{userName}",
       ctx.userName ?? "the user",
     );
@@ -60,13 +61,15 @@ export const todayScheduleHook: PluginPromptHook = {
     const lookahead = cached.lookaheadDays > 0 ? cached.lookaheadDays : 1;
 
     if (lookahead === 1) {
-      // Single-day format: flat list. Date is intentionally omitted — the
-      // entity already has today's date from situational awareness.
+      // Single-day format: flat list under a date-anchored header — the
+      // date does the anchoring, no relative words (a bare "today" is
+      // ambiguous past midnight; "Fri Nov 21" never is).
       const lines = cached.events.map(formatEventLine);
+      const day = formatDateLabel(new Date());
       if (cached.events.length === 0) {
-        return `${label}: nothing today.`;
+        return `${label} — nothing scheduled for ${day}.`;
       }
-      return `${label}:\n${lines.join("\n")}`;
+      return `${label} — ${day}:\n${lines.join("\n")}`;
     }
 
     // Multi-day format: grouped by day
@@ -79,12 +82,18 @@ export const todayScheduleHook: PluginPromptHook = {
       const dayKey = day.toDateString();
       const dayEvents = groups.get(dayKey) ?? [];
       if (dayEvents.length === 0) continue;
-      const dayLabel = dayOffset === 0 ? label : dayLabelFor(day, dayOffset);
+      const dayLabel = dayOffset === 0
+        ? `${label} — ${formatDateLabel(day)}`
+        : dayLabelFor(day);
       const lines = dayEvents.map(formatEventLine);
       sections.push(`${dayLabel}:\n${lines.join("\n")}`);
     }
     if (sections.length === 0) {
-      return `${label}: nothing for ${lookahead} days.`;
+      const end = new Date(now);
+      end.setDate(end.getDate() + lookahead - 1);
+      return `${label} — nothing scheduled for ${
+        formatDateLabel(now)
+      } through ${formatDateLabel(end)}.`;
     }
     return sections.join("\n\n");
   },
@@ -92,10 +101,7 @@ export const todayScheduleHook: PluginPromptHook = {
 
 function formatEventLine(event: CalendarEvent): string {
   const time = event.start?.dateTime
-    ? new Date(event.start.dateTime).toLocaleTimeString([], {
-      hour: "numeric",
-      minute: "2-digit",
-    })
+    ? formatTimeLabel(new Date(event.start.dateTime))
     : event.start?.date
     ? "all day"
     : "time TBD";
@@ -135,16 +141,8 @@ function groupByDay(events: CalendarEvent[]): Map<string, CalendarEvent[]> {
   return groups;
 }
 
-function dayLabelFor(day: Date, offset: number): string {
-  if (offset === 1) return "Tomorrow";
-  if (offset <= 6) {
-    return day.toLocaleDateString([], { weekday: "long" });
-  }
-  return day.toLocaleDateString([], {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
+function dayLabelFor(day: Date): string {
+  return formatDateLabel(day);
 }
 
 export async function refreshTodaySchedule(): Promise<void> {

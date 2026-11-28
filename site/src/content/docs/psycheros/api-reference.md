@@ -195,10 +195,10 @@ Settings stored in `.psycheros/general-settings.json`. Defaults:
 
 Settings stored in `.psycheros/sa-settings.json`. Shape:
 `{ "enabled": boolean }`. Defaults to `{ "enabled": true }`. When enabled, the
-entity receives a `<situational_awareness>` XML block in its system message each
-turn containing the current conversation, last user message (cross-conversation,
-excluding Pulses), user device type, and connected devices (Lovense, Intiface,
-home).
+entity receives a `<situational_awareness>` XML block in their system message
+each turn containing the current conversation, last user message
+(cross-conversation, excluding Pulses), user device type, and connected devices
+(Lovense, Intiface, home).
 
 ### LLM Settings (Multi-Provider Profiles)
 
@@ -209,7 +209,7 @@ home).
 | `POST` | `/api/llm-settings/profile`    | Add or update a single profile (server-side merge)                   |
 | `POST` | `/api/llm-settings/set-active` | Set active profile by ID (triggers entity-core restart if connected) |
 | `POST` | `/api/llm-settings/reset`      | Reset to environment variable defaults                               |
-| `POST` | `/api/llm-settings/test`       | Test connection for a profile (accepts partial profile)              |
+| `POST` | `/api/llm-settings/test`       | Test connection as configured, no tools; accepts partial             |
 | `GET`  | `/fragments/settings/llm`      | Hub view (card grid of all profiles)                                 |
 | `GET`  | `/fragments/settings/llm/new`  | New profile edit form                                                |
 | `GET`  | `/fragments/settings/llm/:id`  | Edit existing profile form                                           |

@@ -263,7 +263,7 @@ Retrieves relevant memories from entity-core's memory store via the
 
 A deliberate recall tool for when the automatic eager RAG pass doesn't surface
 something the entity should know. The entity uses this when someone explicitly
-asks it to try harder to remember, or when it senses a gap in its recall.
+asks them to try harder to remember, or when they sense a gap in their recall.
 
 **Two-phase operation:**
 
@@ -274,7 +274,7 @@ asks it to try harder to remember, or when it senses a gap in its recall.
    `memory_id` for the read phase, and a ~300 character preview.
 2. **Read mode** (`granularity` + `date`, optionally `slug`): Reads a single
    memory in full by its identifier from the hit list. The entity only reads the
-   specific memories it needs, keeping context token usage controlled.
+   specific memories they need, keeping context token usage controlled.
 
 The hybrid approach catches both semantically related content (via embeddings)
 and exact keyword matches (via text grep), compensating for limitations in
@@ -320,7 +320,7 @@ deno run -A scripts/index-messages.ts
 ### Graph RAG
 
 Knowledge graph context when MCP is enabled. The entity can both read from and
-write to its knowledge graph during conversation. The graph is a relational
+write to their knowledge graph during conversation. The graph is a relational
 index of durable state (relationships, preferences, attributes) — not narrative
 memory.
 
@@ -414,11 +414,21 @@ configurable duration and re-trigger behavior.
 
 **Evaluation pipeline** (runs every turn):
 
-1. Scan user message for trigger matches
-2. Scan recent history respecting each entry's `scanDepth`
+1. Scan the current message for trigger matches (only when it is user-authored
+   input)
+2. Scan recent history for user-authored trigger text, respecting each entry's
+   `scanDepth` (a positional look-back window)
 3. Process sticky entries — decrement turn counter, check re-triggers
 4. Recursion pass — entry content can trigger other entries (unless prevented)
 5. Sort by priority and build context string
+
+**Trigger sources — user words only.** Triggers fire on text the human authored:
+typed messages, voice transcripts, Discord messages. The entity's own replies
+are never scanned — an entry whose keyword the entity themselves use would
+self-activate and, with sticky + re-trigger reset, never leave context.
+Automated inputs (Pulse prompts, Flux wake triggers, engaged-workspace relays)
+don't trigger either, but sticky entries stay active on those turns and recent
+user-authored text within `scanDepth` can still (re-)trigger.
 
 **Sticky behavior:**
 
@@ -426,10 +436,8 @@ configurable duration and re-trigger behavior.
 - Turn counters are scoped per conversation — activity in other threads doesn't
   affect sticky state
 - Pulse/automated turns do NOT consume sticky duration (counters are preserved)
-- Fresh triggers from Pulse messages still work (e.g., trigger word in Pulse
-  text re-triggers the entry)
-- `reTriggerResetsTimer`: when true (default), re-triggering resets the counter
-  to `stickyDuration - 1`
+- `reTriggerResetsTimer`: when true (default), re-triggering (by user-authored
+  text) resets the counter to `stickyDuration - 1`
 - State persisted in `lorebook_state` table, keyed by
   `(conversation_id, entry_id)`
 

@@ -28,10 +28,13 @@ Event flow:
 Also emits `dom_update` events for UI changes triggered by tool execution, and
 `status` events for retry notifications and errors. The `message_id` event
 assigns database IDs to streaming-created DOM elements, enabling edit buttons
-without a page refresh. A `thinking_corrected` event fires when the loop
-recovers a response that was misrouted entirely into the reasoning field (empty
-`content`, non-empty `reasoning`) — the frontend resets the thinking section and
-renders the recovered reply as assistant-text.
+without a page refresh. For a message that carries audio, the user `message_id`
+event also carries `html` — the message rendered server-side, with what the
+source heard — because the bubble the page drew while sending held only the
+player. A `thinking_corrected` event fires when the loop recovers a response
+that was misrouted entirely into the reasoning field (empty `content`, non-empty
+`reasoning`) — the frontend resets the thinking section and renders the
+recovered reply as assistant-text.
 
 ### Retry Stream (`POST /api/chat/retry`)
 
@@ -60,8 +63,11 @@ Used for: auto-title updates, background operations, and any UI changes that
 happen outside of a chat request.
 
 Notable event types: `mcp_status` (entity-core connection state),
-`workspace_stalled` / `workspace_resumed` (session watchdog), and
-`embedding_reindex` (embedding re-index progress — payload
+`workspace_stalled` / `workspace_resumed` (session watchdog), `entity_message`
+(desktop notifications — payload `{conversationId, entityName, body}`; sent only
+while notifications are enabled AND at least one client is connected; the page
+displays it when its window isn't focused), and `embedding_reindex` (embedding
+re-index progress — payload
 `{phase: started|progress|done|failed|model_change_detected, scope?,
 done?, total?, message?}`;
 emitted for both entity-core-driven rebuilds and the Settings re-embed
@@ -113,13 +119,14 @@ The `deviceType` field is used by the Situational Awareness system.
 
 ### Memory
 
-| Method   | Path                                   | Description                                                              |
-| -------- | -------------------------------------- | ------------------------------------------------------------------------ |
-| `POST`   | `/api/memory/consolidate/:granularity` | Trigger memory consolidation                                             |
-| `POST`   | `/api/memories/consolidation/run`      | Run catch-up consolidation for all missed periods                        |
-| `POST`   | `/api/memories/:granularity/:date`     | Save edited memory (writes local file, pushes MCP update, reindexes RAG) |
-| `POST`   | `/api/memories/significant/create`     | Create new significant memory                                            |
-| `DELETE` | `/api/memories/significant/:filename`  | Delete a significant memory (removes file, clears RAG index)             |
+| Method   | Path                                      | Description                                                                                                                                                                                                                                                                             |
+| -------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST`   | `/api/memory/consolidate/:granularity`    | Trigger memory consolidation                                                                                                                                                                                                                                                            |
+| `POST`   | `/api/memories/consolidation/run`         | Run catch-up consolidation for all missed periods                                                                                                                                                                                                                                       |
+| `POST`   | `/api/memories/:granularity/:date`        | Save edited memory (writes local file, pushes MCP update, reindexes RAG)                                                                                                                                                                                                                |
+| `POST`   | `/api/memories/:granularity/:date/reroll` | Regenerate a memory from its sources. Daily re-summarizes this instance's conversations and replaces its own file, keeping bullets another writer left in it (`keptFromElsewhere`); weekly and up re-consolidate in entity-core. Previous text archived under `.psycheros/memory-baks/` |
+| `POST`   | `/api/memories/significant/create`        | Create new significant memory                                                                                                                                                                                                                                                           |
+| `DELETE` | `/api/memories/significant/:filename`     | Delete a significant memory (removes file, clears RAG index)                                                                                                                                                                                                                            |
 
 ### Identity / Core Prompts
 
@@ -199,24 +206,52 @@ client-side on first load. Defaults to the violet preset with no background.
 
 ### Data Vault
 
-| Method   | Path                | Description                                               |
-| -------- | ------------------- | --------------------------------------------------------- |
-| `GET`    | `/api/vault`        | List vault documents                                      |
-| `POST`   | `/api/vault`        | Upload vault document (multipart: document, title, scope) |
-| `GET`    | `/api/vault/:id`    | Get vault document metadata                               |
-| `PUT`    | `/api/vault/:id`    | Update vault document title/content                       |
-| `DELETE` | `/api/vault/:id`    | Delete vault document                                     |
-| `POST`   | `/api/vault/search` | Search vault by query                                     |
+| Method   | Path                | Description                                                                                       |
+| -------- | ------------------- | ------------------------------------------------------------------------------------------------- |
+| `GET`    | `/api/vault`        | List vault documents                                                                              |
+| `POST`   | `/api/vault`        | Upload vault document (multipart: document, title, scope)                                         |
+| `GET`    | `/api/vault/:id`    | Get vault document metadata                                                                       |
+| `PUT`    | `/api/vault/:id`    | Update vault document title/content/tags (tags: string array JSON, or comma-separated form field) |
+| `DELETE` | `/api/vault/:id`    | Delete vault document                                                                             |
+| `POST`   | `/api/vault/search` | Search vault by query                                                                             |
+
+Documents carry `tags` (string array, DB-side — document files stay verbatim).
+The entity's `vault` tool accepts `tags` on write/rewrite (replaces) and append
+(merges). The Settings > Data Vault view has a hybrid search box (literal
+title/filename matches first, then semantic content matches from the embedding
+index) plus clickable tag chips; `GET /fragments/settings/vault/list?q=&tag=`
+returns just the filtered list region those controls swap.
 
 ### General Settings
 
-| Method | Path                    | Description                                   |
-| ------ | ----------------------- | --------------------------------------------- |
-| `GET`  | `/api/general-settings` | Get general settings (entity name, user name) |
-| `POST` | `/api/general-settings` | Save general settings                         |
+| Method   | Path                              | Description                                   |
+| -------- | --------------------------------- | --------------------------------------------- |
+| `GET`    | `/api/general-settings`           | Get general settings (entity name, user name) |
+| `POST`   | `/api/general-settings`           | Save general settings                         |
+| `POST`   | `/api/general-settings/font`      | Upload the conversation font (multipart)      |
+| `DELETE` | `/api/general-settings/font`      | Remove the uploaded font                      |
+| `GET`    | `/api/general-settings/font/file` | The uploaded font file                        |
 
 Settings stored in `.psycheros/general-settings.json`. Defaults:
-`{ "entityName": "Assistant", "userName": "You" }`.
+`{ "entityName": "Assistant", "userName": "You" }`. `chatFont` names the
+conversation font (Settings > General > Theme); the upload is one file, replaced
+by each new one and refused unless its first bytes are a font's.
+
+### Desktop Notifications
+
+| Method | Path                          | Description                                    |
+| ------ | ----------------------------- | ---------------------------------------------- |
+| `GET`  | `/api/notifications/settings` | Get `{enabled, showPreview}`                   |
+| `POST` | `/api/notifications/settings` | Save toggles (partial body merges)             |
+| `POST` | `/api/notifications/test`     | Push a test through the full Web Push chain    |
+| `GET`  | `/api/push/vapid-key`         | VAPID public key for `pushManager.subscribe()` |
+| `POST` | `/api/push/subscribe`         | Store a push subscription                      |
+| `POST` | `/api/push/unsubscribe`       | Remove a push subscription                     |
+
+Settings stored in `.psycheros/notification-settings.json`. Delivery: with a tab
+open, an `entity_message` SSE event; with all tabs closed, Web Push via VAPID
+(`src/push/`, keys auto-generated at `.psycheros/push-vapid-keys.json`). UI:
+Settings > General > Notifications.
 
 ### Situational Awareness Settings
 
@@ -227,10 +262,10 @@ Settings stored in `.psycheros/general-settings.json`. Defaults:
 
 Settings stored in `.psycheros/sa-settings.json`. Shape:
 `{ "enabled": boolean }`. Defaults to `{ "enabled": true }`. When enabled, the
-entity receives a `<situational_awareness>` XML block in its system message each
-turn containing the current conversation, last user message (cross-conversation,
-excluding Pulses), user device type, connected devices (Lovense, Intiface,
-home), and wearable sensor data.
+entity receives a `<situational_awareness>` XML block in their system message
+each turn containing the current conversation, last user message
+(cross-conversation, excluding Pulses), user device type, connected devices
+(Lovense, Intiface, home), and wearable sensor data.
 
 The SA settings page also shows a "Wearable Data" section with per-device stream
 toggles for all configured BLE devices. When saved, the `streamToggles` field is
@@ -247,17 +282,18 @@ excluded.
 
 ### LLM Settings (Multi-Provider Profiles)
 
-| Method | Path                           | Description                                                          |
-| ------ | ------------------------------ | -------------------------------------------------------------------- |
-| `GET`  | `/api/llm-settings`            | Get all profiles and active ID (API keys masked)                     |
-| `POST` | `/api/llm-settings`            | Bulk save (used by delete operations)                                |
-| `POST` | `/api/llm-settings/profile`    | Add or update a single profile (server-side merge)                   |
-| `POST` | `/api/llm-settings/set-active` | Set active profile by ID (triggers entity-core restart if connected) |
-| `POST` | `/api/llm-settings/reset`      | Reset to environment variable defaults                               |
-| `POST` | `/api/llm-settings/test`       | Test connection for a profile (accepts partial profile)              |
-| `GET`  | `/fragments/settings/llm`      | Model Settings shell with LLM Profiles tab active                    |
-| `GET`  | `/fragments/settings/llm/new`  | New profile edit form                                                |
-| `GET`  | `/fragments/settings/llm/:id`  | Edit existing profile form                                           |
+| Method | Path                           | Description                                                                  |
+| ------ | ------------------------------ | ---------------------------------------------------------------------------- |
+| `GET`  | `/api/llm-settings`            | Get all profiles and active ID (API keys masked)                             |
+| `POST` | `/api/llm-settings`            | Bulk save (used by delete operations)                                        |
+| `POST` | `/api/llm-settings/profile`    | Add or update a single profile (server-side merge)                           |
+| `POST` | `/api/llm-settings/duplicate`  | Clone a profile server-side (fresh id, " (copy)" name, never auto-activated) |
+| `POST` | `/api/llm-settings/set-active` | Set active profile by ID (triggers entity-core restart if connected)         |
+| `POST` | `/api/llm-settings/reset`      | Reset to environment variable defaults                                       |
+| `POST` | `/api/llm-settings/test`       | Test connection as configured, no tools; accepts partial                     |
+| `GET`  | `/fragments/settings/llm`      | Model Settings shell with LLM Profiles tab active                            |
+| `GET`  | `/fragments/settings/llm/new`  | New profile edit form                                                        |
+| `GET`  | `/fragments/settings/llm/:id`  | Edit existing profile form                                                   |
 
 ### Embedding Settings (Model Settings > Embeddings tab)
 
@@ -468,14 +504,21 @@ dots). The `control_lovense` tool is auto-enabled when `enabled: true` and
 domain is set. Toys in the `/test` and `/api/lovense-status` responses carry a
 `functions` array (the function keys the toy supports, e.g.
 `["vibrate", "thrusting"]`), reported when the Lovense Connect app includes
-function names in its payload. `customInstructions` is injected into the
-entity's context as a `<lovense_preferences>` block inside situational
-awareness, but only when a Lovense device is actually connected. Settings page
-auto-reloads after save. The `/test` response includes a `raw` field (alongside
-`toys`) carrying the unparsed Lovense Connect payload — `apiCode`, the raw toys
-JSON string, and the parsed object — surfaced in a collapsible panel under the
-toy cards. For diagnosing cross-platform status-field quirks where
-`status === "1"` doesn't hold.
+function names in its payload. The `control_lovense` tool speaks the full
+Lovense function vocabulary — vibrate (+ per-motor `vibrate1`-`vibrate3`
+channels), thrusting, oscillate, rotate, pump, fingering, suction, depth, and
+stroke ranges — accepts several functions in ONE `set_speed` call via the
+`speeds` object (comma-combined wire action, both motors of a two-function toy
+at once), and takes a `toy` ID or array of IDs (several toys answer a single
+call). Lovense also publishes a Toy Events API (WebSocket, toy-side state) —
+parked as a future Flux Sensory Organ, not part of control. `customInstructions`
+is injected into the entity's context as a `<lovense_preferences>` block inside
+situational awareness, but only when a Lovense device is actually connected.
+Settings page auto-reloads after save. The `/test` response includes a `raw`
+field (alongside `toys`) carrying the unparsed Lovense Connect payload —
+`apiCode`, the raw toys JSON string, and the parsed object — surfaced in a
+collapsible panel under the toy cards. For diagnosing cross-platform
+status-field quirks where `status === "1"` doesn't hold.
 
 ### Buttplug (Universal) Settings
 
@@ -497,11 +540,20 @@ polled for the intimacy heart icon in the header.
 
 ### Image Gen Settings
 
-| Method | Path                            | Description                                                |
-| ------ | ------------------------------- | ---------------------------------------------------------- |
-| `GET`  | `/api/image-gen-settings`       | Get current image generator settings (API keys masked)     |
-| `POST` | `/api/image-gen-settings`       | Save image generator settings and hot-reload tool registry |
-| `POST` | `/api/image-gen-settings/reset` | Reset to defaults (empty generators list)                  |
+| Method | Path                                      | Description                                                                                                                                                  |
+| ------ | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`  | `/api/image-gen-settings`                 | Get current image generator settings (API keys masked)                                                                                                       |
+| `POST` | `/api/image-gen-settings`                 | Save image generator settings and hot-reload tool registry                                                                                                   |
+| `POST` | `/api/image-gen-settings/slot`            | Save one generator slot (preserves masked API keys)                                                                                                          |
+| `POST` | `/api/image-gen-settings/duplicate`       | Clone a generator server-side (fresh id, " (copy)" name)                                                                                                     |
+| `POST` | `/api/image-gen-settings/test`            | Generate a test image through one generator                                                                                                                  |
+| `POST` | `/api/image-gen-settings/captioning-test` | Caption a tiny test image through the captioning config (unsaved values OK; returns `{success, latency, short, long}` or `{success: false, error, latency}`) |
+| `POST` | `/api/image-gen-settings/reset`           | Reset to defaults (empty generators list)                                                                                                                    |
+
+The test endpoint accepts unsaved form values: send `{generator}` and the masked
+API keys are resolved from the saved config (same merge as the slot save). It
+returns `{success: true, latency, imageDataUrl}` with a small data-URL preview,
+or `{success: false, error, latency}` — always HTTP 200.
 
 Settings stored in `.psycheros/image-gen-settings.json`. Shape:
 `{ "generators": Array<ImageGenConfig>, "captioning": CaptioningSettings }`
@@ -551,9 +603,10 @@ endpoint.
 | `GET`  | `/chat-attachments/:filename` | Serve chat attachment image file                                        |
 
 Attachments are stored in `.psycheros/chat-attachments/`. The chat request body
-includes an optional `attachmentId` field. Routing depends on the active LLM
-profile's **Multimodal** toggle (declared per-profile, off by default — never
-assumed from the model string; currently images only):
+includes an optional `attachmentId` field and an optional `attachmentKind`
+(`"image"`, the default, or `"audio"` — see "Audio Clips and Files"). Routing
+depends on the active LLM profile's **Multimodal** toggle (declared per-profile,
+off by default — never assumed from the model string; currently images only):
 
 - **Toggle on**: the stored image is read server-side and rides the turn as a
   native `image_url` content part — the model sees the pixels. The persisted
@@ -570,6 +623,44 @@ The same rule governs Discord image attachments (the profile toggle is
 authoritative there too — the old unknown-model-string vision guess is gone).
 Upload limit: 16MB (image/jpeg, png, gif, webp).
 
+### Audio Clips and Files
+
+Audio clips recorded in the chat bar and audio files sent to a conversation
+(design: [`design/audio-clips.md`](design/audio-clips.md)). Files live under
+`.psycheros/audio/{clips,uploads,entity}/` — the folder a container keeps, and
+one the entity export never bundles.
+
+| Method | Path                                    | Purpose                                                                                                          |
+| ------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `POST` | `/api/audio/clips`                      | Store a clip or an audio file (multipart)                                                                        |
+| `GET`  | `/audio/<kind>/<filename>`              | Serve one, with byte ranges (`<audio>` asks for them)                                                            |
+| `GET`  | `/api/audio/status`                     | `{ micAvailable }` — whether holding Send can record a clip (audio clips enabled AND something can hear one)     |
+| `POST` | `/api/audio/settings`                   | Overlay: `enabled` (the audio-clips switch), `listener` (a listening profile's id, `"none"`) and `retentionDays` |
+| `POST` | `/api/audio/purge`                      | Delete every clip and audio file now (`{ purged }`)                                                              |
+| `POST` | `/api/messages/:id/retry-understanding` | Listen again to an unheard clip; rewrites the message                                                            |
+
+`POST /api/audio/clips` takes `kind` (`clip` or `upload`) and `wav` — a 16 kHz
+mono WAV, which the browser writes (the server never decodes). An upload also
+carries `file` (the original bytes, for playback) and `name`. It answers
+`{ id, url, audioKind, name, durationMs, duration }`, which the chat send uses
+as `attachmentId` with `attachmentKind: "audio"`.
+
+The listening runs once, right before the turn: the active model itself when its
+"Accepts audio" toggle is on, otherwise the listening profile the Clips tab
+names. Whatever the service answers is stored word for word inside the marker:
+
+```
+[USER_AUDIO: /audio/clips/<id>.wav | audio clip, 0:41 | <answer>]
+[USER_AUDIO: /audio/uploads/<id>.mp3 | audio file, song.mp3, 3:12 | <answer>]
+[USER_AUDIO: /audio/clips/<id>.wav | audio clip, 0:41] <typed text> (not understood yet: <why>)
+```
+
+The entity's own clips come from the `audio_clip` tool: a 24 kHz WAV under
+`audio/entity/`, attached to the tool-result message as `metadata.audio`
+(`path`, `filePath`, `text`, `durationMs`) — the same sidecar pattern as a
+generated image. They are spoken in the voice calls use, never age out and never
+play by themselves.
+
 ### Generated Images
 
 | Method | Path                          | Description                  |
@@ -579,12 +670,13 @@ Upload limit: 16MB (image/jpeg, png, gif, webp).
 
 ### Tools Settings
 
-| Method   | Path                       | Description                                                                                                                                   |
-| -------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/api/tools-settings`      | Get all tools metadata, categories, current overrides, and custom tool names                                                                  |
-| `POST`   | `/api/tools-settings`      | Save tool overrides and hot-reload registry (`{ "toolOverrides": { "shell": true, ... } }`)                                                   |
-| `POST`   | `/api/custom-tools/upload` | Upload a custom tool `.js` file (multipart/form-data, field `tool`, max 100KB); writes to `.psycheros/custom-tools/` and hot-reloads registry |
-| `DELETE` | `/api/custom-tools/:name`  | Delete a custom tool by name; removes file from `.psycheros/custom-tools/` and hot-reloads registry                                           |
+| Method   | Path                         | Description                                                                                                                                   |
+| -------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/api/tools-settings`        | Get all tools metadata, categories, current overrides, and custom tool names                                                                  |
+| `POST`   | `/api/tools-settings`        | Save tool overrides and hot-reload registry (`{ "toolOverrides": { "shell": true, ... } }`)                                                   |
+| `POST`   | `/api/tools-settings/toggle` | Switch one built-in tool on or off (`{ name, enabled }`) — an overlay                                                                         |
+| `POST`   | `/api/custom-tools/upload`   | Upload a custom tool `.js` file (multipart/form-data, field `tool`, max 100KB); writes to `.psycheros/custom-tools/` and hot-reloads registry |
+| `DELETE` | `/api/custom-tools/:name`    | Delete a custom tool by name; removes file from `.psycheros/custom-tools/` and hot-reloads registry                                           |
 
 Settings stored in `.psycheros/tools-settings.json`. Shape:
 `{ "toolOverrides": Record<string, boolean> }`. When this file exists, overrides
@@ -604,51 +696,53 @@ reloaded. Returns `{ "success": true, "toolName": "..." }` or
 
 ### System Admin
 
-| Method | Path                                              | Description                                                                                                                                                                                                                                          |
-| ------ | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`  | `/fragments/admin`                                | Admin hub with tab navigation                                                                                                                                                                                                                        |
-| `GET`  | `/fragments/admin/diagnostics`                    | Diagnostics dashboard HTML fragment                                                                                                                                                                                                                  |
-| `GET`  | `/fragments/admin/logs`                           | Log viewer HTML fragment                                                                                                                                                                                                                             |
-| `GET`  | `/fragments/admin/jobs`                           | Scheduled jobs dashboard HTML fragment                                                                                                                                                                                                               |
-| `GET`  | `/fragments/admin/actions`                        | Actions panel HTML fragment                                                                                                                                                                                                                          |
-| `GET`  | `/fragments/settings/connections`                 | External connections hub (Channels, Home, Web Search tabs)                                                                                                                                                                                           |
-| `GET`  | `/fragments/settings/connections/discord`         | Discord connection settings fragment                                                                                                                                                                                                                 |
-| `GET`  | `/fragments/settings/connections/home`            | Home automation settings fragment                                                                                                                                                                                                                    |
-| `GET`  | `/fragments/settings/vision`                      | Vision settings hub (Generators, Anchors, Gallery tabs)                                                                                                                                                                                              |
-| `GET`  | `/fragments/settings/vision/generators`           | Generators tab content (HTMX fragment)                                                                                                                                                                                                               |
-| `GET`  | `/fragments/settings/vision/anchors`              | Anchors tab content (HTMX fragment)                                                                                                                                                                                                                  |
-| `GET`  | `/fragments/settings/vision/gallery`              | Gallery tab content (HTMX fragment, server-rendered)                                                                                                                                                                                                 |
-| `GET`  | `/fragments/settings/vision/image-gen/new`        | New image generator config fragment                                                                                                                                                                                                                  |
-| `GET`  | `/fragments/settings/vision/image-gen/:id`        | Edit image generator config fragment                                                                                                                                                                                                                 |
-| `GET`  | `/fragments/settings/tools`                       | Tools settings UI fragment                                                                                                                                                                                                                           |
-| `GET`  | `/fragments/settings/sa`                          | Situational Awareness settings fragment                                                                                                                                                                                                              |
-| `GET`  | `/fragments/settings/vault`                       | Data Vault management fragment                                                                                                                                                                                                                       |
-| `GET`  | `/fragments/settings/vault/:id`                   | Vault document detail/edit fragment                                                                                                                                                                                                                  |
-| `GET`  | `/fragments/settings/entity-core`                 | Entity Core hub with tab navigation                                                                                                                                                                                                                  |
-| `GET`  | `/fragments/settings/entity-core/overview`        | Entity Core overview tab (ping-based connection status, graph stats, extraction pipeline health, sync)                                                                                                                                               |
-| `GET`  | `/fragments/settings/entity-core/llm`             | Entity Core LLM settings tab                                                                                                                                                                                                                         |
-| `GET`  | `/fragments/settings/entity-core/graph`           | Knowledge Graph visualization tab                                                                                                                                                                                                                    |
-| `GET`  | `/fragments/settings/entity-core/maintenance`     | Entity Core maintenance tab (batch populate, embed)                                                                                                                                                                                                  |
-| `GET`  | `/fragments/settings/entity-core/snapshots`       | Snapshot browser tab                                                                                                                                                                                                                                 |
-| `GET`  | `/fragments/entity-core/snapshots/:id`            | Snapshot preview fragment                                                                                                                                                                                                                            |
-| `GET`  | `/fragments/settings/memories`                    | Memories tabbed view fragment                                                                                                                                                                                                                        |
-| `GET`  | `/fragments/settings/memories/search?q=`          | Search memories across all granularities (uses entity-core `memory_search`)                                                                                                                                                                          |
-| `GET`  | `/fragments/settings/memories/:granularity`       | Memory file list fragment (daily/weekly/monthly/yearly/significant). Query params: `offset` (pagination), `before`, `after` (date range, YYYY-MM-DD)                                                                                                 |
-| `GET`  | `/fragments/settings/memories/:granularity/:date` | Memory editor fragment                                                                                                                                                                                                                               |
-| `GET`  | `/api/admin/diagnostics`                          | JSON diagnostics snapshot (all subsystems)                                                                                                                                                                                                           |
-| `GET`  | `/api/admin/logs`                                 | JSON log entries with filtering (`?level=`, `?component=`, `?limit=`, `?since=`). Entries below the configured floor (default `info`) are dropped before reaching the buffer — see [Log Levels](configuration.md#log-levels).                        |
-| `GET`  | `/api/admin/logs/entries`                         | HTML partial of log entries (same query params as above)                                                                                                                                                                                             |
-| `GET`  | `/api/admin/jobs`                                 | JSON scheduled jobs status                                                                                                                                                                                                                           |
-| `GET`  | `/api/admin/jobs/rows`                            | HTML partial of job table rows                                                                                                                                                                                                                       |
-| `POST` | `/api/admin/jobs/:id/trigger`                     | Manually trigger a scheduled job                                                                                                                                                                                                                     |
-| `POST` | `/api/admin/actions/batch-populate`               | Run batch-populate-graph script (`{ days, granularity, dryRun, verbose }`)                                                                                                                                                                           |
-| `POST` | `/api/admin/actions/add-instance-suffix`          | Add instance suffix to old memory files (`{ instanceId, apply, scopes }`)                                                                                                                                                                            |
-| `GET`  | `/fragments/admin/entity-data`                    | Entity Data tab (export/import UI)                                                                                                                                                                                                                   |
-| `POST` | `/api/admin/entity-data/export`                   | Export all entity data as zip. Filename includes the entity name (e.g. `my-entity-export-2026-06-01T12-34-56.zip`). Returns zip on success, or JSON `{ partial: true, error, message }` if entity-core is unavailable                                |
-| `POST` | `/api/admin/entity-data/export?partial=1`         | Export Psycheros-only data (skips entity-core collection)                                                                                                                                                                                            |
-| `POST` | `/api/admin/entity-data/import`                   | Import entity data from uploaded zip (body = raw zip bytes). Streaming NDJSON response with phases: `validate` → `conversations` → `lorebooks` → `vault` → `images` → `anchors` → `entity-core` → `sync` → `restart` (fallback) → `cleanup` → `done` |
-| `POST` | `/api/admin/entity-data/restore-conversations`    | Additive merge of conversations from a Psycheros `conversations.json` file (multipart form: `file`, `embed`). Streaming NDJSON response with phases: `db` → `embed` → `done`                                                                         |
-| `POST` | `/api/admin/data-migration/graph`                 | Import knowledge graph from entity-loom `.db` file (multipart form: `file`, `embed`). Streaming NDJSON response with phases: `restart` → `db` → `embed` → `done`                                                                                     |
+| Method       | Path                                                        | Description                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------ | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`        | `/fragments/admin`                                          | Admin hub with tab navigation                                                                                                                                                                                                                                                                                                                                                                                        |
+| `GET`        | `/fragments/admin/diagnostics`                              | Diagnostics dashboard HTML fragment                                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/admin/logs`                                     | Log viewer HTML fragment                                                                                                                                                                                                                                                                                                                                                                                             |
+| `GET`        | `/fragments/admin/jobs`                                     | Scheduled jobs dashboard HTML fragment                                                                                                                                                                                                                                                                                                                                                                               |
+| `GET`        | `/fragments/admin/actions`                                  | Actions panel HTML fragment                                                                                                                                                                                                                                                                                                                                                                                          |
+| `GET`        | `/fragments/settings/connections`                           | External connections hub (Channels, Home, Web Search tabs)                                                                                                                                                                                                                                                                                                                                                           |
+| `GET`        | `/fragments/settings/connections/discord`                   | Discord connection settings fragment                                                                                                                                                                                                                                                                                                                                                                                 |
+| `GET`        | `/fragments/settings/connections/home`                      | Home automation settings fragment                                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET`        | `/fragments/settings/vision`                                | Vision settings hub (Generators, Anchors, Gallery tabs)                                                                                                                                                                                                                                                                                                                                                              |
+| `GET`        | `/fragments/settings/vision/generators`                     | Generators tab content (HTMX fragment)                                                                                                                                                                                                                                                                                                                                                                               |
+| `GET`        | `/fragments/settings/vision/captioning`                     | Captioning editor page (HTMX fragment)                                                                                                                                                                                                                                                                                                                                                                               |
+| `GET`        | `/fragments/settings/vision/anchors`                        | Anchors tab content (HTMX fragment)                                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/settings/vision/gallery`                        | Gallery tab content (HTMX fragment, server-rendered)                                                                                                                                                                                                                                                                                                                                                                 |
+| `GET`        | `/fragments/settings/vision/image-gen/new`                  | New image generator config fragment                                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/settings/vision/image-gen/:id`                  | Edit image generator config fragment                                                                                                                                                                                                                                                                                                                                                                                 |
+| `GET`        | `/fragments/settings/tools`                                 | Tools settings UI fragment                                                                                                                                                                                                                                                                                                                                                                                           |
+| `GET`        | `/fragments/settings/sa`                                    | Situational Awareness settings fragment                                                                                                                                                                                                                                                                                                                                                                              |
+| `GET`        | `/fragments/settings/vault`                                 | Data Vault management fragment                                                                                                                                                                                                                                                                                                                                                                                       |
+| `GET`        | `/fragments/settings/vault/:id`                             | Vault document detail/edit fragment                                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/settings/entity-core`                           | Entity Core hub with tab navigation                                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/settings/entity-core/overview`                  | Entity Core overview tab (ping-based connection status, graph stats, extraction pipeline health, sync)                                                                                                                                                                                                                                                                                                               |
+| `GET`        | `/fragments/settings/entity-core/llm`                       | Entity Core LLM settings tab                                                                                                                                                                                                                                                                                                                                                                                         |
+| `GET`        | `/fragments/settings/entity-core/graph`                     | Knowledge Graph visualization tab                                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET`        | `/fragments/settings/entity-core/maintenance`               | Entity Core maintenance tab (batch populate, embed)                                                                                                                                                                                                                                                                                                                                                                  |
+| `GET`        | `/fragments/settings/entity-core/snapshots`                 | Snapshot browser tab                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `GET`        | `/fragments/entity-core/snapshots/:id`                      | Snapshot preview fragment                                                                                                                                                                                                                                                                                                                                                                                            |
+| `GET`        | `/fragments/settings/memories`                              | Memories tabbed view fragment                                                                                                                                                                                                                                                                                                                                                                                        |
+| `GET`        | `/fragments/settings/memories/search?q=`                    | Search memories across all granularities (uses entity-core `memory_search`)                                                                                                                                                                                                                                                                                                                                          |
+| `GET`        | `/fragments/settings/memories/:granularity`                 | Memory file list fragment (daily/weekly/monthly/yearly/significant). Query params: `offset` (pagination), `before`, `after` (date range, YYYY-MM-DD)                                                                                                                                                                                                                                                                 |
+| `GET`        | `/fragments/settings/memories/:granularity/:date`           | Memory editor fragment                                                                                                                                                                                                                                                                                                                                                                                               |
+| `GET`        | `/api/admin/diagnostics`                                    | JSON diagnostics snapshot (all subsystems)                                                                                                                                                                                                                                                                                                                                                                           |
+| `GET`        | `/api/admin/logs`                                           | JSON log entries with filtering (`?level=`, `?component=`, `?limit=`, `?since=`). Entries below the configured floor (default `info`) are dropped before reaching the buffer — see [Log Levels](configuration.md#log-levels).                                                                                                                                                                                        |
+| `GET`        | `/api/admin/logs/entries`                                   | HTML partial of log entries (same query params as above)                                                                                                                                                                                                                                                                                                                                                             |
+| `GET`        | `/api/admin/jobs`                                           | JSON scheduled jobs status                                                                                                                                                                                                                                                                                                                                                                                           |
+| `GET`        | `/api/admin/jobs/rows`                                      | HTML partial of job table rows                                                                                                                                                                                                                                                                                                                                                                                       |
+| `POST`       | `/api/admin/jobs/:id/trigger`                               | Manually trigger a scheduled job                                                                                                                                                                                                                                                                                                                                                                                     |
+| `POST`       | `/api/admin/actions/batch-populate`                         | Run batch-populate-graph script (`{ days, granularity, dryRun, verbose }`)                                                                                                                                                                                                                                                                                                                                           |
+| `POST`       | `/api/admin/actions/add-instance-suffix`                    | Add instance suffix to old memory files (`{ instanceId, apply, scopes }`)                                                                                                                                                                                                                                                                                                                                            |
+| `GET`        | `/fragments/admin/entity-data`                              | Entity Data tab (export/import UI)                                                                                                                                                                                                                                                                                                                                                                                   |
+| `GET`        | `/api/admin/entity-data/export/sizes`                       | What each export part would hold: `{ parts: { entity, media, settings } }`, each `{ files, bytes }`                                                                                                                                                                                                                                                                                                                  |
+| `GET`/`POST` | `/api/admin/entity-data/export?parts=entity,media,settings` | One archive with the asked-for parts, streamed (no size ceiling). Without `parts`, the entity part alone. Named `<entity>-export-<parts joined with +>[-without-entity-core]-<date>.zip`. `GET` is the browser's own download: a zip, or an HTML page offering the archive without entity-core when it could not be reached. `POST` (the launcher) gets a zip or JSON `{ partial: true, error, message }`            |
+| `POST`       | `/api/admin/entity-data/export?partial=1`                   | The same archive without entity-core's data (identity, memories, graph)                                                                                                                                                                                                                                                                                                                                              |
+| `POST`       | `/api/admin/entity-data/import`                             | Restore an export archive (body = the zip, streamed to a file first). Streaming NDJSON response with phases: `settings` → `media` → `validate` → `conversations` → `lorebooks` → `pulses` → `messages` → `vault` → `images` → `anchors` → `entity-core` → `sync` → `cleanup` → `done`; `done` carries `details` incl. `settings`, `media`, `restart_required`. Older single-part archives restore as the entity part |
+| `POST`       | `/api/admin/entity-data/restore-conversations`              | Additive merge of conversations from a Psycheros `conversations.json` file (multipart form: `file`, `embed`). Streaming NDJSON response with phases: `db` → `embed` → `done`                                                                                                                                                                                                                                         |
+| `POST`       | `/api/admin/data-migration/graph`                           | Import knowledge graph from entity-loom `.db` file (multipart form: `file`, `embed`). Streaming NDJSON response with phases: `restart` → `db` → `embed` → `done`                                                                                                                                                                                                                                                     |
 
 ### Pulse
 
@@ -701,36 +795,110 @@ SSE events (persistent channel): `flux_entry` (dialogue + ambient rows),
 `flux_organ_health`. Dialogue writes also push conversation-scoped `dom_update`
 events so an open conversation view renders hosted dialogue live.
 
+### Avatar Display
+
+| Method   | Path                                    | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/api/avatar/settings`                  | Avatar display settings — globals composed with the WORN look's discovered visual fields; optional `?conversationId=` composes that conversation's look (the entity dresses scenes via the avatar tool), absent = the default; `lookKey` is the worn look's folder name — how a custom avatar source knows which look is on                                                                                                    |
+| `POST`   | `/api/avatar/settings`                  | Save global settings (overlay-merge; invalid fields fall back to current, not default; a `vrmZoom`/`vrmBrightness` post routes to the active look's manifest; posting `enabled: true` without a mode flips display on)                                                                                                                                                                                                         |
+| `POST`   | `/api/avatar/image`                     | Upload the stand-in image or a sprite slot into a look's directory (multipart: `file`, `type` = `standin` \| `sprite-neutral` \| `mood`; optional `term` picks the mood when browsing, optional `look` targets a non-active look; a trailing number in the filename is a variant take — `anger2.png` = take 2 of anger; a first upload into a missing look creates it)                                                         |
+| `POST`   | `/api/avatar/model`                     | Upload a VRM model (multipart `file`, `.vrm`, ≤64 MB; the original filename is kept and replaces other `.vrm` in the look — one model per look; optional `look` field)                                                                                                                                                                                                                                                         |
+| `GET`    | `/api/avatar/animations`                | The MERGED motion-pool manifest (shared + the look's overrides; each entry: URL with mtime `?v=`, `kind` bvh\|vrma, size, emotion term + umbrella, `own`/`overrides` flags). Default: the worn look's merged pool; `?look=` pins a look; `?pool=shared` pins the plain shared library (the hub)                                                                                                                                |
+| `POST`   | `/api/avatar/animations`                | Batch-upload motion clips (multipart `files`, multiple; `.bvh`/`.vrma`, ≤24 MB each, ≤40 per batch; filenames sanitized but preserved — they're the vocabulary; `pool=shared` targets the shared library, else the look's own override layer where same-named files override and new names add; replacing a file is allowed, the `?v=` stamp busts client caches; response carries the refreshed manifest)                     |
+| `DELETE` | `/api/avatar/animations/:file`          | Remove a clip — `pool=shared` from the shared library, else from the look's own layer                                                                                                                                                                                                                                                                                                                                          |
+| `DELETE` | `/api/avatar/look/:key/anim-pool`       | Remove ALL of the look's own animation files (its override layer); the shared library stands                                                                                                                                                                                                                                                                                                                                   |
+| `GET`    | `/api/avatar/mood?conversationId=`      | The conversation's current mood sample (last entity turn; null until the first)                                                                                                                                                                                                                                                                                                                                                |
+| `GET`    | `/api/avatar/mood-sprites`              | The worn look's mood sprites (variant URL lists per term) + umbrella assignment + the grouped emotion vocabulary; optional `?conversationId=`                                                                                                                                                                                                                                                                                  |
+| `DELETE` | `/api/avatar/mood-sprite/:term`         | Remove a mood term's variant files from the active look's directory                                                                                                                                                                                                                                                                                                                                                            |
+| `POST`   | `/api/avatar/look`                      | Create a wardrobe look (`{name, source}` — source is a built-in (image, sprites, vrm) or any plugin-declared source id; creation does NOT change the everyday default); `{name}` alone sets the existing look as default                                                                                                                                                                                                       |
+| `PATCH`  | `/api/avatar/look/:key`                 | Edit a look (`{name}` required, optional `{description}` — one line, shown to the entity with the look — per-look emote profile overrides `emoteTrigger` speech\|messages\|never, `emoteWindowLoops`, `emoteWindowSeconds` (null/empty = inherit the global), and the per-look visual knobs `vrmZoom`/`vrmBrightness`/`spriteZoom` (0.5–3, clamped; name optional — the current name stands); the directory slug is immutable) |
+| `POST`   | `/api/avatar/look/:key/rescan`          | A plugin placed a file the host scans for under a custom-source look (a named action's `sprite-special-<term>.<ext>` picture or `specials/<term>.<bvh\|vrma>` clip): scan the look again, tell live surfaces, answer `{ specials }`                                                                                                                                                                                            |
+| `DELETE` | `/api/avatar/look/:key`                 | Remove a look — its directory dies with it (never the active or only one)                                                                                                                                                                                                                                                                                                                                                      |
+| `GET`    | `/fragments/settings/avatar`            | Avatar settings fragment (globals + the looks hub)                                                                                                                                                                                                                                                                                                                                                                             |
+| `GET`    | `/fragments/settings/avatar/looks/:key` | A look's edit sub-view (`new` = create mode; a custom-source look renders its plugin's assets section)                                                                                                                                                                                                                                                                                                                         |
+
+Static: `/avatar-assets/*` serves `<dataRoot>/.psycheros/avatar/` (the shared
+`animations/` pool); `/avatar-assets/looks/<key>/…` serves a wardrobe look's
+directory (one extra level, or two for a look's own `animations/` — user assets,
+never committed). Browser API: `window.PsycherosAvatar` (mode/source control,
+uploads, mood picks, `setMood`, look management,
+`setState({speaking, thinking, mood, pose})`, `registerSource` for out-of-tree
+avatar sources — the author's guide, with a template plugin, is
+[`avatar-pipelines.md`](avatar-pipelines.md)). SSE on the persistent channel:
+`avatar_mood` (each conversation's mood beat), `avatar_pose` (the entity took a
+pose — `{conversationId, file, url, sustained}`; `file` is null for a return to
+rest, and `url` is the motion clip's address, for a renderer that fetches it
+itself), `avatar_settings_changed` (any avatar settings mutation — multi-tab
+sync). The entity's `avatar` omnitool (emote/pose/change) drives all three.
+Design: [`design/avatar-surface.md`](design/avatar-surface.md).
+
 ### Voice Chat
 
-| Method | Path                                       | Purpose                                   |
-| ------ | ------------------------------------------ | ----------------------------------------- |
-| `GET`  | `/api/voice/status`                        | Subsystem status (enabled, session count) |
-| `GET`  | `/api/voice/settings`                      | Voice settings (API keys masked)          |
-| `POST` | `/api/voice/settings`                      | Save voice settings                       |
-| `POST` | `/api/voice/test-tts`                      | Test TTS provider (returns audio bytes)   |
-| `GET`  | `/api/voice/ws?conversationId=&profileId=` | Voice session WebSocket                   |
+Settings > Audio is three tabs — Profiles (voices and listening services),
+Calls, Clips — over one saved shape: `voices[]`, `listening[]`, `calls` (the two
+picks and the call behaviour) and the top-level switches, in
+`.psycheros/voice-settings.json` (`format: 2`). A live call still receives one
+composed `VoiceProfile` (`composeCallProfile`); the old bundled profiles are
+split at load, with the old files kept as `*.v1.bak`.
 
-The WebSocket carries JSON control messages plus binary Int16 PCM 16kHz mono
-audio frames in both directions. Protocol and architecture:
-[`VOICE_CHAT_UX.md`](VOICE_CHAT_UX.md).
+| Method | Path                            | Purpose                                                                                  |
+| ------ | ------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET`  | `/api/voice/status`             | `{ enabled, ready, voiceId, voiceName, listeningId, listeningName, … }`                  |
+| `GET`  | `/api/voice/settings`           | The settings, every API key masked                                                       |
+| `POST` | `/api/voice/settings`           | Overlay: `enabled`, `pttKeys`, `cameraFrames*`, `voiceChatDebug`, `calls`, `clipVoiceId` |
+| `POST` | `/api/voice/voice`              | Add or replace one voice (`{ voice }`; a masked key keeps the saved one)                 |
+| `POST` | `/api/voice/voice/delete`       | Remove one voice (`{ id }`)                                                              |
+| `POST` | `/api/voice/listening`          | Add or replace one listening service (`{ listening }`)                                   |
+| `POST` | `/api/voice/listening/delete`   | Remove one listening service (`{ id }`)                                                  |
+| `POST` | `/api/voice/settings/duplicate` | Copy a voice or a listening service (`{ kind, id }`)                                     |
+| `POST` | `/api/voice/test-tts`           | Speak a line with the voice in the form (returns audio bytes)                            |
+| `POST` | `/api/voice/test-listening`     | One real request with the listening service in the form                                  |
+| `POST` | `/api/voice/read-aloud`         | Speak a stored message in the call's voice                                               |
+| `GET`  | `/api/voice/ws?conversationId=` | Voice session WebSocket                                                                  |
+
+A save is always an overlay or a single profile: nothing posts the whole
+settings object (a whole-object post from mid-call used to race the keep-alive
+job's write). The WebSocket carries JSON control messages plus binary Int16 PCM
+mono audio frames in both directions — 16kHz frames from the browser (mic audio
+for server-side STT), 24kHz frames from the daemon (TTS playback). The daemon
+pushes a `{type: "keepalive"}` JSON message every 20s while a session is active
+— proxy-chain idle-timer insurance (clients ignore the type). Protocol and
+architecture: [`VOICE_CHAT_UX.md`](VOICE_CHAT_UX.md).
+
+### External MCP Servers
+
+The entity as a client of external MCP servers (`src/mcp-servers/`, design at
+`docs/design/mcp-servers.md`). Config: `.psycheros/mcp-servers.json`. Sensitive
+header values (`authorization`/`token`/`key`/`secret` keys) are masked in
+responses; saves restore them from the stored config.
+
+| Method | Path                    | Purpose                                                                      |
+| ------ | ----------------------- | ---------------------------------------------------------------------------- |
+| `GET`  | `/api/mcp-servers`      | Masked server list + live connection states (tools/resources/prompts counts) |
+| `POST` | `/api/mcp-servers`      | Save the server list; connects/disconnects and re-syncs registered tools     |
+| `POST` | `/api/mcp-servers/test` | One-off connect + discovery for one config (no live-connection side effects) |
+
+Opted-in tools register live as `mcp_<server-id>_<tool-name>`; the
+`mcp_resources` and `mcp_prompts` gateway tools appear whenever any server is
+connected. The Plugins settings fragment (`/fragments/settings/plugins`) renders
+the MCP Servers section.
 
 ### Workspace
 
-| Method | Path                                     | Purpose                                        |
-| ------ | ---------------------------------------- | ---------------------------------------------- |
-| `GET`  | `/api/workspace/status`                  | Capabilities + active sessions + stalled flags |
-| `GET`  | `/api/workspace/sessions`                | Active sessions                                |
-| `GET`  | `/api/workspace/sessions/:id`            | Single session detail                          |
-| `POST` | `/api/workspace/sessions/:id/respond`    | Answer a pending query → resume                |
-| `POST` | `/api/workspace/sessions/:id/cancel`     | User killswitch                                |
-| `POST` | `/api/workspace/sessions/:id/pin`        | Toggle retention exemption (`{pinned: bool}`)  |
-| `GET`  | `/api/workspace/queries`                 | Pending questions (FAB `!` source of truth)    |
-| `POST` | `/api/workspace/queries/:id/suspend`     | Toast idle timer → resolve blocked tool call   |
-| `GET`  | `/api/workspace/approvals`               | Pending write proposals                        |
-| `POST` | `/api/workspace/approvals/:id/:decision` | Approve/deny a write proposal                  |
-| `POST` | `/api/workspace/settings`                | Save workspace settings                        |
-| `POST` | `/api/workspace/mcp/:conversationId`     | MCP JSON-RPC endpoint for OpenCode             |
+| Method | Path                                     | Purpose                                               |
+| ------ | ---------------------------------------- | ----------------------------------------------------- |
+| `GET`  | `/api/workspace/status`                  | Capabilities, active sessions, what waits on the user |
+| `GET`  | `/api/workspace/sessions`                | Active sessions                                       |
+| `GET`  | `/api/workspace/sessions/:id`            | Single session detail                                 |
+| `POST` | `/api/workspace/sessions/:id/respond`    | Answer a pending query → resume                       |
+| `POST` | `/api/workspace/sessions/:id/cancel`     | User killswitch                                       |
+| `POST` | `/api/workspace/sessions/:id/pin`        | Toggle retention exemption (`{pinned: bool}`)         |
+| `GET`  | `/api/workspace/queries`                 | Pending questions                                     |
+| `POST` | `/api/workspace/queries/:id/suspend`     | Toast idle timer → resolve blocked tool call          |
+| `GET`  | `/api/workspace/approvals`               | Pending write proposals                               |
+| `POST` | `/api/workspace/approvals/:id/:decision` | Approve/deny a write proposal                         |
+| `POST` | `/api/workspace/settings`                | Save workspace settings                               |
+| `POST` | `/api/workspace/mcp/:conversationId`     | MCP JSON-RPC endpoint for OpenCode                    |
 
 The `:sessionId` path params and the MCP endpoint's `:conversationId` accept
 either ID form — the handlers look up by workspace session ID or conversation

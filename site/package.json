@@ -11,7 +11,9 @@
     "build": "astro build",
     "preview": "astro preview",
     "check": "astro check",
-    "astro": "astro"
+    "astro": "astro",
+    "predev": "node scripts/sync-guides.mjs",
+    "prebuild": "node scripts/sync-guides.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.39.2",

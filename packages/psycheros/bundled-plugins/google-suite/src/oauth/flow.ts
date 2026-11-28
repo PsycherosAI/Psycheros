@@ -42,7 +42,7 @@ export interface PrepareAuthUrlOptions {
   /**
    * The redirect URI Google should send the callback to. This is the
    * Psycheros server's own callback endpoint, e.g.
-   * `https://echo.example.com/api/plugins/google-suite/oauth-callback`.
+   * `https://psycheros.example.com/api/plugins/google-suite/oauth-callback`.
    * Passed in by routes.ts from the incoming request's origin.
    */
   redirectUri: string;

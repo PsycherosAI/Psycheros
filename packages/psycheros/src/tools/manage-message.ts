@@ -105,6 +105,12 @@ export const manageMessageTool: Tool = {
 
     switch (operation) {
       case "delete": {
+        const existing = ctx.db.getMessageById(messageId);
+        if (existing?.deletedAt) {
+          return wrap(
+            `Message ${messageId} is already soft-deleted — nothing changed. The original from the first delete stays archived; restore with operation: "restore".`,
+          );
+        }
         const result = ctx.db.softDeleteMessage(messageId, {
           deletedBy: "entity",
           reason,

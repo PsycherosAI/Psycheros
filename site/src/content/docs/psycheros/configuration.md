@@ -69,7 +69,7 @@ The gateway reconnects automatically with exponential backoff capped at 30
 seconds, and continues retrying indefinitely — there is no permanent give-up. A
 60-second health watchdog runs alongside the heartbeat as a safety net. If the
 entity ever appears disconnected in **Settings > External Connections >
-Discord** and isn't recovering on its own, `POST /api/discord/gateway/restart`
+Discord** and isn't recovering on their own, `POST /api/discord/gateway/restart`
 triggers a manual restart.
 
 ## Available Tools

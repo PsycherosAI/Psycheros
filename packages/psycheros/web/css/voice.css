@@ -9,10 +9,22 @@
 
 .voice-overlay {
   position: fixed;
-  inset: 0;
-  z-index: 1000;
+  /* Below the top bar, not over it: the call owns the content area, but
+     the header (kebab → action drawer, sidebar) stays reachable mid-call —
+     the drawer's Voice row is where multilingual households switch STT
+     language. The header sits below the safe-area inset, so this also
+     keeps call content clear of the Dynamic Island / notch. */
+  inset: calc(var(--header-height) + env(safe-area-inset-top)) 0 0 0;
+  /* Above all content (FABs peak at 50), below the app chrome (drawer 60,
+     sub-bar 70, sidebar 99-100, context viewer 999, modals 1000). */
+  z-index: 55;
   display: flex;
   align-items: center;
+  /* safe center: when the call column (with the self-view bubble in flow)
+     is taller than the viewport, anchor to the top instead of overflowing
+     upward behind the header. Plain `center` above is the fallback for
+     browsers without `safe` alignment — they keep the old behavior. */
+  align-items: safe center;
   justify-content: center;
   /* themed translucent surface — scrim-heavy is always black and left the
      overlay unthemed (dark text on a black slab in light themes) */
@@ -48,6 +60,155 @@
   display: none;
 }
 
+/* Docked call (avatar surface on): a compact BAR at the bottom of the
+   screen — the avatar stays the star of the screen, the call is a slim
+   strip (status + transcript + small controls in one row). The messages
+   area hides for the call's duration and returns after. */
+.voice-overlay.voice-docked {
+  inset: auto 0 0 0;
+  align-items: flex-end;
+  padding: 0 0 env(safe-area-inset-bottom);
+  background: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.voice-overlay.voice-docked .voice-call {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: none;
+  width: 100%;
+  padding: 0.4rem 0.75rem;
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border-block-start: 1px solid var(--c-border);
+}
+
+/* Status: dot + text inline, small — shrinkable so the controls never
+   wrap to a second row on narrow screens. */
+.voice-overlay.voice-docked .voice-status {
+  font-size: 0.65rem;
+  letter-spacing: 0.06em;
+  gap: 0.35rem;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.voice-overlay.voice-docked .voice-status #voice-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.voice-overlay.voice-docked .voice-status .btn {
+  display: none;
+}
+
+/* Transcript: one line, ellipsized — a ticker, not a wall. Shrinks to
+   nothing rather than forcing the row wider (the small-window bug). */
+.voice-overlay.voice-docked .voice-transcript {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  max-height: 2.6rem;
+  overflow: hidden;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  display: block;
+}
+
+/* Controls: small inline buttons, right-aligned. */
+.voice-overlay.voice-docked .voice-controls {
+  gap: 0.5rem;
+  margin-top: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.voice-overlay.voice-docked .voice-btn {
+  width: 36px;
+  height: 36px;
+  font-size: 0.9rem;
+}
+
+.voice-overlay.voice-docked .voice-btn--end {
+  width: 36px;
+  height: 36px;
+  font-size: 0.9rem;
+}
+
+/* Hold-to-talk: a thumb-sized pill centered under the bar — a third of
+   the screen wide, tall enough to land a thumb on without looking. */
+.voice-overlay.voice-docked .voice-hold-circle-container {
+  margin-top: 0;
+  width: 100%;
+  order: 9;
+}
+
+.voice-overlay.voice-docked .voice-hold-circle {
+  width: min(33vw, 200px);
+  height: 52px;
+  margin: 0.25rem auto;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+}
+
+.voice-overlay.voice-docked .voice-hold-circle span {
+  font-size: 0.7rem;
+}
+
+.voice-overlay.voice-docked .voice-hold-circle br {
+  display: none;
+}
+
+/* Text-input (Yin Yang mode): compact, full-width second row. */
+.voice-overlay.voice-docked .voice-text-input-area {
+  width: 100%;
+  order: 8;
+}
+
+.voice-overlay.voice-docked .voice-text-input {
+  max-height: 2.4rem;
+}
+
+/* Tool activity: a slim strip above the bar, not bar height. */
+.voice-overlay.voice-docked .voice-tools {
+  min-height: 0;
+  width: 100%;
+  order: 10;
+}
+
+/* Only the COLLAPSED call hides the messages (stacked presentation —
+   voiceFocus "avatar", or a naturally narrow/locked screen). The
+   beside-the-entity call (voiceFocus "chat") keeps the conversation
+   column visible, bar across the bottom. */
+body.avatar-on.voice-active[data-avatar-geometry="stacked"] #chat {
+  display: none;
+}
+
+/* The beside-the-entity call is VIEW-ONLY: the transcript stays readable
+   but the composer hides for the call's duration (yin-yang mode's text
+   entry lives in the voice tools, not the composer — typing during a
+   call routes through it). */
+body.avatar-on.voice-active[data-avatar-geometry="column"] .input-area {
+  display: none;
+}
+
+/* The docked bar spans the screen bottom and would cover the last
+   messages (the hold-to-talk pill extends it further) — clear the chat's
+   bottom by the live bar height. The bar measures itself into the var
+   (voice.js); PTT adds the pill's height while held-open. */
+body.avatar-on.voice-active[data-avatar-geometry="column"] .chat {
+  padding-bottom: calc(var(--voice-bar-h, 64px) + env(safe-area-inset-bottom));
+}
+
 /* ========================================================================== */
 /* Call container                                                           */
 /* ========================================================================== */
@@ -56,10 +217,16 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1.5rem;
-  padding: 2rem;
+  /* Padding and gaps squish down on short viewports (vh clamps) instead
+     of overflowing the frame — the self-view bubble joining the flow
+     made the column taller than small screens. */
+  gap: clamp(0.5rem, 2vh, 1.5rem);
+  padding: clamp(0.5rem, 3vh, 2rem);
   max-width: 420px;
   width: 100%;
+  max-height: 100%;
+  /* The self-view bubble anchors here. */
+  position: relative;
 }
 
 /* ========================================================================== */
@@ -112,6 +279,11 @@
 
 .voice-transcript {
   min-height: 2.5rem;
+  /* Capped + scrollable: the transcript is the flexible middle of the
+     call column — it yields before the buttons ever leave the frame. */
+  max-height: 26vh;
+  overflow-y: auto;
+  flex-shrink: 1;
   padding: 0.5rem 0.75rem;
   border-radius: 8px;
   background: var(--c-wash-strong);
@@ -147,6 +319,7 @@
   display: flex;
   justify-content: center;
   margin-top: 0.5rem;
+  flex-shrink: 0;
 }
 
 .voice-hold-circle {
@@ -198,6 +371,7 @@
   align-items: center;
   justify-content: center;
   margin-top: 0.5rem;
+  flex-shrink: 0;
 }
 
 .voice-btn {
@@ -243,6 +417,47 @@
 
 .voice-btn--end:hover {
   background: var(--c-error-hover);
+}
+
+/* Self-view bubble (live camera frames). IN FLOW for classic calls — a
+   flex child above the status row: centered by the column's alignment,
+   pushes the rest of the UI down, and can never float off-screen. Docked
+   (avatar) calls float it just above the bar instead — the docked rule
+   below. Tap switches front/back camera when more than one video input
+   exists (JS gates the handler). */
+.voice-selfview {
+  width: 96px;
+  max-width: 30vw;
+  aspect-ratio: 3 / 4;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 2px solid var(--c-border);
+  background: var(--c-wash);
+  z-index: 5;
+  /* Rigid: only the transcript yields when space is tight — without this
+     the aspect-ratio box squishes out of shape when text appears. */
+  flex-shrink: 0;
+}
+
+/* Docked calls: the bar is short and page content always sits above it —
+   float the bubble bottom-right, just over the bar's top edge. */
+.voice-overlay.voice-docked .voice-selfview {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0.5rem;
+}
+
+.voice-selfview video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Front camera mirrors like every video-call UI — display only; captured
+   frames are never mirrored. */
+.voice-selfview--mirrored video {
+  transform: scaleX(-1);
 }
 
 /* ========================================================================== */
@@ -547,24 +762,6 @@
 /* ========================================================================== */
 /* Banner (shown in chat view during active voice call)                      */
 /* ========================================================================== */
-
-.voice-banner {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  padding: 0.5rem;
-  background: var(--c-accent);
-  color: var(--c-on-accent);
-  font-size: 0.8rem;
-  font-weight: 500;
-  border-radius: 6px;
-  margin: 0.5rem 0;
-}
-
-.voice-banner--hidden {
-  display: none;
-}
 
 /* ========================================================================== */
 /* Reduced motion                                                           */

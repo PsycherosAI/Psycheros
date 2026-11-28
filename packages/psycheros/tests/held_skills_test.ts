@@ -173,7 +173,7 @@ Deno.test("buildSystemMessage: canonical order — RAG < SA < held < mode", () =
       relationshipContent: "relationship",
     },
     {
-      lorebookContent: "<lorebook>entries</lorebook>",
+      lorebookContent: "<context_notes>entries</context_notes>",
       situationalAwarenessContent:
         "<situational_awareness>now</situational_awareness>",
       heldSkillsContent: "<held_skills>held block</held_skills>",
@@ -181,7 +181,7 @@ Deno.test("buildSystemMessage: canonical order — RAG < SA < held < mode", () =
     },
   );
 
-  const rag = systemMessage.indexOf("<lorebook>");
+  const rag = systemMessage.indexOf("<context_notes>");
   const sa = systemMessage.indexOf("<situational_awareness>");
   const held = systemMessage.indexOf("<held_skills>");
   const mode = systemMessage.indexOf("MODE FRAME");

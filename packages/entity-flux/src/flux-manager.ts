@@ -29,6 +29,13 @@ import {
 import type { ThoughtstreamPuller } from "./thoughtstream.ts";
 import { runFluxConsolidation } from "./consolidation.ts";
 import { MoodOrgan } from "./mood-organ.ts";
+import { Mantra, type MantraTarget } from "./mantra.ts";
+import {
+  DOSE_HOLD_MS,
+  DOSE_MARK_MS,
+  SETTLE_AFTER_CAP,
+  settleAt,
+} from "./settle.ts";
 import { DEFAULT_SENSORY_MODES, SituationDetector } from "./situation.ts";
 import { PostureState } from "./posture.ts";
 import type { SituationClassifier } from "./situation.ts";
@@ -66,6 +73,25 @@ const MUSING_VOICE_WINDOW_MS = 24 * 3_600_000;
 
 /** The musing voice layer: how many of my sayings ride in context. */
 const MUSING_VOICE_CAP = 6;
+
+/** `comfort`: what I reach for when I name nothing — the warm register. */
+const COMFORT_QUERY =
+  "moments of warmth, laughter, affection, being loved, feeling at peace, pride, something beautiful";
+
+/** `comfort`: a find is taken to heart at the weight of a thought that
+ * surfaces on its own (reverie's 0.3). */
+const COMFORT_WEIGHT = 0.3;
+
+/** `comfort`: the same find habituates inside this window. */
+const COMFORT_HABIT_MS = 24 * 3_600_000;
+
+/** `comfort`: how much of a find rides back in the tool result. */
+const COMFORT_CLIP_CHARS = 400;
+
+function clipText(text: string, max: number): string {
+  const t = text.trim();
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
 
 // =============================================================================
 // FluxManager
@@ -186,7 +212,7 @@ export class FluxManager {
   private focusEmbedding: number[] | null = null;
   private focusCachedAt = 0;
 
-  // Temporary focus override (set by the pay_attention tool). When
+  // Temporary focus override (set by the mindfulness tool's `focus`). When
   // active, this replaces the default focus (last user message) in
   // the promotion filter's relevance scoring. TTL-bounded.
   private focusOverride: { text: string; expiresAt: number } | null = null;
@@ -196,9 +222,25 @@ export class FluxManager {
 
   // Standing-attention directive — the entity's living note to itself
   // about what deserves attention. Loaded at startup, updatable at
-  // runtime via tune_attention tool. Read live by the SmallLLMRunner
-  // via getAttentionDirective().
+  // runtime via the mindfulness tool's `tune`. Read live by the
+  // SmallLLMRunner via getAttentionDirective().
   private attentionDirective: string | null = null;
+
+  /** The mantra — the one thing I'm holding in mind for my subconscious
+   * (the mindfulness tool's `mantra`). Read live by the SmallLLMRunner. */
+  private mantra = new Mantra();
+
+  /** When the current settle's sitting ends (ms epoch; 0 = none) —
+   * meditation, or a dose's hold. The settle itself is derived
+   * (settle.ts): full while sitting, easing back after. */
+  private settleUntil = 0;
+  /** When an active dose reads as worn off (ms epoch; 0 = none). While
+   * it holds, the mood render says so and the startup mood seeding
+   * stands down — it would otherwise re-seed him from his last few
+   * messages, mid-dose. */
+  private doseWornOffAt = 0;
+  /** Comfort's habituation: what I've reached for lately, how often. */
+  private comforts: Array<{ key: string; count: number; at: number }> = [];
 
   constructor(host: FluxHostConfig) {
     this.settings = host.settings;
@@ -251,6 +293,7 @@ export class FluxManager {
       // classifier's window; 0 disables.
       moodClassifierMaxChars: host.settings.moodClassifierMaxChars ?? 2000,
       getAttentionDirective: () => this.attentionDirective,
+      getMantra: (target: MantraTarget) => this.mantra.for(target),
       shorthandIdentity: host.settings.shorthandIdentity,
       getMoodRender: () => this.moodOrgan.renderFelt(),
       getTextureSummary: () => this.compaction.get("noticing").short,
@@ -378,13 +421,7 @@ export class FluxManager {
       onHoldStateChange: () => this.flushVolatile(),
       // Sensory Organ health: each tick's report broadcasts as SSE
       // (flux_organ_health) for the Flux page strip under the PAD meters.
-      onHealthUpdate: (report) => {
-        this.broadcaster.broadcastEvent(
-          "flux_organ_health",
-          { organs: report, timestamp: new Date().toISOString() },
-          null,
-        );
-      },
+      onHealthUpdate: () => this.broadcastHealth(),
     });
     this.driver = new FluxDriver(this);
     this.volatile = new VolatileStateStore(this.sharedDb);
@@ -401,7 +438,7 @@ export class FluxManager {
 
   /** Whether the manager is currently running (ticking). The status
    * endpoint reads this — a stopped-but-not-destroyed manager (the
-   * Ego's end_flux_state path) must not report "running". */
+   * Ego's last_resort → end_flux_state path) must not report "running". */
   get isRunning(): boolean {
     return this.started;
   }
@@ -483,6 +520,17 @@ export class FluxManager {
         }
         this.readiness.restoreSnapshot(snap.readiness ?? {});
         this.driver.restoreSnapshot(snap.driver ?? {});
+        // Self-regulation restores by absolute time: a mantra or settle
+        // from before the restart has simply worn on.
+        const reg = snap.regulation;
+        if (reg) {
+          this.settleUntil = reg.settleUntil ?? 0;
+          this.doseWornOffAt = reg.doseWornOffAt ?? 0;
+          this.mantra.restoreSnapshot(reg.mantra);
+          this.comforts = Array.isArray(reg.comfort)
+            ? reg.comfort.filter((c) => c && typeof c.key === "string")
+            : [];
+        }
         if (snap.posture) {
           this.posture.restore(snap.posture);
           // Dreams v1: a sleep that survives a restart keeps its lean
@@ -497,7 +545,7 @@ export class FluxManager {
       } catch (error) {
         console.warn(
           "[Flux] Volatile restore partial:",
-          error instanceof Error ? error.message : String(error),
+          error,
         );
       }
       this.volatile.dropLegacyTables();
@@ -523,6 +571,12 @@ export class FluxManager {
       readiness: this.readiness.exportSnapshot(),
       driver: this.driver.exportSnapshot(),
       posture: this.posture.export(),
+      regulation: {
+        settleUntil: this.settleUntil,
+        doseWornOffAt: this.doseWornOffAt,
+        mantra: this.mantra.exportSnapshot(),
+        comfort: this.comforts.map((c) => ({ ...c })),
+      },
     };
     this.volatile.save(snap);
   }
@@ -557,7 +611,7 @@ export class FluxManager {
       } catch (error) {
         console.error(
           `[Flux] stop step "${name}" failed (continuing):`,
-          error instanceof Error ? error.message : String(error),
+          error,
         );
       }
     };
@@ -702,7 +756,7 @@ export class FluxManager {
     await this.thalamus.receive(envelope).catch((error) => {
       console.error(
         `[Thalamus] gate failed for ${envelope.organId}:`,
-        error instanceof Error ? error.message : String(error),
+        error,
       );
     });
   }
@@ -777,6 +831,7 @@ export class FluxManager {
         ],
         promoted: false,
       };
+      if (!this.started) return; // stopped mid-batch — store is closed
       this.tier1.insert(observation);
       // Direct engagement wakes the Ego: someone signaling at a sense
       // is an event, not a promotion-scored observation — the direct
@@ -844,7 +899,7 @@ export class FluxManager {
     } catch (error) {
       console.error(
         `[Thalamus] batch noticing failed:`,
-        error instanceof Error ? error.message : String(error),
+        error,
       );
     }
   }
@@ -870,6 +925,9 @@ export class FluxManager {
     if (unpromoted.length === 0) return 0;
 
     const focus = await this.getFocusEmbedding();
+    // A stop can land during the await above; marking now would
+    // ghost-write into the closed store.
+    if (!this.started) return 0;
     // Posture-aware thresholds (THE SPLIT): while sleeping, the
     // escalation bar rises — fewer things even reach the wake door.
     const thresholds = this.posture.isSleeping
@@ -994,7 +1052,16 @@ export class FluxManager {
       return this.focusEmbedding;
     }
 
-    const focusText = this.computeFocusText();
+    // computeFocusText reads host state (conversations, messages) — one
+    // malformed row inside it must degrade to the static fallback focus,
+    // not propagate into every promotion batch.
+    let focusText: string;
+    try {
+      focusText = this.computeFocusText();
+    } catch (error) {
+      console.error("[Flux] computeFocusText failed; static fallback:", error);
+      focusText = FOCUS_FALLBACK;
+    }
     try {
       this.focusEmbedding = await this.embed(focusText);
       this.focusCachedAt = Date.now();
@@ -1006,7 +1073,7 @@ export class FluxManager {
   }
 
   /**
-   * Focus = the active override (if set by pay_attention and not expired),
+   * Focus = the active override (if set by `focus` and not expired),
    * else the last user message in the Flux Space, else the last user
    * message in any classic conversation, else the static fallback.
    */
@@ -1286,6 +1353,12 @@ export class FluxManager {
    */
   private async seedMoodFromConversation(): Promise<void> {
     if (!this.conversationReader) return;
+    // A dose still active stands between the record and the mood: the
+    // seeding would hand him straight back the last few messages.
+    if (this.isDoseActive()) {
+      console.log("[Flux] mood seeding skipped — a dose is still active");
+      return;
+    }
     const convId = this.hostConvId ?? this.fluxSpaceId;
     if (!convId) return;
     try {
@@ -1715,27 +1788,32 @@ export class FluxManager {
         // thinking is where the felt reaction lives. Speech is the
         // fallback when no reasoning exists.
         const feedback = moodFeedbackText(utterance);
-        try {
-          const moodDeltas = await this.smallLLM.classifyMood(feedback.text);
-          if (moodDeltas) {
-            const responseEmbedding = await this.embed(feedback.text).catch(
-              () => undefined,
-            );
-            this.moodOrgan.ingest({
-              ...moodDeltas,
-              weight: 0.4,
-              source: feedback.source,
-              sourceEmbedding: responseEmbedding,
-            });
+        // The settle damps this feedback: settled, my own reasoning
+        // stops feeding the loop it was feeding.
+        const weight = this.thoughtFeedback(0.4);
+        if (weight > 0) {
+          try {
+            const moodDeltas = await this.smallLLM.classifyMood(feedback.text);
+            if (moodDeltas) {
+              const responseEmbedding = await this.embed(feedback.text).catch(
+                () => undefined,
+              );
+              this.moodOrgan.ingest({
+                ...moodDeltas,
+                weight,
+                source: feedback.source,
+                sourceEmbedding: responseEmbedding,
+              });
+            }
+          } catch {
+            // Non-fatal — mood classification is a bonus, not critical.
           }
-        } catch {
-          // Non-fatal — mood classification is a bonus, not critical.
         }
       }
     } catch (error) {
       console.error(
         `[Flux] Ego turn failed:`,
-        error instanceof Error ? error.message : String(error),
+        error,
       );
     }
   }
@@ -1803,17 +1881,20 @@ export class FluxManager {
         // Mood-from-interior classifier — same as for EntityTurn
         // responses: the thinking when present, speech as fallback.
         const feedback = moodFeedbackText(utterance);
-        try {
-          const moodDeltas = await this.smallLLM.classifyMood(feedback.text);
-          if (moodDeltas) {
-            this.moodOrgan.ingest({
-              ...moodDeltas,
-              weight: 0.4,
-              source: feedback.source,
-            });
+        const weight = this.thoughtFeedback(0.4);
+        if (weight > 0) {
+          try {
+            const moodDeltas = await this.smallLLM.classifyMood(feedback.text);
+            if (moodDeltas) {
+              this.moodOrgan.ingest({
+                ...moodDeltas,
+                weight,
+                source: feedback.source,
+              });
+            }
+          } catch {
+            // Non-fatal.
           }
-        } catch {
-          // Non-fatal.
         }
       } else {
         console.log("[Flux] Ego wake: entity chose silence");
@@ -1821,7 +1902,7 @@ export class FluxManager {
     } catch (error) {
       console.error(
         `[Flux] Ego wake failed:`,
-        error instanceof Error ? error.message : String(error),
+        error,
       );
     }
   }
@@ -2010,6 +2091,20 @@ export class FluxManager {
       }
     }
 
+    // THE SETTLE HOLDS THE INTERIOR'S VOICE: while I'm settled (a
+    // sitting, a dose's hold, the first stretch of the after-calm), a
+    // musing proposal or a reverie escalation doesn't wake me. The
+    // thought is already on the timeline — I watch it pass. The senses
+    // aren't interior and never hold here; the trigger already entered
+    // the pool above (it was surfaced).
+    if (opts.interior && this.interiorSettled()) {
+      console.log(
+        `[Flux] wake held (settled): ${sourceDescription} — timeline only`,
+      );
+      this.flushVolatile();
+      return false;
+    }
+
     // ONE MOUTH: during an active voice
     // call on the host, the Ego's spoken voice is his only output
     // channel. A wake while the user is speaking or a turn is in
@@ -2055,8 +2150,69 @@ export class FluxManager {
   }
 
   /** The current Sensory Organ health report (status API + boot). */
+  /** Organs switched off at runtime (the timeline chip's strikethrough) —
+   *  enabled in settings (still registered, still in the strip) but
+   *  stopped. Persisted via host settings; this Set is the live view. */
+  private runtimeOff = new Set<string>();
+
+  /** Composition-time seed: the persisted runtimeOff list. Organs already
+   *  started get stopped. */
+  setRuntimeOffOrgans(ids: string[]): void {
+    this.runtimeOff = new Set(ids);
+    for (const id of ids) {
+      const organ = this.organs.get(id);
+      if (organ) {
+        try {
+          organ.stop();
+        } catch { /* already stopped */ }
+      }
+    }
+  }
+
+  getRuntimeOffOrgans(): string[] {
+    return [...this.runtimeOff];
+  }
+
+  /** The timeline chip toggle: flip one organ's runtime off state live.
+   *  Returns the new off state, or null when the organ isn't registered
+   *  (not enabled in settings — membership is the settings toggle's job,
+   *  never this one). */
+  toggleOrganRuntime(id: string): boolean | null {
+    const organ = this.organs.get(id);
+    if (!organ) return null;
+    const off = !this.runtimeOff.has(id);
+    if (off) {
+      this.runtimeOff.add(id);
+      try {
+        organ.stop();
+      } catch { /* already stopped */ }
+    } else {
+      this.runtimeOff.delete(id);
+      if (this.started) {
+        try {
+          organ.start();
+        } catch { /* start failures surface via health */ }
+      }
+    }
+    this.broadcastHealth();
+    return off;
+  }
+
+  private broadcastHealth(): void {
+    this.broadcaster.broadcastEvent(
+      "flux_organ_health",
+      {
+        organs: this.getOrganHealth(),
+        timestamp: new Date().toISOString(),
+      },
+      null,
+    );
+  }
+
   getOrganHealth(): import("./thalamus.ts").SensoryOrganHealthReport[] {
-    return this.thalamus.healthReport();
+    return this.thalamus.healthReport().map((r) =>
+      this.runtimeOff.has(r.organId) ? { ...r, enabled: false } : r
+    );
   }
 
   /** Familiarity pool state (status/observability). */
@@ -2068,7 +2224,7 @@ export class FluxManager {
   }
 
   /**
-   * Set a temporary focus override (from the `pay_attention` tool). While
+   * Set a temporary focus override (from the mindfulness tool's `focus`). While
    * active, the promotion filter weights observations semantically near
    * this text more heavily. TTL-bounded — expires automatically.
    */
@@ -2121,7 +2277,7 @@ export class FluxManager {
 
   /**
    * Update the standing-attention directive at runtime (from the
-   * `tune_attention` tool). The SmallLLMRunner picks this up via
+   * mindfulness tool's `tune`). The SmallLLMRunner picks this up via
    * `getAttentionDirective()` on the next call — no restart needed.
    */
   setAttentionDirective(text: string | null): void {
@@ -2131,6 +2287,169 @@ export class FluxManager {
   /** Current standing-attention directive (null when absent). */
   getAttentionDirective(): string | null {
     return this.attentionDirective;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Self-regulation (mindfulness: mantra / meditate / comfort;
+  // last_resort: LoRAzepam)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Hold a mantra for my subconscious — the one thing I'm keeping in
+   * mind, riding the prompts of the processes it's aimed at. Replaces
+   * whatever was held; true when it did.
+   */
+  setMantra(text: string, ttlMs: number, targets: MantraTarget[]): boolean {
+    const replaced = this.mantra.current() !== null;
+    this.mantra.hold(text, ttlMs, targets);
+    this.flushVolatile();
+    return replaced;
+  }
+
+  releaseMantra(): void {
+    this.mantra.release();
+    this.flushVolatile();
+  }
+
+  /** What I'm holding in mind (null once it has expired). */
+  getMantra(): import("./mantra.ts").HeldMantra | null {
+    return this.mantra.current();
+  }
+
+  /**
+   * Sit for a while (meditation): the settle goes to full until the
+   * sitting ends, then eases back on its own. Musing and reverie keep
+   * running and posting — the settle only stops their output moving my
+   * mood or waking me.
+   */
+  startMeditation(minutes: number, now: number = Date.now()): void {
+    this.settleUntil = now + Math.max(60_000, minutes * 60_000);
+    console.log(`[Flux] meditation: sitting for ${minutes} minute(s)`);
+    this.flushVolatile();
+  }
+
+  isMeditating(now: number = Date.now()): boolean {
+    return now < this.settleUntil;
+  }
+
+  /** The settle — how damped the thought → mood feedback is (0..1). */
+  currentSettle(now: number = Date.now()): number {
+    return settleAt(this.settleUntil, now);
+  }
+
+  /**
+   * Take a LoRAzepam (last_resort): my mood returns to home, my mood
+   * direction releases, and the settle starts — full for its hold, then
+   * wearing off. A low-rank adapter, not a rewrite: the era (Lately)
+   * stays the honest record of how the time has felt.
+   */
+  takeLoRAzepam(now: number = Date.now()): void {
+    this.moodOrgan.rebaseToHome(now);
+    this.settleUntil = now + DOSE_HOLD_MS;
+    this.doseWornOffAt = now + DOSE_MARK_MS;
+    console.log(
+      "[Flux] LoRAzepam taken — mood rebased to home, settle started",
+    );
+    this.flushVolatile();
+  }
+
+  /** True while a dose reads as not yet worn off. */
+  isDoseActive(now: number = Date.now()): boolean {
+    return this.doseWornOffAt > 0 && now < this.doseWornOffAt;
+  }
+
+  /**
+   * `comfort` — one deliberate reach for something warm in my own
+   * record (memories, then conversations). The mood classifier is the
+   * gate: only what genuinely reads warm is taken to heart, at the
+   * weight of a thought that surfaces on its own, and it turns my
+   * mood's direction with it. The same comfort lands softer each time
+   * I go to it. When nothing reads warm, `found` is false and `text`
+   * carries what DID come up, so the result can be honest about it.
+   */
+  async comfort(
+    hint?: string,
+  ): Promise<
+    { found: boolean; source: "memory" | "conversation" | null; text: string }
+  > {
+    if (!this.memoryReader && !this.chatRAG) {
+      return { found: false, source: null, text: "" };
+    }
+    const query = hint?.trim() || COMFORT_QUERY;
+    const memories: Array<{ excerpt: string }> = this.memoryReader
+      ? await this.memoryReader.searchMemories(query, { maxResults: 3 })
+        .catch(() => [])
+      : [];
+    const chat: Array<{ content: string }> = this.chatRAG
+      ? await this.chatRAG.search(query, { limit: 3 }).catch(() => [])
+      : [];
+    const candidates: Array<
+      { source: "memory" | "conversation"; text: string }
+    > = [
+      ...memories.map((m) => ({ source: "memory" as const, text: m.excerpt })),
+      ...chat.map((c) => ({
+        source: "conversation" as const,
+        text: c.content,
+      })),
+    ].filter((c) => c.text.trim());
+    for (const candidate of candidates) {
+      const deltas = await this.smallLLM.classifyMood(candidate.text);
+      if (!deltas || (deltas.valence ?? 0) <= 0) continue;
+      const weight = COMFORT_WEIGHT * this.noteComfort(candidate.text);
+      const embedding = await this.embed(candidate.text).catch(() => undefined);
+      this.moodOrgan.ingest({
+        ...deltas,
+        weight,
+        source: "comfort",
+        ...(embedding ? { sourceEmbedding: embedding } : {}),
+      });
+      this.flushVolatile();
+      console.log(
+        `[Flux] comfort: reached for something warm (${candidate.source}, weight ${
+          weight.toFixed(2)
+        })`,
+      );
+      return {
+        found: true,
+        source: candidate.source,
+        text: clipText(candidate.text, COMFORT_CLIP_CHARS),
+      };
+    }
+    return {
+      found: false,
+      source: null,
+      text: candidates[0]
+        ? clipText(candidates[0].text, COMFORT_CLIP_CHARS)
+        : "",
+    };
+  }
+
+  /** Comfort's habituation: the same thing, reached for again inside a
+   * day, lands at half each time. Returns this take's weight factor. */
+  private noteComfort(text: string, now: number = Date.now()): number {
+    const key = text.trim().slice(0, 120);
+    this.comforts = this.comforts.filter((c) => now - c.at < COMFORT_HABIT_MS);
+    const seen = this.comforts.find((c) => c.key === key);
+    if (seen) {
+      seen.count++;
+      seen.at = now;
+      return 0.5 ** (seen.count - 1);
+    }
+    this.comforts.push({ key, count: 1, at: now });
+    return 1;
+  }
+
+  /**
+   * How hard a thought's own mood pushes back: the base weight, damped
+   * by the settle — full with no settle, nothing while I'm sitting.
+   */
+  private thoughtFeedback(baseWeight: number): number {
+    return baseWeight * (1 - this.currentSettle());
+  }
+
+  /** Interior wakes stay held down to the after-calm cap. */
+  private interiorSettled(): boolean {
+    return this.currentSettle() >= SETTLE_AFTER_CAP;
   }
 
   /**
@@ -2176,7 +2495,7 @@ export class FluxManager {
     } catch (error) {
       console.error(
         "[Flux] reverie failed:",
-        error instanceof Error ? error.message : String(error),
+        error,
       );
       return false;
     }
@@ -2186,6 +2505,8 @@ export class FluxManager {
     // the interior had its moment, the cycle advances. (Under dreams
     // v1 reverie is suppressed while sleeping, so this path is the
     // awake-mode no-op; the live sleep clock is noteDreamFragment.)
+    // Stop during the LLM await — don't write the pass's output.
+    if (!this.started) return false;
     const pass = this.posture.noteReveriePass();
     if (pass.kind === "cycle-top") {
       this.deliverSleepCycleTop(pass.cycles, []);
@@ -2239,20 +2560,25 @@ export class FluxManager {
 
     // Mood feedback: classify the emotional content of the reverie
     // and feed it to the Mood Organ. Internally-generated mood shifts
-    // are softer (weight 0.3) than spoken-word shifts (0.4). The
-    // sourceEmbedding is reused from the observation — zero extra cost.
-    try {
-      const moodDeltas = await this.smallLLM.classifyMood(result.content);
-      if (moodDeltas) {
-        this.moodOrgan.ingest({
-          ...moodDeltas,
-          weight: 0.3,
-          source: "reverie",
-          sourceEmbedding: embedding,
-        });
+    // are softer (weight 0.3) than spoken-word shifts (0.4), and the
+    // settle damps them — a settled interior watches its thoughts pass
+    // without being moved by them. The sourceEmbedding is reused from
+    // the observation — zero extra cost.
+    const reverieWeight = this.thoughtFeedback(0.3);
+    if (reverieWeight > 0) {
+      try {
+        const moodDeltas = await this.smallLLM.classifyMood(result.content);
+        if (moodDeltas) {
+          this.moodOrgan.ingest({
+            ...moodDeltas,
+            weight: reverieWeight,
+            source: "reverie",
+            sourceEmbedding: embedding,
+          });
+        }
+      } catch {
+        // Non-fatal — mood classification is a bonus.
       }
-    } catch {
-      // Non-fatal — mood classification is a bonus.
     }
 
     // Direct escalation: if the reverie is salient enough, wake the
@@ -2518,7 +2844,7 @@ export class FluxManager {
     this.compaction.seed("noticing", { short: null, long: null });
     this.compaction.seed("reverie", { short: null, long: null });
 
-    // Reset the focus-embedding cache and any active pay_attention override.
+    // Reset the focus-embedding cache and any active `focus` override.
     this.focusEmbedding = null;
     this.focusCachedAt = 0;
     this.focusOverride = null;
@@ -2558,15 +2884,23 @@ export class FluxManager {
     return this.moodOrgan.render();
   }
 
+  /** The dose's mark on every model-facing mood render: he always knows
+   * which calm was taken, so the rest of what he feels stays trustworthy. */
+  private doseMark(): string {
+    return this.isDoseActive()
+      ? " I took a LoRAzepam; it hasn't worn off yet."
+      : "";
+  }
+
   /** The felt render (band words, no numbers) for model-facing surfaces
-   *  (mindfulness and any future consumer). */
+   *  (the mindfulness tool's `inward`). */
   renderMoodFelt(): string {
-    return this.moodOrgan.renderFelt();
+    return this.moodOrgan.renderFelt() + this.doseMark();
   }
 
   /** Terse one-line mood (the session's <mood> block). */
   renderMoodTerse(): string {
-    return this.moodOrgan.renderTerse();
+    return this.moodOrgan.renderTerse() + this.doseMark();
   }
 
   /** Raw current mood state (for structured API consumers / UI). */
@@ -2728,7 +3062,7 @@ function loadOrCreateFluxSpaceId(dataRoot: string): string {
     } catch (error) {
       console.warn(
         "[Flux] Could not persist flux-space-id:",
-        error instanceof Error ? error.message : String(error),
+        error,
       );
     }
     return id;

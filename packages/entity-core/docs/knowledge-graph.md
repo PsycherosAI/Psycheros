@@ -45,6 +45,13 @@ also allowed:
 **Do not use** `event`, `memory_ref`, `concept`, `dynamic`, `value`, or
 `situation` — these are not entity types.
 
+The `self` node's type is fixed: `GraphStore.updateNode` keeps it whatever an
+update carries. Consolidation leaves `self` nodes out of merging and pruning,
+and extraction matches "me" to that type — retyped, the entity's node would be
+left out of both, and a second self node would follow. Psycheros's graph editor
+locks the type on that node, and offers Self back to a node labelled "me" that
+lost it.
+
 ## Edge Types
 
 Edges represent relationships between nodes. Edge types are **freeform natural

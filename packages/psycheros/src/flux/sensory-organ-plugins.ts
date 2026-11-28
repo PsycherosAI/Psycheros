@@ -68,7 +68,10 @@ function validSettingField(value: unknown): value is SensoryOrganSettingField {
 }
 
 /** Built-in Sensory Organ ids a plugin may never shadow. */
-const BUILTIN_IDS = new Set(["motion-vision", "system-state"]);
+/** Shipped organ ids — also the toggle universe while Flux is stopped
+ *  (a stopped manager knows no discovered plugins). */
+export const BUILTIN_ORGAN_IDS = ["motion-vision", "system-state"];
+const BUILTIN_IDS = new Set(BUILTIN_ORGAN_IDS);
 
 /**
  * The last discovery's declared settings descriptors — what the Settings

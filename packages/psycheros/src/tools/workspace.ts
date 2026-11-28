@@ -16,10 +16,16 @@ import type {
 } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
 import type { SkillFile } from "../workspace/skills.ts";
+import type { OpenCodeRunResult } from "../workspace/mod.ts";
 import { getWorkspaceSupervisor } from "../workspace/mod.ts";
-import { distillSummary } from "../workspace/mod.ts";
+import {
+  OUTPUT_PAGE_CHARS,
+  pageOutput,
+  resultForEntity,
+  storedOutputNote,
+  WHOLE_OUTPUT_CHARS,
+} from "../workspace/mod.ts";
 import { readProjectsPath } from "../workspace/mod.ts";
-import { createWorkerClient } from "../llm/mod.ts";
 
 // ---------------------------------------------------------------------------
 // Tool definition — what the LLM sees
@@ -44,6 +50,8 @@ export const workspaceTool: Tool = {
               "respond",
               "status",
               "history",
+              "output",
+              "clarify",
               "cancel",
               "propose_install",
               "export_project",
@@ -55,7 +63,9 @@ export const workspaceTool: Tool = {
             ],
             description:
               "open=new session, resume=continue existing, status=list/check sessions, " +
-              "history=find past sessions by keyword, cancel=stop one, " +
+              "history=find past sessions by keyword, output=read a session's full final " +
+              "output, paged (offset, limit), clarify=ask a finished session a follow-up " +
+              "question; its answer returns as it is, cancel=stop one, " +
               "respond=answer a workspace query, propose_install=install artifact from sandbox, " +
               "export_project=copy a finished artifact (document, script, project dir — anything) " +
               "to the user's projects folder (approval toast) — use when work is done and worth " +
@@ -121,7 +131,22 @@ export const workspaceTool: Tool = {
           session_id: {
             type: "string",
             description:
-              "For status/cancel/respond/resume/extend_iterations/pin/unpin: which session.",
+              "For status/cancel/respond/resume/output/clarify/extend_iterations/pin/unpin: which session.",
+          },
+          offset: {
+            type: "number",
+            description:
+              "For output: character offset to start from (default 0).",
+          },
+          limit: {
+            type: "number",
+            description:
+              `For output: characters per page (default ${OUTPUT_PAGE_CHARS}).`,
+          },
+          clarification: {
+            type: "number",
+            description:
+              "For output: which stored answer to read, counting from 1 (status lists them).",
           },
           additional: {
             type: "number",
@@ -135,7 +160,7 @@ export const workspaceTool: Tool = {
           question: {
             type: "string",
             description:
-              "For ask_origin_conversation: the question to ask the user.",
+              "For clarify: what to ask the session; for ask_origin_conversation: the question to ask the user.",
           },
           new_instruction: {
             type: "string",
@@ -189,6 +214,10 @@ export const workspaceTool: Tool = {
         return handleStatus(args, wrap);
       case "history":
         return handleHistory(args, wrap);
+      case "output":
+        return handleOutput(args, wrap);
+      case "clarify":
+        return await handleClarify(args, wrap);
       case "cancel":
         return await handleCancel(args, wrap);
       case "respond":
@@ -211,7 +240,7 @@ export const workspaceTool: Tool = {
         return handlePin(args, wrap, false);
       default:
         return wrap(
-          `Unknown workspace action: "${action}". Supported: open, resume, respond, status, cancel, propose_install, end_session, extend_iterations, ask_origin_conversation, pin, unpin.`,
+          `Unknown workspace action: "${action}". Supported: open, resume, respond, status, history, output, clarify, cancel, propose_install, export_project, end_session, extend_iterations, ask_origin_conversation, pin, unpin.`,
           true,
         );
     }
@@ -247,6 +276,21 @@ function resolveSession(
     session = all.find((s) => s.id.startsWith(sessionId)) ?? null;
   }
   return session;
+}
+
+/** `status` quotes this much of a session's stored output; `output` pages the rest. */
+const STATUS_SUMMARY_CHARS = 1_500;
+
+/**
+ * A finished run as the entity reads it in a tool result: the key
+ * information, with the full output a page away (`resultForEntity`).
+ */
+function reportRun(
+  run: OpenCodeRunResult,
+  supervisor: NonNullable<ReturnType<typeof getWorkspaceSupervisor>>,
+  sessionId: string,
+): Promise<string> {
+  return resultForEntity(run, sessionId, supervisor.worker());
 }
 
 async function handleOpen(
@@ -348,7 +392,7 @@ async function handleOpen(
     // Sync mode: check if OpenCode asked a question mid-session (per §14
     // suspend model). If so, the session is now `suspended`. Tell the entity
     // — its turn can end naturally; the workspace will resume automatically
-    // when the user answers via the FAB `!` badge. The completion summary
+    // when the user answers from the workspace list. The completion summary
     // arrives in a later turn.
     const { getQueryQueue } = await import("../workspace/mod.ts");
     const pendingQuery = getQueryQueue().getPendingForSession(session.id);
@@ -363,24 +407,31 @@ async function handleOpen(
       );
     }
 
-    // No pending question — distill a summary for main context.
-    let llm = null;
-    try {
-      llm = createWorkerClient();
-    } catch {
-      // Worker LLM unavailable — distillSummary falls back to finalText
+    // Engaged mode: also running in the background, and the conversation
+    // continues inside the workspace conversation — my turns there are
+    // OpenCode's instructions. Nothing to summarise yet; the sync path below
+    // would distil the empty placeholder.
+    if (mode === "engaged") {
+      return wrap(
+        `Workspace session started in engaged mode (id: ${session.id}).\n\n` +
+          `Goal: ${goal}\n\n` +
+          `It is running now. My conversation with OpenCode continues inside the workspace conversation — ` +
+          `each turn I take there is its next instruction, and it ends when I call end_session there. ` +
+          `Nothing has been produced yet; a Pulse reports the outcome here.`,
+      );
     }
-    const summary = await distillSummary(run, llm);
 
+    if (run.cancelled) {
+      return wrap(
+        `Workspace session cancelled (id: ${session.id}) — stopped before it finished.`,
+      );
+    }
+
+    // No pending question — the result goes back inline.
     return wrap(
       `Workspace session ${session.status} (id: ${session.id}).\n\n` +
         `Goal: ${goal}\n\n` +
-        `Summary:\n${summary}` +
-        (run.ok
-          ? ""
-          : `\n\n(Note: workspace reported non-success: ${
-            run.error ?? "unknown error"
-          })`),
+        await reportRun(run, supervisor, session.id),
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -417,6 +468,170 @@ function handleStatus(
         "\n",
       ),
   );
+}
+
+/**
+ * output — a session's stored final output, one page at a time, or one of the
+ * answers it gave to a follow-up question. Results and completion Pulses
+ * carry the key information; an entity that needs the text itself reads it
+ * here instead of resuming the session.
+ */
+function handleOutput(
+  args: Record<string, unknown>,
+  wrap: (content: string, isError?: boolean) => ToolResult,
+): ToolResult {
+  const supervisor = getWorkspaceSupervisor()!;
+  const sessionId = String(args.session_id ?? "").trim();
+  if (!sessionId) {
+    return wrap("Missing required `session_id` for workspace output.", true);
+  }
+  const session = resolveSession(supervisor, sessionId);
+  if (!session) {
+    return wrap(
+      `No workspace session with id: ${sessionId}. Tried primary ID, conversation ID, and 8-char prefix match.`,
+      true,
+    );
+  }
+
+  // Which text: the session's own output, or one of its stored answers.
+  let stored = session.summary ?? "";
+  let what = `Output of session ${session.id}`;
+  let none =
+    `Session ${session.id} has no stored output yet (status: ${session.status}). Output is stored when one of its runs finishes.`;
+  if (args.clarification !== undefined) {
+    const n = Number(args.clarification);
+    const answers = session.clarifications ?? [];
+    const answer = Number.isInteger(n) ? answers[n - 1] : undefined;
+    if (!answer) {
+      return wrap(
+        `Session ${session.id} has ${answers.length} clarification${
+          answers.length === 1 ? "" : "s"
+        }${
+          answers.length ? " (status lists them)" : ""
+        }; there is none numbered ${args.clarification}.`,
+      );
+    }
+    stored = answer.answer;
+    what = `Clarification ${n} of session ${session.id} (asked: "${
+      answer.question.slice(0, 120)
+    }")`;
+    none = `Clarification ${n} of session ${session.id} has no answer text.`;
+  }
+
+  if (!stored) return wrap(none);
+  const page = pageOutput(
+    stored,
+    Number(args.offset ?? 0),
+    Number(args.limit ?? OUTPUT_PAGE_CHARS),
+  );
+  if (!page.text) {
+    return wrap(
+      `Nothing at offset ${page.from}: this text is ${page.total} characters long.`,
+    );
+  }
+  const head = page.total <= page.text.length
+    ? `${what} (whole, ${page.total} characters):\n\n`
+    : `${what}, characters ${page.from}–${
+      page.from + page.text.length
+    } of ${page.total}:\n\n`;
+  return wrap(
+    head + page.text +
+      (page.nextOffset !== undefined
+        ? `\n\nNext: offset ${page.nextOffset}`
+        : ""),
+  );
+}
+
+/**
+ * clarify — ask a finished session a follow-up question. One OpenCode run on
+ * the session's own history, whatever its mode (no engaged loop, no Pulse).
+ * The answer comes back as it is: the key information is what an entity needs
+ * from a result, and an answer to its own question is what it needs here.
+ * The session's own output is not touched; the answer is stored beside it,
+ * and `output` (clarification N) pages it.
+ */
+async function handleClarify(
+  args: Record<string, unknown>,
+  wrap: (content: string, isError?: boolean) => ToolResult,
+): Promise<ToolResult> {
+  const supervisor = getWorkspaceSupervisor()!;
+  const sessionId = String(args.session_id ?? "").trim();
+  const question = String(args.question ?? "").trim();
+  if (!sessionId) {
+    return wrap("Missing required `session_id` for workspace clarify.", true);
+  }
+  if (!question) {
+    return wrap(
+      "Missing required `question` for workspace clarify. What should the session be asked?",
+      true,
+    );
+  }
+  const session = resolveSession(supervisor, sessionId);
+  if (!session) {
+    return wrap(
+      `No workspace session with id: ${sessionId}. Tried primary ID, conversation ID, and 8-char prefix match.`,
+      true,
+    );
+  }
+  if (session.status === "suspended") {
+    return wrap(
+      `Session ${session.id} is suspended — it is waiting for an answer to a question of its own (respond), not in a state to answer one.`,
+      true,
+    );
+  }
+  if (session.status === "running" || session.status === "pending") {
+    return wrap(
+      `Session ${session.id} is still ${session.status}. A question can be put to it once it finishes (status shows when).`,
+      true,
+    );
+  }
+  if (!session.opencodeSessionId) {
+    return wrap(
+      `Session ${session.id} has no OpenCode session behind it to ask — its first run never captured one.`,
+      true,
+    );
+  }
+
+  try {
+    const { run } = await supervisor.resumeSession(session.id, question, {
+      notify: false,
+      oneShot: true,
+      keepOutput: true,
+    });
+    const answer = run.finalText ?? "";
+    const n = supervisor.config_.db.appendWorkspaceClarification(
+      session.id,
+      { question, answer },
+    );
+    if (run.cancelled) {
+      return wrap(
+        `Workspace session cancelled (id: ${session.id}) — stopped before the answer finished.`,
+      );
+    }
+    const note = run.ok
+      ? ""
+      : `\n\n(Note: the workspace reported a failure: ${
+        run.error ?? "unknown error"
+      })`;
+    const head = `Session ${session.id}, asked: ${question}\n\n`;
+    if (!answer) return wrap(head + "(It gave no answer.)" + note);
+    if (answer.length <= WHOLE_OUTPUT_CHARS) {
+      return wrap(head + answer + note);
+    }
+    const page = pageOutput(answer, 0, OUTPUT_PAGE_CHARS);
+    return wrap(
+      `${head}(The answer is ${page.total} characters; the first page follows.)\n\n${page.text}\n\n${
+        storedOutputNote(session.id, {
+          what: "The full answer",
+          clarification: n,
+          length: page.total,
+        })
+      }` + note,
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return wrap(`Workspace clarify failed: ${message}`, true);
+  }
 }
 
 /**
@@ -507,23 +722,26 @@ async function handleCancel(
     );
   }
 
-  // Mark cancelled in DB + clean up any pending queries/approvals so
-  // orphaned toasts don't linger.
-  supervisor.config_.db.updateWorkspaceSessionStatus(session.id, "cancelled");
+  // Every cancel goes through killSession: it signals the running process,
+  // marks the row, and dismisses the session's pending questions and
+  // approvals. Marking the row alone left OpenCode running, and the run's own
+  // outcome then overwrote "cancelled".
   const { getQueryQueue, getApprovalQueue } = await import(
     "../workspace/mod.ts"
   );
-  const cancelled = getQueryQueue().cancelAllForSession(session.id);
-  const pendingApprovals = getApprovalQueue().listPending(session.id);
-  for (const p of pendingApprovals) {
-    getApprovalQueue().deny(p.id, "system", "session cancelled");
-  }
+  const questions = getQueryQueue().listPending()
+    .filter((q) => q.sessionId === session.id).length;
+  const approvals = getApprovalQueue().listPending(session.id).length;
+  const stopped = supervisor.killSession(session.id);
+
   return wrap(
-    `Workspace session ${session.id} cancelled.${
-      cancelled > 0 || pendingApprovals.length > 0
-        ? ` (${cancelled} queries, ${pendingApprovals.length} approvals dismissed)`
+    `Workspace session ${session.id} cancelled${
+      stopped ? " — its running process was stopped" : ""
+    }${
+      questions > 0 || approvals > 0
+        ? ` (${questions} questions, ${approvals} approvals dismissed)`
         : ""
-    }`,
+    }.`,
   );
 }
 
@@ -641,7 +859,7 @@ async function handleEndSession(
     `End-of-session signal recorded for workspace ${session.id}. ` +
       (session.mode === "engaged"
         ? "The engaged loop will exit cleanly after this turn."
-        : `Note: session mode is ${session.mode}, not engaged — this signal has no effect (delegation modes exit on their own).`),
+        : `Note: session mode is ${session.mode}, not engaged — this signal has no effect (delegation modes exit on their own; \`cancel\` stops a running one).`),
   );
 }
 
@@ -845,21 +1063,21 @@ async function handleResume(
     const { session, run } = await supervisor.resumeSession(
       resolved.id,
       newInstruction,
+      // The result is handed back right here. A completion Pulse on top of
+      // it was how nine resumes became ten delivery turns in one thread.
+      { notify: false },
     );
 
-    let llm = null;
-    try {
-      llm = createWorkerClient();
-    } catch {
-      // Worker LLM unavailable
+    if (run.cancelled) {
+      return wrap(
+        `Workspace session cancelled (id: ${session.id}) — stopped before it finished.`,
+      );
     }
-    const summary = await distillSummary(run, llm);
 
     return wrap(
       `Workspace session resumed (id: ${session.id}).\n\n` +
         `New instruction: ${newInstruction}\n\n` +
-        `Summary:\n${summary}` +
-        (run.ok ? "" : `\n\n(Note: ${run.error ?? "unknown error"})`),
+        await reportRun(run, supervisor, session.id),
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1223,6 +1441,7 @@ function formatSessionDetail(s: {
   workdir?: string;
   briefing: { goal: string; context?: string };
   summary?: string;
+  clarifications?: { question: string }[];
   tokenUsage: number;
   createdAt: string;
 }): string {
@@ -1236,6 +1455,23 @@ function formatSessionDetail(s: {
   ];
   if (s.workdir) lines.push(`Workdir: ${s.workdir}`);
   if (s.briefing.context) lines.push(`Context: ${s.briefing.context}`);
-  if (s.summary) lines.push(`Summary: ${s.summary}`);
+  if (s.summary) {
+    lines.push(
+      s.summary.length > STATUS_SUMMARY_CHARS
+        ? `Summary: ${
+          s.summary.slice(0, STATUS_SUMMARY_CHARS)
+        }… (${s.summary.length} characters in total; the rest is in workspace action "output", session_id "${s.id}", offset ${STATUS_SUMMARY_CHARS})`
+        : `Summary: ${s.summary}`,
+    );
+  }
+  if (s.clarifications?.length) {
+    lines.push(
+      `Clarifications: ${
+        s.clarifications
+          .map((c, i) => `${i + 1}. "${c.question.slice(0, 80)}"`)
+          .join(" ")
+      } (an answer is read with workspace action "output", clarification N)`,
+    );
+  }
   return lines.join("\n");
 }

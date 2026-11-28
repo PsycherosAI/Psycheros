@@ -96,6 +96,7 @@
   --c-scrim: rgba(0, 0, 0, 0.5); /* black in both modes */
   --c-scrim-strong: rgba(0, 0, 0, 0.7);
   --c-scrim-heavy: rgba(0, 0, 0, 0.92); /* black in both modes */
+  --c-on-scrim: #ffffff; /* text/chrome on the black scrims — white in both modes */
 
   /* Brand mark gradient — 5 stops. The violet preset ships the canonical
      hand-tuned cyan→magenta brand gradient; everything else derives a
@@ -132,20 +133,23 @@
     "Consolas",
     monospace;
 
-  --font-size-xs: 11px;
-  --font-size-sm: 13px;
-  --font-size-md: 14px;
-  --font-size-base: 16px;
-  --font-size-lg: 18px;
-  --font-size-xl: 20px;
+  /* --ui-text-scale / --ui-line-height are body-level vars set from
+     General Settings (accessibility). The avatar's stacked-view knobs
+     multiply on top of these (avatar.css). */
+  --font-size-xs: calc(11px * var(--ui-text-scale, 1));
+  --font-size-sm: calc(13px * var(--ui-text-scale, 1));
+  --font-size-md: calc(14px * var(--ui-text-scale, 1));
+  --font-size-base: calc(16px * var(--ui-text-scale, 1));
+  --font-size-lg: calc(18px * var(--ui-text-scale, 1));
+  --font-size-xl: calc(20px * var(--ui-text-scale, 1));
 
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
   --font-weight-bold: 700;
 
-  --line-height: 1.7;
-  --line-height-tight: 1.4;
+  --line-height: max(1.15, calc(1.7 * var(--ui-line-height, 1)));
+  --line-height-tight: max(1.1, calc(1.4 * var(--ui-line-height, 1)));
 
   /* Effects */
   --shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
@@ -155,8 +159,8 @@
 
   /* Layout */
   --sidebar-width: 260px;
-  --header-height: 52px;
-  --input-height: 48px;
+  --header-height: 42px;
+  --input-height: 40px;
   --content-max-width: 720px;
 
   /* Theme system */

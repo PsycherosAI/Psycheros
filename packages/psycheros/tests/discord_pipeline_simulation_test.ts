@@ -216,11 +216,11 @@ Deno.test("simulation: inbound DM with mixed attachments → entity-visible turn
 
 Deno.test("simulation: entity replies in-channel with text + image + reaction", async () => {
   const root = await Deno.makeTempDir({ prefix: "psycheros-sim-" });
-  await Deno.mkdir(join(root, ".psycheros", "generated-images"), {
+  await Deno.mkdir(join(root, "image-library", "generated"), {
     recursive: true,
   });
   await Deno.writeFile(
-    join(root, ".psycheros", "generated-images", "art.png"),
+    join(root, "image-library", "generated", "art_full.png"),
     new Uint8Array(await pngBody()),
   );
 
@@ -299,11 +299,11 @@ Deno.test("simulation: entity replies in-channel with text + image + reaction", 
 
 Deno.test("simulation: entity sends a DM with an image, routed into a conversation", async () => {
   const root = await Deno.makeTempDir({ prefix: "psycheros-sim-" });
-  await Deno.mkdir(join(root, ".psycheros", "generated-images"), {
+  await Deno.mkdir(join(root, "image-library", "generated"), {
     recursive: true,
   });
   await Deno.writeFile(
-    join(root, ".psycheros", "generated-images", "poke.png"),
+    join(root, "image-library", "generated", "poke_full.png"),
     new Uint8Array(await pngBody()),
   );
 
@@ -372,7 +372,7 @@ Deno.test("simulation: entity sends a DM with an image, routed into a conversati
     const form = posts[1]!.body as FormData;
     const payload = JSON.parse(form.get("payload_json") as string);
     assertEquals(payload.content, "thought of you");
-    assertEquals(payload.attachments[0]!.filename, "poke.png");
+    assertEquals(payload.attachments[0]!.filename, "poke_full.png");
     assertEquals((form.get("files[0]") as Blob).size > 0, true);
 
     // Routed into the DM conversation with role alternation and the

@@ -45,7 +45,7 @@ export interface LorebookEntry {
   enabled: boolean;
   /** Priority for ordering (higher = injected earlier, more weight in LLM attention) */
   priority: number;
-  /** How many messages back to scan for triggers */
+  /** How many messages back to look for user-authored trigger text */
   scanDepth: number;
   /** Maximum tokens for this entry (0 = unlimited) */
   maxTokens: number;
@@ -120,12 +120,19 @@ export interface EvaluatedEntry {
 export interface EvaluationOptions {
   /** The user's current message */
   userMessage: string;
-  /** Recent conversation history (role + content) */
-  history: Array<{ role: string; content: string }>;
+  /** Recent conversation history. `fromUser` marks rows the human authored;
+   *  when absent, `role === "user"` is the fallback. Only user-authored rows
+   *  are scanned for triggers — the entity's own words (or Pulse/system rows)
+   *  must not activate entries. */
+  history: Array<{ role: string; content: string; fromUser?: boolean }>;
   /** Conversation ID for state tracking */
   conversationId: string;
   /** Maximum depth for recursive triggering (default: 3) */
   maxRecursionDepth?: number;
+  /** When false, `userMessage` is not the user's own words (Pulse prompt,
+   *  Flux wake trigger, workspace relay) and is not scanned for triggers.
+   *  Default true. */
+  inputFromUser?: boolean;
   /** When true, sticky entry turn counters are NOT decremented.
    *  Use for Pulse turns so automated messages don't consume
    *  sticky duration that was earned by real user conversation. */

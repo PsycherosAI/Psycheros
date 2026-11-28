@@ -24,14 +24,20 @@ volatile may live here.
 
 **Dynamic block** — assembled last, ordered by escalating recency:
 
-4. **The RAG layer** (all retrieved knowledge, query-triggered): lorebook
-   triggers → vault → memories → chat RAG → graph
+4. **The RAG layer** (all retrieved knowledge, query-triggered): context notes
+   (the `<context_notes>` block — triggered Context Books entries) → vault →
+   memories → chat RAG → graph
 5. **Live State** — the situational-awareness block (time, conversation, last
-   user message, devices, wearables). Environmental fact only.
+   user message, devices, wearables, and — when the avatar system is enabled —
+   the `<avatar>` stanza: worn look, expression mode, sustained pose).
+   Environmental fact only.
 6. **The active working set** — held skills, then plugin prompt-hooks.
 7. **The mode block** — LAST, closest to generation: the per-mode behavioral
-   frame. Flux's presence framing + mood/mode snapshots, Discord channel
-   context, the self-initiated/Pulse directive.
+   frame. Flux's block — one `<flux_state>` element: `status="on"` in the
+   conversation hosting Flux (the presence framing, the mood, the sensory mode
+   on the tag, and the instructions written for Flux in Settings), and the same
+   `status="off"` line in every other conversation — then Discord channel
+   context and the self-initiated/Pulse directive.
 
 The principle in one line: **facts get less provisional, instructions get more
 binding, as you descend.**
@@ -68,7 +74,7 @@ RAG layer needs it as the retrieval query.
     working with, third-party prompt injections → **the held-skills/plugins
     slot**.
   - **Behavioral framing for how to be right now** — mode voices, directives,
-    per-turn state the entity reads as itself → **the mode block, last**.
+    per-turn state the entity reads as themselves → **the mode block, last**.
 
 One kit, two callers, no third assembly. If a change touches what the entity
 sees in context, it lands here — verify with the Context Inspector before and

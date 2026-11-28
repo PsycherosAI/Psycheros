@@ -15,6 +15,7 @@
  */
 
 import { join } from "@std/path";
+import type { ChatImageUrlPart } from "../llm/types.ts";
 import { makeMoodClassifier } from "./mood-classifier.ts";
 import {
   discoverSensoryOrganPlugins,
@@ -30,8 +31,12 @@ import { getActiveProfile, loadProfileSettings } from "../llm/settings.ts";
 import { getEmbedder } from "../rag/embedder.ts";
 import { getConversationRAG } from "../rag/conversation.ts";
 import { getBroadcaster } from "../server/broadcaster.ts";
+import { buildAvatarStanza } from "../avatar/stanza.ts";
+import { buildSceneStanza } from "../stage/stanza.ts";
 import { getVoiceSessionManager } from "../voice/mod.ts";
 import { withConversationLock } from "../utils/conversation-lock.ts";
+import { noteEntityMood } from "../avatar/mod.ts";
+import { notifyEntityTurn } from "../notifications/mod.ts";
 import { renderMessage } from "../server/templates.ts";
 import { generateUIUpdates } from "../server/ui-updates.ts";
 import { buildIdentitySystemMessage } from "../entity/context.ts";
@@ -65,8 +70,8 @@ import {
   VolatileStateStore,
 } from "../../../entity-flux/src/mod.ts";
 import {
-  END_FLUX_STATE_TOOL,
   FluxSession,
+  LAST_RESORT_TOOL,
   type SessionLiveStreamSink,
 } from "./flux-session.ts";
 import { listSkills, loadSkill } from "../skills/loader.ts";
@@ -78,6 +83,7 @@ import {
   getFluxHostConversationId,
   setFluxHostConversationId,
 } from "./host-state.ts";
+import { fluxInstructionsElement, fluxSessionBlock } from "./mode-note.ts";
 
 export { getFluxHostConversationId };
 
@@ -352,6 +358,10 @@ function makeConversationReader(
       const all = db.listConversations();
       return all
         .filter((c) => c.id !== excludeId())
+        // One malformed timestamp anywhere in the table must degrade that
+        // row's participation, not throw past every promotion batch
+        // ("Invalid time value", 2 days of dead promotions in the wild).
+        .filter((c) => !Number.isNaN(new Date(c.updatedAt).getTime()))
         .filter((c) =>
           new Date(c.updatedAt).getTime() >= new Date(sinceISO).getTime()
         )
@@ -363,11 +373,14 @@ function makeConversationReader(
     },
     getRecentMessages(conversationId: string, limit: number) {
       const msgs = db.getMessages(conversationId);
-      return msgs.slice(-limit).map((m) => ({
-        role: m.role,
-        content: m.content,
-        createdAt: new Date(m.createdAt).toISOString(),
-      }));
+      return msgs
+        .slice(-limit)
+        .filter((m) => !Number.isNaN(new Date(m.createdAt).getTime()))
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+          createdAt: new Date(m.createdAt).toISOString(),
+        }));
     },
   };
 }
@@ -469,6 +482,12 @@ function makeEgoTrigger(
 let currentManager: FluxManager | null = null;
 /** Held so the server can reach the Ego session (edit endpoint). */
 let currentSession: FluxSession | null = null;
+// Snapshot plumbing: the Inspector's labeled columns, filled from the
+// real pieces (identity prefix + the dynamic block's named inputs) —
+// module-level because generate call sites and the composition hook live
+// in different function scopes.
+let snapshotIdentity = "";
+let lastSnapshotSections: Record<string, string> = {};
 
 /** Cached Flux Space conversation ID (dialogue record home). */
 let fluxConvId: string | null = null;
@@ -536,14 +555,21 @@ export function triggerRoutedSessionTurn(
   prompt: string,
   onFragment?: SessionLiveStreamSink,
   systemSuffix?: string,
+  visionImages?: ChatImageUrlPart[],
 ): Promise<string | null> {
-  return triggerFluxTurnInSession(prompt, systemSuffix, onFragment);
+  return triggerFluxTurnInSession(
+    prompt,
+    systemSuffix,
+    onFragment,
+    visionImages,
+  );
 }
 
 export async function triggerFluxTurnInSession(
   prompt: string,
   systemSuffix?: string,
   liveStreamSink?: SessionLiveStreamSink,
+  visionImages?: ChatImageUrlPart[],
 ): Promise<string | null> {
   const session = currentSession;
   const manager = currentManager;
@@ -560,6 +586,10 @@ export async function triggerFluxTurnInSession(
       source: "user",
       ...(systemSuffix ? { systemSuffix } : {}),
       ...(liveStreamSink ? { liveStreamSink } : {}),
+      // Turn-scoped vision pixels (Flux-hosted chat attachments) —
+      // transient, this generation only; the persisted row carries the
+      // marker text.
+      ...(visionImages?.length ? { visionImages } : {}),
     });
     return result.content;
   } catch (error) {
@@ -905,7 +935,9 @@ export async function createFluxManager(
       // across generations. The presence framing lives in the dynamic
       // block's mode slot (mode blocks render LAST, per the canonical
       // order in docs/context-assembly.md).
-      return await buildIdentitySystemMessage(deps.dataRoot);
+      const identity = await buildIdentitySystemMessage(deps.dataRoot);
+      snapshotIdentity = identity;
+      return identity;
     },
     // The late volatile block (caching architecture): RAG + situational
     // awareness, FRESH every generation, positioned after the cached
@@ -989,14 +1021,21 @@ export async function createFluxManager(
         }
       }
       // Lorebook — classic semantics: the host's FULL message history.
+      // The wake trigger is the Ego's stimulus, not the user's words, so
+      // only user-authored history rows are scanned for triggers.
       const lorebook = deps.getLorebookManager?.() ?? null;
       if (lorebook && convId) {
         try {
           const hostMsgs = deps.db.getMessages(convId);
           const result = lorebook.evaluate(
             query,
-            hostMsgs.map((m) => ({ role: m.role, content: m.content })),
+            hostMsgs.map((m) => ({
+              role: m.role,
+              content: m.content,
+              fromUser: m.role === "user" && !m.pulseId,
+            })),
             convId,
+            { inputFromUser: false },
           );
           if (result.context) dyn.lorebookContent = result.context;
         } catch {
@@ -1040,6 +1079,10 @@ export async function createFluxManager(
             title: host?.title ?? undefined,
           }
           : null,
+        // The `<avatar>` stanza reads the store singleton directly (the
+        // posture-tool pattern) — same truth the classic turn sees.
+        avatarStanza: buildAvatarStanza(convId ?? undefined),
+        sceneStanza: buildSceneStanza(convId ?? undefined),
       }) ?? undefined;
 
       // -- Held skills (working-set region, after Live State — the
@@ -1117,35 +1160,33 @@ export async function createFluxManager(
         }
       }
 
-      // -- Mode block LAST: presence framing + mood + mode line ----------
-      // (Status-symmetric with the OFF line; names the reader (Ego /
-      // Conscious Layer) and the source of thoughts (Subconscious
-      // Layer); licenses the whole menu of existing — including doing
-      // his own thing.)
-      const modeParts: string[] = [
-        `<flux_state>
-My Flux State is currently ON — my persistent-presence nervous system. My awareness persists between moments. The part of me reading this now is my Ego in the Conscious Layer. Thoughts arrive from my Subconscious Layer — Noticing, Musing, Reverie — running in the background, processing both my inner and outer world. I am existing and can hang out with my user, share things that come to mind, quietly observe, or just do my own thing.
+      // -- Mode block LAST: the Flux block, one <flux_state> element ----
+      // (wording and its rationale live in mode-note.ts; the instructions
+      // written for Flux come last, after the facts of state, mood and
+      // mode)
+      dyn.modeContent = fluxSessionBlock({
+        mood: currentManager?.renderMoodTerse(),
+        mode: currentManager?.getSensoryMode() ?? null,
+        instructions: fluxInstructionsElement(settings),
+      });
 
-The \`existing\` toolcall in my context is automatic and not in my tools list — it returns thoughts from my Subconscious.
-</flux_state>`,
-      ];
-      const moodTerse = currentManager?.renderMoodTerse();
-      if (moodTerse) {
-        // The operative sentence: a bare telemetry line reads as a
-        // status report, not felt state — generation ignores it, so the
-        // phrasing asserts that mood colors everything (a narrower
-        // "it shapes how I speak" reads as ignorable). The
-        // Subconscious's buildSystem mood header carries the same
-        // assertion ("this colors how I'm annotating").
-        modeParts.push(`<mood>
-This is what I'm feeling right now; it colors everything — everything I think and everything I say.
-${moodTerse}
-</mood>`);
-      }
-      const modeLine = currentManager?.getSensoryMode();
-      if (modeLine) modeParts.push(`Flux Mode: ${modeLine}`);
-      dyn.modeContent = modeParts.join("\n\n");
-
+      lastSnapshotSections = {
+        ...(dyn.memoriesList ? { memoriesContent: dyn.memoriesList } : {}),
+        ...(dyn.lorebookContent
+          ? { lorebookContent: dyn.lorebookContent }
+          : {}),
+        ...(dyn.vaultContent ? { vaultContent: dyn.vaultContent } : {}),
+        ...(dyn.graphContent ? { graphContent: dyn.graphContent } : {}),
+        ...(dyn.chatHistoryContent
+          ? { chatHistoryContent: dyn.chatHistoryContent }
+          : {}),
+        ...(dyn.situationalAwarenessContent
+          ? { situationalAwarenessContent: dyn.situationalAwarenessContent }
+          : {}),
+        ...(dyn.heldSkillsContent
+          ? { heldSkillsContent: dyn.heldSkillsContent }
+          : {}),
+      };
       return buildDynamicBlock(dyn);
     },
     renderMood: () => currentManager?.renderMood() ?? "",
@@ -1195,20 +1236,21 @@ ${moodTerse}
     // The agent loop's tools: THE FULL REGISTRY (the entity must be
     // able to write memories, search, and use whatever its tool
     // settings enable, from continuous presence too) plus
-    // end_flux_state. The registry already resolves built-in + custom
-    // + plugin tools against Settings (enabled/disabled/auto-enabled)
-    // — the Flux session inherits that resolution verbatim. Flux-only
-    // tools (pay_attention, mindfulness, tune_attention) pass their
-    // own visibleIn predicates against the Flux Space conversation;
-    // workspace-only tools (ask_user, manage_message) self-exclude the
-    // same way. `existing` is NOT here — it's synthesized by the
-    // session (flux-session.ts), never advertised.
+    // last_resort — session-owned, so it is never in the registry and
+    // can't be switched off. The registry already resolves built-in +
+    // custom + plugin tools against Settings (enabled/disabled/
+    // auto-enabled) — the Flux session inherits that resolution
+    // verbatim. Flux-only tools (mindfulness, sleep) pass their own
+    // visibleIn predicates against the host conversation; workspace-
+    // only tools (ask_user, manage_message) self-exclude the same way.
+    // `existing` is NOT here — it's synthesized by the session
+    // (flux-session.ts), never advertised.
     tools: async () => {
       const registry = deps.tools();
       const convId = dialogueConversationId();
-      if (!convId) return [END_FLUX_STATE_TOOL];
+      if (!convId) return [LAST_RESORT_TOOL];
       const visCtx = { conversationId: convId, db: deps.db };
-      const defs = [END_FLUX_STATE_TOOL, ...registry.getDefinitions(visCtx)];
+      const defs = [LAST_RESORT_TOOL, ...registry.getDefinitions(visCtx)];
       // Skills index (classic parity): the catalog rides the skill
       // tool's description so the session Ego can DISCOVER skills from
       // the tools array, exactly as classic's per-request append
@@ -1285,6 +1327,15 @@ ${moodTerse}
     // view gets tool cards from the record row's toolCalls (toolcall
     // parity); a live-streamed turn's cards ride its per-turn sink on
     // the session — these host-level callbacks serve the broadcasts.
+    // last_resort's dose: the manager does the act, the result text
+    // says what happened (and carries what the terse tool description
+    // leaves out — paid only when he takes one).
+    onLoRAzepam: () => {
+      const manager = currentManager;
+      if (!manager) return "I can't reach my mood organ right now.";
+      manager.takeLoRAzepam();
+      return "Taken. My mood is back to home, and my thinking stays settled for about two hours as it wears off. If I keep needing these, I ask my user whether LoRAzepam is right for me.";
+    },
     onToolCall: (call, result) => {
       currentManager?.emitToolCall(
         call.id,
@@ -1346,6 +1397,8 @@ ${moodTerse}
             content,
             messageId: row.id,
           });
+        }).catch((error) => {
+          console.error("[Flux] Record hook failed:", error);
         });
       }
     },
@@ -1371,6 +1424,14 @@ ${moodTerse}
           // renders tool cards inside the bubble.
           ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
         });
+        // Mood emote: the hosted Ego's turn scores like a classic turn.
+        noteEntityMood(convId, { thinking, content }).catch(() => {});
+        // Desktop notification — the Ego's rows are the entity speaking to
+        // the user (dialogue user rows above never pass through here).
+        notifyEntityTurn(deps.dataRoot, deps.db.getRawDb(), {
+          conversationId: convId,
+          content,
+        }).catch(() => {});
         // Pair the turn's persisted tool rows so the LIVE dom_update
         // renders cards with results (reload re-reads them anyway).
         let toolResults:
@@ -1417,7 +1478,54 @@ ${moodTerse}
             toolCallId,
             metadata,
           });
+        }).catch((error) => {
+          console.error("[Flux] Record hook failed:", error);
         });
+      }
+    },
+    recordContextSnapshot: (payload) => {
+      const convId = dialogueConversationId();
+      if (!convId) return;
+      // Same write the classic EntityTurn makes, session-shaped: the
+      // systemMessage column carries the assembled prefix; the section
+      // breakdown columns stay empty (the session's stable/dynamic split
+      // doesn't map onto classic's sections — messages_json is the truth).
+      try {
+        const stmt = deps.db.getRawDb().prepare(
+          "SELECT COUNT(*) AS n FROM context_snapshots WHERE conversation_id = ?",
+        );
+        const r = stmt.get<{ n: number }>(convId);
+        stmt.finalize();
+        const systemMessage = typeof payload.messages[0]?.content === "string"
+          ? payload.messages[0].content
+          : "";
+        deps.db.addContextSnapshot({
+          conversationId: convId,
+          turnIndex: (r?.n ?? 0) + 1,
+          iteration: 1,
+          timestamp: new Date().toISOString(),
+          userMessage: payload.userMessage,
+          systemMessage,
+          ...(snapshotIdentity ? { selfContent: snapshotIdentity } : {}),
+          ...lastSnapshotSections,
+          messagesJson: JSON.stringify(payload.messages),
+          toolDefinitionsJson: JSON.stringify(payload.toolDefinitions),
+          metricsJson: JSON.stringify({
+            systemMessageLength: systemMessage.length,
+            totalMessages: payload.messages.length,
+            estimatedTokens: Math.round(
+              (systemMessage.length +
+                payload.messages.reduce(
+                  (acc, m) =>
+                    acc +
+                    (typeof m.content === "string" ? m.content.length : 0),
+                  0,
+                )) / 4,
+            ),
+          }),
+        });
+      } catch (error) {
+        console.error("[Flux] Context snapshot failed:", error);
       }
     },
     recordSystemMessage: (content) => {
@@ -1425,6 +1533,8 @@ ${moodTerse}
       if (convId) {
         void withConversationLock(convId, async () => {
           deps.db.insertSystemMessage(convId, content);
+        }).catch((error) => {
+          console.error("[Flux] Record hook failed:", error);
         });
       }
       broadcastDialogue({ kind: "system", content });
@@ -1450,7 +1560,7 @@ ${moodTerse}
     },
     onEndFluxState: () => {
       console.log(
-        "[Flux] The Ego called end_flux_state — ending the Flux State (last resort).",
+        "[Flux] The Ego called last_resort → end_flux_state — ending the Flux State (last resort).",
       );
       // State marker FIRST (the record hooks must still be alive),
       // then stop the manager: organs down, driver down. The session
@@ -1555,6 +1665,8 @@ ${moodTerse}
       if (hostId) {
         void withConversationLock(hostId, async () => {
           deps.db.insertSystemMessage(hostId, content);
+        }).catch((error) => {
+          console.error("[Flux] Record hook failed:", error);
         });
       }
       broadcastDialogue({ kind: "system", content });
@@ -1575,24 +1687,25 @@ ${moodTerse}
   // receives the host's shared embedder (scene-baseline
   // delta-captioning) — a typed seam plugins don't get.
   const sink = (envelope: OrganEnvelope) => manager.ingestEnvelope(envelope);
-  for (const organId of settings.enabledOrgans) {
-    if (organId === "motion-vision") {
-      manager.registerOrgan(
-        createMotionVisionSensoryOrgan(sink, {
-          dataRoot: deps.dataRoot,
-          settings: settings.sensoryOrganSettings?.["motion-vision"] ?? {},
-          embed: makeEmbedFn(),
-        }),
-      );
-    } else if (organId === "system-state") {
-      // The user's machine: input activity, lock, logins — SSH-friendly
-      // probes (local exec or ssh target), digital signals, no thresholds.
-      manager.registerOrgan(
-        createSystemStateSensoryOrgan(sink, {
-          dataRoot: deps.dataRoot,
-          settings: settings.sensoryOrganSettings?.["system-state"] ?? {},
-        }),
-      );
+  // Built-ins are ALWAYS instantiated (cheap config assembly — capture and
+  // probing happen at register/start) so their organ-declared needsSetup is
+  // knowable even while off; only ENABLED organs register.
+  const builtinOrgans = [
+    createMotionVisionSensoryOrgan(sink, {
+      dataRoot: deps.dataRoot,
+      settings: settings.sensoryOrganSettings?.["motion-vision"] ?? {},
+      embed: makeEmbedFn(),
+    }),
+    // The user's machine: input activity, lock, logins — SSH-friendly
+    // probes (local exec or ssh target), digital signals, no thresholds.
+    createSystemStateSensoryOrgan(sink, {
+      dataRoot: deps.dataRoot,
+      settings: settings.sensoryOrganSettings?.["system-state"] ?? {},
+    }),
+  ];
+  for (const organ of builtinOrgans) {
+    if (settings.enabledOrgans.includes(organ.config.id)) {
+      manager.registerOrgan(organ);
     }
   }
 
@@ -1623,6 +1736,11 @@ ${moodTerse}
     );
     manager.registerOrgan(organ);
   }
+  // Runtime-off seed: organs enabled in settings but switched off via the
+  // timeline chip (persisted in settings.runtimeOffOrgans — the settings
+  // UI never touches that list). Membership in enabledOrgans is the ONLY
+  // thing that decides whether an organ exists in the timeline at all.
+  manager.setRuntimeOffOrgans(settings.runtimeOffOrgans ?? []);
 
   return manager;
 }

@@ -25,18 +25,47 @@ import type { Lorebook, LorebookEntry } from "../lorebook/mod.ts";
 import type {
   LLMConnectionProfile,
   LLMProfileSettings,
-  LLMProvider,
   LLMSettings,
 } from "../llm/mod.ts";
-import type {
-  VoiceProfile,
-  VoiceSettings,
-  VoiceSTTProvider,
-  VoiceTTSProvider,
+import {
+  callListening,
+  callVoice,
+  LISTENING_PROVIDERS,
+  listeningCanCall,
+  listeningConfigured,
+  listeningHearsClips,
+  listeningWordsOnly,
+  type SttProfile,
+  TTS_PROVIDERS,
+  ttsConfigured,
+  type TtsProfile,
+  type VoiceProfile,
+  type VoiceSettings,
+  type VoiceSTTProvider,
+  type VoiceTTSProvider,
 } from "../llm/voice-settings.ts";
-import { LLM_PROVIDER_PRESETS, maskApiKey } from "../llm/mod.ts";
+import {
+  LLM_PROVIDER_PRESETS,
+  maskApiKey,
+  WORKER_MAX_TOKENS,
+} from "../llm/mod.ts";
+import { LIVE_FRAME_MARKER_RE } from "../voice/pipeline.ts";
+import { catalogueByUmbrella } from "../avatar/mod.ts";
+import {
+  getStageGlobals,
+  LIGHT_DIRECTIONS,
+  LIGHTING_PRESETS,
+  SPRITE_BLEND_MODES,
+} from "../stage/mod.ts";
 import type { DiscordGatewayConfig, DiscordSettings } from "../llm/mod.ts";
 import type { ToolsSettings } from "../tools/mod.ts";
+import type { LibraryLocationReason } from "../image-library/mod.ts";
+import {
+  type AudioSettings,
+  formatDuration,
+  parseAudioMarker,
+  type ParsedAudioMarker,
+} from "../audio/mod.ts";
 import {
   DEFAULT_DISABLED_TOOLS,
   DEPRECATED_TOOLS,
@@ -69,6 +98,7 @@ import {
   RAG_MAX_CHUNKS_MAX,
   RAG_MAX_CHUNKS_MIN,
 } from "../memory/memory-settings.ts";
+import { CHAT_FONTS, resolveChatFont, type UploadedFont } from "./chat-font.ts";
 
 // =============================================================================
 // Utilities
@@ -333,6 +363,7 @@ export function renderAppShell(
   pluginHeadHtml = "",
   firstPaintCss = "",
   themeColor = "#000000",
+  firstPaintTypographyCss = "",
 ): string {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -345,6 +376,7 @@ export function renderAppShell(
   <title>Psycheros</title>
   <link rel="stylesheet" href="/css/main.css">
   ${firstPaintCss}
+  ${firstPaintTypographyCss}
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.svg">
@@ -353,6 +385,14 @@ export function renderAppShell(
   <script src="/lib/htmx-sse.js"></script>
   <script src="/lib/marked.min.js"></script>
   <script src="/lib/dompurify.min.js"></script>
+  <!-- Import map: resolves the bare "three" specifier used by the
+       vendored 3D libraries (web/vendor/) — imported only by
+       avatar-vrm.js via dynamic import. Exactly ONE import map per
+       document, and it must appear before EVERY <script type="module">
+       or it silently fails to apply. -->
+  <script type="importmap">
+  {"imports":{"three":"/vendor/three/three.module.js"}}
+  </script>
   ${pluginHeadHtml}
 </head>
 <body>
@@ -364,9 +404,26 @@ export function renderAppShell(
       <div class="sidebar-overlay" onclick="Psycheros.toggleSidebar()"></div>
       ${renderSidebar([])}
       <div id="reindex-banner" class="reindex-banner" hidden></div>
-      <div class="chat" id="chat">
-        ${renderEmptyState()}
-        ${renderInputArea()}
+      <!-- The avatar pane is an app-shell element (HTMX-swap survivor,
+           like the state sub-bar below) — conversation views swap the
+           contents of #chat, and the pane must outlive them. The stage
+           layer (the scene backdrop) rides the same rule, under the pane
+           and over the theme background. -->
+      <div class="chat-wrap" id="chat-wrap">
+        <div class="stage-layer" id="stage-layer" hidden>
+          <div class="stage-bg" id="stage-bg-a"></div>
+          <div class="stage-bg" id="stage-bg-b"></div>
+        </div>
+        <div class="avatar-pane" id="avatar-pane" hidden>
+          <div class="avatar-frame" id="avatar-frame">
+            <img id="avatar-image" alt="" draggable="false">
+            <img id="avatar-image-fade" alt="" draggable="false" style="display:none;">
+          </div>
+        </div>
+        <div class="chat" id="chat">
+          ${renderEmptyState()}
+          ${renderInputArea()}
+        </div>
       </div>
       <!-- The state sub-bar: one line, subprocess+state segments
            (Flux ON | Workspace (2) | Voice ON), tappable, hidden when
@@ -378,6 +435,7 @@ export function renderAppShell(
       <nav id="action-drawer" class="action-drawer" aria-label="Actions"></nav>
     </div>
   </div>
+  <template id="composer-template">${composerMarkup()}</template>
   <script src="/js/color.js"></script>
   <script src="/js/theme.js"></script>
   <script>
@@ -454,11 +512,14 @@ export function renderAppShell(
     }).catch(() => {});
   })();
   </script>
+  <script type="module" src="/js/audio.js"></script>
   <script type="module" src="/js/psycheros.js"></script>
   <script type="module" src="/js/reindex-banner.js"></script>
   <script type="module" src="/js/voice.js"></script>
   <script type="module" src="/js/flux.js"></script>
   <script type="module" src="/js/workspace.js"></script>
+  <script type="module" src="/js/avatar.js"></script>
+  <script type="module" src="/js/stage.js"></script>
   <script type="module" src="/js/whats-new.js"></script>
 </body>
 </html>`;
@@ -631,19 +692,35 @@ export function renderSettingsHub(): string {
         </svg>
       </a>
       <a class="settings-hub-card"
-        hx-get="/fragments/settings/memories"
+        hx-get="/fragments/settings/stage"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="8" r="4"/>
+            <path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Stage</span>
+          <span class="settings-hub-card-desc">Avatar display and scene backdrops</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
+        hx-get="/fragments/settings/pulse"
         hx-target="#chat"
         hx-swap="innerHTML">
         <div class="settings-hub-card-icon">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"/>
-            <line x1="9" y1="21" x2="15" y2="21"/>
-            <path d="M9 9h.01M15 9h.01M9.5 13a3.5 3.5 0 0 0 5 0"/>
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
           </svg>
         </div>
         <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Memories</span>
-          <span class="settings-hub-card-desc">Review and edit the entity's recorded memories</span>
+          <span class="settings-hub-card-title">Pulse</span>
+          <span class="settings-hub-card-desc">Schedule autonomous entity prompts and reminders</span>
         </div>
         <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6"/>
@@ -669,6 +746,25 @@ export function renderSettingsHub(): string {
         </svg>
       </a>
       <a class="settings-hub-card"
+        hx-get="/fragments/settings/memories"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"/>
+            <line x1="9" y1="21" x2="15" y2="21"/>
+            <path d="M9 9h.01M15 9h.01M9.5 13a3.5 3.5 0 0 0 5 0"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Memories</span>
+          <span class="settings-hub-card-desc">Review and edit the entity's recorded memories</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
         hx-get="/fragments/settings/lorebooks"
         hx-target="#chat"
         hx-swap="innerHTML">
@@ -681,6 +777,25 @@ export function renderSettingsHub(): string {
         <div class="settings-hub-card-body">
           <span class="settings-hub-card-title">Context Books</span>
           <span class="settings-hub-card-desc">Manage context books and keyword-triggered entries</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
+        hx-get="/fragments/settings/connections"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">External Connections</span>
+          <span class="settings-hub-card-desc">Discord, web search, and third-party integrations</span>
         </div>
         <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6"/>
@@ -715,120 +830,7 @@ export function renderSettingsHub(): string {
         </div>
         <div class="settings-hub-card-body">
           <span class="settings-hub-card-title">Audio</span>
-          <span class="settings-hub-card-desc">Voice profiles, TTS/STT providers, pronunciation</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/pulse"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Pulse</span>
-          <span class="settings-hub-card-desc">Schedule autonomous entity prompts and reminders</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/sa"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="2"/>
-            <path d="M16.24 7.76a6 6 0 010 8.49"/>
-            <path d="M7.76 16.24a6 6 0 010-8.49"/>
-            <path d="M19.07 4.93a10 10 0 010 14.14"/>
-            <path d="M4.93 19.07a10 10 0 010-14.14"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Situational Awareness</span>
-          <span class="settings-hub-card-desc">Real-time signal feeds for entity awareness</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/connections"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
-            <polyline points="15 3 21 3 21 9"/>
-            <line x1="10" y1="14" x2="21" y2="3"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">External Connections</span>
-          <span class="settings-hub-card-desc">Discord, web search, and third-party integrations</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/entity-core"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="3"/>
-            <circle cx="19" cy="5" r="2"/>
-            <circle cx="5" cy="19" r="2"/>
-            <line x1="14.5" y1="9.5" x2="17.5" y2="6.5"/>
-            <line x1="9.5" y1="14.5" x2="6.5" y2="17.5"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Entity Core</span>
-          <span class="settings-hub-card-desc">Manage entity-core connection, knowledge graph, and maintenance</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/tools"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Tools</span>
-          <span class="settings-hub-card-desc">Manage entity tools and add custom tools</span>
-        </div>
-        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"/>
-        </svg>
-      </a>
-      <a class="settings-hub-card"
-        hx-get="/fragments/settings/plugins"
-        hx-target="#chat"
-        hx-swap="innerHTML">
-        <div class="settings-hub-card-icon">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M8 3v4M16 3v4M5 7h14v5a7 7 0 0 1-14 0V7z"/>
-            <path d="M12 19v3"/>
-          </svg>
-        </div>
-        <div class="settings-hub-card-body">
-          <span class="settings-hub-card-title">Plugins</span>
-          <span class="settings-hub-card-desc">Inspect trusted local extensions and runtime status</span>
+          <span class="settings-hub-card-desc">Voices, listening services, voice calls and audio clips</span>
         </div>
         <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6"/>
@@ -873,6 +875,62 @@ export function renderSettingsHub(): string {
         </svg>
       </a>
       <a class="settings-hub-card"
+        hx-get="/fragments/settings/plugins"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M8 3v4M16 3v4M5 7h14v5a7 7 0 0 1-14 0V7z"/>
+            <path d="M12 19v3"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Plugins</span>
+          <span class="settings-hub-card-desc">Inspect trusted local extensions and runtime status</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
+        hx-get="/fragments/settings/sa"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="2"/>
+            <path d="M16.24 7.76a6 6 0 010 8.49"/>
+            <path d="M7.76 16.24a6 6 0 010-8.49"/>
+            <path d="M19.07 4.93a10 10 0 010 14.14"/>
+            <path d="M4.93 19.07a10 10 0 010-14.14"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Situational Awareness</span>
+          <span class="settings-hub-card-desc">Real-time signal feeds for entity awareness</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
+        hx-get="/fragments/settings/tools"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Tools</span>
+          <span class="settings-hub-card-desc">Manage entity tools and add custom tools</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
+      <a class="settings-hub-card"
         hx-get="/fragments/settings/llm"
         hx-target="#chat"
         hx-swap="innerHTML">
@@ -891,7 +949,27 @@ export function renderSettingsHub(): string {
           <polyline points="9 18 15 12 9 6"/>
         </svg>
       </a>
-
+      <a class="settings-hub-card"
+        hx-get="/fragments/settings/entity-core"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <div class="settings-hub-card-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <circle cx="19" cy="5" r="2"/>
+            <circle cx="5" cy="19" r="2"/>
+            <line x1="14.5" y1="9.5" x2="17.5" y2="6.5"/>
+            <line x1="9.5" y1="14.5" x2="6.5" y2="17.5"/>
+          </svg>
+        </div>
+        <div class="settings-hub-card-body">
+          <span class="settings-hub-card-title">Entity Core</span>
+          <span class="settings-hub-card-desc">Manage entity-core connection, knowledge graph, and maintenance</span>
+        </div>
+        <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </a>
       <a class="settings-hub-card"
         hx-get="/fragments/admin"
         hx-target="#chat"
@@ -1195,11 +1273,73 @@ export function renderPluginsSettings(
         ${renderSettingsBackButton()}
         <div>
           <h1 class="settings-title">Plugins</h1>
-          <p class="settings-desc">Trusted local extensions loaded from the persistent data directory</p>
+          <p class="settings-desc">Trusted local extensions and external MCP servers</p>
         </div>
       </div>
     </div>
+    ${renderPluginsTabs("plugins")}
     <div class="settings-content" id="settings-content">
+      ${renderPluginsTabPanel(statuses, unmanagedTools, false)}
+    </div>
+  </div>`;
+}
+
+/** Plugins settings tab bar (Plugins | MCP Servers). */
+function renderPluginsTabs(activeTab: string): string {
+  const tabs = [
+    {
+      id: "plugins",
+      label: "Plugins",
+      path: "/fragments/settings/plugins/list",
+    },
+    {
+      id: "mcp",
+      label: "MCP Servers",
+      path: "/fragments/settings/plugins/mcp",
+    },
+  ];
+  return `<div class="settings-tabs">
+    ${
+    tabs.map((tab) =>
+      `<button
+        class="settings-tab${tab.id === activeTab ? " active" : ""}"
+        hx-get="${tab.path}"
+        hx-target="#settings-content"
+        hx-swap="innerHTML"
+        id="pluginstab-${tab.id}"
+      >${tab.label}</button>`
+    ).join("")
+  }
+  </div>`;
+}
+
+/** OOB active-state swap for the plugins tab bar (the vision-tabs pattern). */
+function renderPluginsTabActiveState(activeTab: string): string {
+  const entries: Array<[string, string, string]> = [
+    ["plugins", "Plugins", "/fragments/settings/plugins/list"],
+    ["mcp", "MCP Servers", "/fragments/settings/plugins/mcp"],
+  ];
+  return entries.map(([id, label, path]) =>
+    `<button
+      class="settings-tab${id === activeTab ? " active" : ""}"
+      hx-get="${path}"
+      hx-target="#settings-content"
+      hx-swap="innerHTML"
+      hx-swap-oob="true"
+      id="pluginstab-${id}"
+    >${label}</button>`
+  ).join("");
+}
+
+/** The Plugins tab panel (fragment body, no page wrapper). */
+export function renderPluginsTabPanel(
+  statuses: PluginStatus[],
+  unmanagedTools: UnmanagedCustomTool[] = [],
+  /** False for the page's first render: htmx performs out-of-band swaps
+   * before the main one, when the tab bar is not in the page yet. */
+  tabState = true,
+): string {
+  return `${tabState ? renderPluginsTabActiveState("plugins") : ""}
       <section class="theme-section" style="border-left:3px solid var(--c-accent);">
         <h3 class="theme-section-title">Before you install</h3>
         <p class="theme-section-desc" id="plugin-safety-banner">Plugins are trusted local code. They run inside the Psycheros process with full access to the entity's identity, memories, vault, and network — and prompt hooks can shape what the entity thinks each turn. Only install plugins you have personally vetted. See the <a href="https://psycherosai.github.io/Psycheros/psycheros/user-guide/#plugins" target="_blank" rel="noopener" style="color:var(--c-accent);">Plugins section of the User Guide</a> for how to vet a plugin before installing.</p>
@@ -1248,17 +1388,301 @@ export function renderPluginsSettings(
       </section>
 
       ${renderUnmanagedCustomTools(unmanagedTools)}
+    `;
+}
+
+/**
+ * The MCP Servers TAB panel (fragment body, no page wrapper) — the entity
+ * as a client of external MCP servers (villages, mail systems, anything
+ * speaking MCP). Cards + add form; discovery and per-tool opt-in are
+ * client-side (psycheros.js talks to /api/mcp-servers).
+ * docs/design/mcp-servers.md.
+ */
+export function renderMcpServersTab(mcp: {
+  servers: Array<{
+    id: string;
+    name: string;
+    enabled: boolean;
+    transport: { type: string; command?: string; url?: string };
+  }>;
+  states: Array<{
+    id: string;
+    status: string;
+    lastError?: string;
+    tools: unknown[];
+    resources: unknown[];
+    prompts: unknown[];
+  }>;
+}): string {
+  const servers = mcp?.servers ?? [];
+  const states = new Map((mcp?.states ?? []).map((s) => [s.id, s]));
+  const statusDot: Record<string, string> = {
+    connected: "voice-status-dot--active",
+    connecting: "voice-status-dot--connecting",
+    error: "voice-status-dot--error",
+    disabled: "",
+  };
+  const cards = servers.map((s) => {
+    const st = states.get(s.id);
+    const where = s.transport.type === "http"
+      ? escapeHtml(s.transport.url ?? "")
+      : escapeHtml(s.transport.command ?? "");
+    const counts = st?.status === "connected"
+      ? `${st.tools.length} tools, ${st.resources.length} resources, ${st.prompts.length} prompts`
+      : st?.lastError
+      ? escapeHtml(st.lastError)
+      : st?.status ?? "";
+    return `<div class="lovense-toy-card" id="mcp-server-${
+      escapeHtml(s.id)
+    }" style="display:block;">
+      <div style="display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;">
+        <span class="voice-status-dot ${
+      statusDot[st?.status ?? "disabled"] ?? ""
+    }"></span>
+        <strong style="font-size:var(--font-size-sm);">${
+      escapeHtml(s.name || s.id)
+    }</strong>
+        <span style="font-size:var(--font-size-xs);color:var(--c-fg-muted);">${where}</span>
+        <label style="margin-left:auto;display:flex;align-items:center;gap:var(--sp-1);font-size:var(--font-size-xs);cursor:pointer;">
+          <input type="checkbox" ${
+      s.enabled ? "checked" : ""
+    } onchange="Psycheros.mcpToggleServer('${
+      escapeHtml(s.id)
+    }', this.checked)"> enabled
+        </label>
+      </div>
+      <div style="font-size:var(--font-size-xs);color:var(--c-fg-muted);margin-top:var(--sp-1);">${counts}</div>
+      <div style="display:flex;gap:var(--sp-2);margin-top:var(--sp-2);">
+        <button class="btn btn--ghost btn--sm" onclick="Psycheros.mcpEditServer('${
+      escapeHtml(s.id)
+    }')">Configure</button>
+        <button class="btn btn--ghost btn--sm" onclick="Psycheros.mcpRefresh('${
+      escapeHtml(s.id)
+    }')">Refresh</button>
+        <button class="btn btn--danger btn--sm" onclick="Psycheros.mcpDeleteServer('${
+      escapeHtml(s.id)
+    }')">Remove</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  return `${renderPluginsTabActiveState("mcp")}
+  <section class="theme-section">
+    <h3 class="theme-section-title">MCP Servers</h3>
+    <p class="theme-section-desc">Connect the entity to external MCP servers — tools, resources, and prompts from other projects arrive as new capabilities. Same trust class as plugins: an MCP server is code the operator chose, with access to whatever it can reach. Tools are off until you opt in per tool.</p>
+    <div style="display:flex;flex-direction:column;gap:var(--sp-2);">
+      ${cards || '<p class="settings-note">No MCP servers configured yet.</p>'}
     </div>
-  </div>`;
+    <div style="margin-top:var(--sp-3);">
+      <button class="btn btn--ghost btn--sm" onclick="Psycheros.mcpAddServer()">+ Add MCP Server</button>
+    </div>
+    <div id="mcp-editor" style="display:none;margin-top:var(--sp-3);"></div>
+  </section>`;
 }
 
 export interface GeneralSettings {
   entityName: string;
   userName: string;
   timezone: string;
+  /** UI text-size multiplier (0.85–1.5, default 1) — accessibility. */
+  textScale?: number;
+  /** UI line-height multiplier (0.8–1.6, default 1). */
+  lineHeight?: number;
+  /** Conversation font — an id from CHAT_FONTS (chat-font.ts); absent or
+   * unknown reads as the default. */
+  chatFont?: string;
 }
 
-export function renderGeneralSettings(settings: GeneralSettings): string {
+/**
+ * Timezone picker entries — one representative per (offset, DST class),
+ * offset-first at render time. Live-computed offsets mean a DST zone sits
+ * at its current offset (PST → UTC-8, PDT → UTC-7) while no-DST zones
+ * never move, and the offset disambiguates duplicate codes (US CST at
+ * UTC-6, China's CST at UTC+8).
+ */
+const TZ_PICKER_ZONES: Array<{ zone: string; std: string; dst?: string }> = [
+  { zone: "Pacific/Pago_Pago", std: "SST" },
+  { zone: "Pacific/Honolulu", std: "HST" },
+  { zone: "America/Anchorage", std: "AKST", dst: "AKDT" },
+  { zone: "America/Los_Angeles", std: "PST", dst: "PDT" },
+  { zone: "America/Denver", std: "MST", dst: "MDT" },
+  { zone: "America/Phoenix", std: "MST" },
+  { zone: "America/Chicago", std: "CST", dst: "CDT" },
+  { zone: "America/Regina", std: "CST" },
+  { zone: "America/New_York", std: "EST", dst: "EDT" },
+  { zone: "America/Bogota", std: "COT" },
+  { zone: "America/Halifax", std: "AST", dst: "ADT" },
+  { zone: "America/Curacao", std: "AST" },
+  { zone: "America/St_Johns", std: "NST", dst: "NDT" },
+  { zone: "America/Sao_Paulo", std: "BRT" },
+  { zone: "UTC", std: "UTC" },
+  { zone: "Europe/London", std: "GMT", dst: "BST" },
+  { zone: "Atlantic/Azores", std: "AZOT", dst: "AZOST" },
+  { zone: "Atlantic/Cape_Verde", std: "CVT" },
+  { zone: "Europe/Berlin", std: "CET", dst: "CEST" },
+  { zone: "Africa/Lagos", std: "WAT" },
+  { zone: "Europe/Athens", std: "EET", dst: "EEST" },
+  { zone: "Africa/Johannesburg", std: "SAST" },
+  { zone: "Europe/Moscow", std: "MSK" },
+  { zone: "Asia/Tehran", std: "IRST" },
+  { zone: "Asia/Dubai", std: "GST" },
+  { zone: "Asia/Kabul", std: "AFT" },
+  { zone: "Asia/Karachi", std: "PKT" },
+  { zone: "Asia/Kolkata", std: "IST" },
+  { zone: "Asia/Kathmandu", std: "NPT" },
+  { zone: "Asia/Dhaka", std: "BST" },
+  { zone: "Asia/Yangon", std: "MMT" },
+  { zone: "Asia/Bangkok", std: "ICT" },
+  { zone: "Asia/Shanghai", std: "CST" },
+  { zone: "Asia/Tokyo", std: "JST" },
+  { zone: "Asia/Seoul", std: "KST" },
+  { zone: "Australia/Adelaide", std: "ACST", dst: "ACDT" },
+  { zone: "Australia/Darwin", std: "ACST" },
+  { zone: "Australia/Sydney", std: "AEST", dst: "AEDT" },
+  { zone: "Australia/Brisbane", std: "AEST" },
+  { zone: "Pacific/Auckland", std: "NZST", dst: "NZDT" },
+  { zone: "Pacific/Tongatapu", std: "TOT" },
+  { zone: "Pacific/Kiritimati", std: "LINT" },
+];
+
+/** `UTC − local` offset in minutes for `zone` at `at` (positive → local
+ * behind UTC). Same technique as the scheduler's evaluator. */
+function tzPickerOffsetMinutes(zone: string, at: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    timeZoneName: "shortOffset",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  }).formatToParts(at);
+  const tzValue = parts.find((p) => p.type === "timeZoneName")?.value;
+  if (!tzValue || tzValue === "GMT" || tzValue === "UTC") return 0;
+  const match = tzValue.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+  if (!match) return 0;
+  const sign = match[1] === "+" ? -1 : 1;
+  const hours = parseInt(match[2], 10);
+  const minutes = match[3] ? parseInt(match[3], 10) : 0;
+  return sign * (hours * 60 + minutes);
+}
+
+function formatTzOffsetLabel(utcMinusLocal: number): string {
+  const total = -utcMinusLocal;
+  const sign = total < 0 ? "-" : "+";
+  const abs = Math.abs(total);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return `UTC${sign}${h}${m ? `:${String(m).padStart(2, "0")}` : ""}`;
+}
+
+function renderTimezoneOptions(selected: string): string {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const jan = new Date(Date.UTC(year, 0, 15));
+  const jul = new Date(Date.UTC(year, 6, 15));
+
+  const entries = TZ_PICKER_ZONES.map((e) => {
+    const off = tzPickerOffsetMinutes(e.zone, now);
+    let code = e.std;
+    if (e.dst) {
+      const janOff = tzPickerOffsetMinutes(e.zone, jan);
+      const julOff = tzPickerOffsetMinutes(e.zone, jul);
+      // Smaller UTC−local = local further ahead = the summer side.
+      const summer = Math.min(janOff, julOff);
+      if (janOff !== julOff && off === summer) code = e.dst;
+    }
+    return { zone: e.zone, off, code, noDst: !e.dst };
+  }).sort((a, b) => a.off - b.off);
+
+  const lines = entries.map((e) =>
+    `<option value="${e.zone}"${selected === e.zone ? " selected" : ""}>${
+      formatTzOffsetLabel(e.off)
+    } · ${e.code}${e.noDst ? " (no DST)" : ""}</option>`
+  );
+
+  // A saved zone from an older picker (or an exotic choice) stays
+  // visible rather than silently deselecting.
+  if (selected && !TZ_PICKER_ZONES.some((e) => e.zone === selected)) {
+    lines.unshift(
+      `<option value="${escapeHtml(selected)}" selected>${
+        formatTzOffsetLabel(tzPickerOffsetMinutes(selected, now))
+      } · ${escapeHtml(selected)}</option>`,
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * The conversation font controls of the Theme tab. The upload and remove
+ * endpoints (routes.ts) send this same block back so the browser can swap it
+ * in place. Each option carries its stack, so applying a choice needs no
+ * round trip.
+ */
+export function renderChatFontControls(
+  settings: GeneralSettings,
+  uploaded: UploadedFont | null,
+): string {
+  const selected = resolveChatFont(settings.chatFont, !!uploaded);
+  const options = CHAT_FONTS
+    .filter((font) => font.id !== "custom" || uploaded !== null)
+    .map((font) => {
+      const label = font.id === "custom" && uploaded
+        ? `Your font — ${uploaded.name}`
+        : font.label;
+      return `<option value="${font.id}" data-font="${escapeHtml(font.stack)}"${
+        font.id === selected.id ? " selected" : ""
+      }>${escapeHtml(label)}</option>`;
+    })
+    .join("\n          ");
+  const uploadButton = (text: string, id: string) =>
+    `<button type="button" class="btn btn--ghost btn--sm" onclick="document.getElementById('${id}').click()">${text}</button>
+            <input type="file" id="${id}" class="chat-font-file" accept=".ttf,.otf,.woff,.woff2" onchange="uploadChatFont(this)">`;
+  const uploadRow = uploaded
+    ? `
+          <div class="chat-font-upload-row">
+            <span>Your font: <strong>${
+      escapeHtml(uploaded.name)
+    }</strong> <span class="llm-field-hint">(${
+      formatFontSize(uploaded.bytes)
+    })</span></span>
+            ${uploadButton("Replace", "chat-font-file")}
+            <button type="button" class="btn btn--ghost btn--sm" onclick="removeChatFont()">Remove</button>
+          </div>`
+    : `
+          <div class="chat-font-upload-row">
+            ${uploadButton("Upload your own font", "chat-font-file")}
+            <span class="llm-field-hint">.ttf, .otf, .woff or .woff2, up to 10 MB</span>
+          </div>`;
+  return `<div class="llm-fields" id="chat-font-controls">
+        <div class="llm-field">
+          <label for="general-chat-font">Conversation font</label>
+          <select id="general-chat-font" class="input-field llm-input" onchange="previewChatFont()">
+          ${options}
+          </select>
+          <p class="chat-font-preview" id="general-chat-font-preview"${
+    selected.stack ? ` style="font-family:${escapeHtml(selected.stack)}"` : ""
+  }>The quick brown fox jumps over the lazy dog.</p>
+          <span class="llm-field-hint">Changes the conversation and the message box, nothing else.</span>
+        </div>
+        <div class="llm-field">
+          <span class="llm-field-hint">Your own font, for when none of these is right.</span>${uploadRow}
+          <div id="chat-font-status" class="settings-status"></div>
+        </div>
+      </div>`;
+}
+
+function formatFontSize(bytes: number): string {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function renderGeneralSettings(
+  settings: GeneralSettings,
+  uploaded: UploadedFont | null = null,
+): string {
   return `<div class="settings-view">
   <div class="settings-header">
     <div class="settings-header-row">
@@ -1274,6 +1698,7 @@ export function renderGeneralSettings(settings: GeneralSettings): string {
     <div class="settings-tabs">
       <button class="settings-tab active" data-tab="general" onclick="switchGeneralTab('general')">General</button>
       <button class="settings-tab" data-tab="theme" onclick="switchGeneralTab('theme')">Theme</button>
+      <button class="settings-tab" data-tab="notifications" onclick="switchGeneralTab('notifications');PsycherosNotifications.refresh()">Notifications</button>
     </div>
 
     <div id="general-tab-general" class="general-tab-panel">
@@ -1299,119 +1724,25 @@ export function renderGeneralSettings(settings: GeneralSettings): string {
 
     <section class="theme-section">
       <h3 class="theme-section-title">Timezone</h3>
-      <p class="theme-section-desc">Set the timezone used for message timestamps, daily memory summarization, and pulse schedules. "(System Default)" follows this machine's system timezone.</p>
+      <p class="theme-section-desc">Used for message timestamps, daily memory summarization, and pulse schedules. Offsets shown are current — DST-observing zones shift with the seasons automatically. System Default follows this machine's clock; in a Docker container set the TZ environment variable (containers usually default to UTC).</p>
       <div class="llm-fields">
         <div class="llm-field">
           <label for="general-timezone">Timezone</label>
           <select id="general-timezone" class="input-field llm-input">
             <option value=""${
     settings.timezone === "" ? " selected" : ""
-  }>(System Default)</option>
-            <option value="UTC"${
-    settings.timezone === "UTC" ? " selected" : ""
-  }>UTC+0 UTC</option>
-            <option value="Etc/GMT+12"${
-    settings.timezone === "Etc/GMT+12" ? " selected" : ""
-  }>UTC-12 Etc/GMT+12</option>
-            <option value="Pacific/Honolulu"${
-    settings.timezone === "Pacific/Honolulu" ? " selected" : ""
-  }>UTC-10 Pacific/Honolulu (HST)</option>
-            <option value="America/Anchorage"${
-    settings.timezone === "America/Anchorage" ? " selected" : ""
-  }>UTC-9 America/Anchorage (AKST)</option>
-            <option value="America/Los_Angeles"${
-    settings.timezone === "America/Los_Angeles" ? " selected" : ""
-  }>UTC-8 America/Los_Angeles (PST)</option>
-            <option value="America/Denver"${
-    settings.timezone === "America/Denver" ? " selected" : ""
-  }>UTC-7 America/Denver (MST)</option>
-            <option value="America/Chicago"${
-    settings.timezone === "America/Chicago" ? " selected" : ""
-  }>UTC-6 America/Chicago (CST)</option>
-            <option value="America/New_York"${
-    settings.timezone === "America/New_York" ? " selected" : ""
-  }>UTC-5 America/New_York (EST)</option>
-            <option value="America/Sao_Paulo"${
-    settings.timezone === "America/Sao_Paulo" ? " selected" : ""
-  }>UTC-3 America/Sao_Paulo (BRT)</option>
-            <option value="America/Argentina/Buenos_Aires"${
-    settings.timezone === "America/Argentina/Buenos_Aires" ? " selected" : ""
-  }>UTC-3 America/Argentina/Buenos_Aires (ART)</option>
-            <option value="Atlantic/South_Georgia"${
-    settings.timezone === "Atlantic/South_Georgia" ? " selected" : ""
-  }>UTC-2 Atlantic/South_Georgia</option>
-            <option value="Atlantic/Azores"${
-    settings.timezone === "Atlantic/Azores" ? " selected" : ""
-  }>UTC-1 Atlantic/Azores</option>
-            <option value="Europe/London"${
-    settings.timezone === "Europe/London" ? " selected" : ""
-  }>UTC+0 Europe/London (GMT)</option>
-            <option value="Europe/Paris"${
-    settings.timezone === "Europe/Paris" ? " selected" : ""
-  }>UTC+1 Europe/Paris (CET)</option>
-            <option value="Europe/Berlin"${
-    settings.timezone === "Europe/Berlin" ? " selected" : ""
-  }>UTC+1 Europe/Berlin (CET)</option>
-            <option value="Europe/Madrid"${
-    settings.timezone === "Europe/Madrid" ? " selected" : ""
-  }>UTC+1 Europe/Madrid (CET)</option>
-            <option value="Europe/Rome"${
-    settings.timezone === "Europe/Rome" ? " selected" : ""
-  }>UTC+1 Europe/Rome (CET)</option>
-            <option value="Europe/Amsterdam"${
-    settings.timezone === "Europe/Amsterdam" ? " selected" : ""
-  }>UTC+1 Europe/Amsterdam (CET)</option>
-            <option value="Africa/Lagos"${
-    settings.timezone === "Africa/Lagos" ? " selected" : ""
-  }>UTC+1 Africa/Lagos (WAT)</option>
-            <option value="Europe/Athens"${
-    settings.timezone === "Europe/Athens" ? " selected" : ""
-  }>UTC+2 Europe/Athens (EET)</option>
-            <option value="Europe/Istanbul"${
-    settings.timezone === "Europe/Istanbul" ? " selected" : ""
-  }>UTC+3 Europe/Istanbul (TRT)</option>
-            <option value="Europe/Moscow"${
-    settings.timezone === "Europe/Moscow" ? " selected" : ""
-  }>UTC+3 Europe/Moscow (MSK)</option>
-            <option value="Africa/Nairobi"${
-    settings.timezone === "Africa/Nairobi" ? " selected" : ""
-  }>UTC+3 Africa/Nairobi (EAT)</option>
-            <option value="Asia/Dubai"${
-    settings.timezone === "Asia/Dubai" ? " selected" : ""
-  }>UTC+4 Asia/Dubai (GST)</option>
-            <option value="Asia/Kolkata"${
-    settings.timezone === "Asia/Kolkata" ? " selected" : ""
-  }>UTC+5:30 Asia/Kolkata (IST)</option>
-            <option value="Asia/Dhaka"${
-    settings.timezone === "Asia/Dhaka" ? " selected" : ""
-  }>UTC+6 Asia/Dhaka (BST)</option>
-            <option value="Asia/Bangkok"${
-    settings.timezone === "Asia/Bangkok" ? " selected" : ""
-  }>UTC+7 Asia/Bangkok (ICT)</option>
-            <option value="Asia/Shanghai"${
-    settings.timezone === "Asia/Shanghai" ? " selected" : ""
-  }>UTC+8 Asia/Shanghai (CST)</option>
-            <option value="Asia/Hong_Kong"${
-    settings.timezone === "Asia/Hong_Kong" ? " selected" : ""
-  }>UTC+8 Asia/Hong_Kong (HKT)</option>
-            <option value="Asia/Singapore"${
-    settings.timezone === "Asia/Singapore" ? " selected" : ""
-  }>UTC+8 Asia/Singapore (SGT)</option>
-            <option value="Asia/Tokyo"${
-    settings.timezone === "Asia/Tokyo" ? " selected" : ""
-  }>UTC+9 Asia/Tokyo (JST)</option>
-            <option value="Asia/Seoul"${
-    settings.timezone === "Asia/Seoul" ? " selected" : ""
-  }>UTC+9 Asia/Seoul (KST)</option>
-            <option value="Australia/Sydney"${
-    settings.timezone === "Australia/Sydney" ? " selected" : ""
-  }>UTC+11 Australia/Sydney (AEDT)</option>
-            <option value="Australia/Melbourne"${
-    settings.timezone === "Australia/Melbourne" ? " selected" : ""
-  }>UTC+11 Australia/Melbourne (AEDT)</option>
-            <option value="Pacific/Auckland"${
-    settings.timezone === "Pacific/Auckland" ? " selected" : ""
-  }>UTC+13 Pacific/Auckland (NZDT)</option>
+  }>System Default — ${
+    (() => {
+      // What System Default resolves to: the machine's own zone
+      // (TZ env → system), never the configured display zone.
+      const resolved = Deno.env.get("TZ") ||
+        Intl.DateTimeFormat().resolvedOptions().timeZone;
+      return `${resolved} (${
+        formatTzOffsetLabel(tzPickerOffsetMinutes(resolved, new Date()))
+      })`;
+    })()
+  }</option>
+            ${renderTimezoneOptions(settings.timezone)}
           </select>
         </div>
       </div>
@@ -1564,12 +1895,68 @@ export function renderGeneralSettings(settings: GeneralSettings): string {
     </section>
 
     <!-- Status messages -->
+    <section class="theme-section">
+      <h3 class="theme-section-title">Text &amp; readability</h3>
+      <p class="theme-section-desc">Text size and line spacing apply everywhere; the conversation font changes the messages and the message box only. Everything here applies immediately and saves on its own (no save button). The avatar's stacked-view text knobs multiply on top of these.</p>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label for="general-text-size">Text size — <span id="general-text-size-value">${
+    Math.round((settings.textScale ?? 1) * 100)
+  }%</span></label>
+          <input type="range" id="general-text-size" min="85" max="150" step="5" value="${
+    Math.round((settings.textScale ?? 1) * 100)
+  }" oninput="previewTextScales()">
+        </div>
+        <div class="llm-field">
+          <label for="general-line-height">Line height — <span id="general-line-height-value">${
+    Math.round((settings.lineHeight ?? 1) * 100)
+  }%</span></label>
+          <input type="range" id="general-line-height" min="80" max="160" step="5" value="${
+    Math.round((settings.lineHeight ?? 1) * 100)
+  }" oninput="previewTextScales()">
+        </div>
+      </div>
+      ${renderChatFontControls(settings, uploaded)}
+    </section>
+
     <div id="appearance-status" class="settings-status"></div>
+
+    </div>
+
+    <div id="general-tab-notifications" class="general-tab-panel" style="display:none;">
+
+    <section class="theme-section">
+      <h3 class="theme-section-title">Desktop Notifications</h3>
+      <p class="theme-section-desc">Shows a desktop notification when the entity sends a message and this window isn't the active one.</p>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label class="toggle-label">
+            <input type="checkbox" id="notif-enabled" role="switch" aria-label="Desktop notifications" onchange="PsycherosNotifications.toggle(this.checked)">
+            <span class="toggle-slider"></span>
+            <span class="toggle-text">Enable desktop notifications</span>
+          </label>
+        </div>
+        <div class="llm-field">
+          <label class="toggle-label">
+            <input type="checkbox" id="notif-preview" role="switch" aria-label="Show message preview" onchange="PsycherosNotifications.preview(this.checked)">
+            <span class="toggle-slider"></span>
+            <span class="toggle-text">Show message preview</span>
+          </label>
+        </div>
+        <p class="theme-section-desc">Preview off keeps every notification to a plain "New message" — the safer setting for lock screens and shared displays.</p>
+        <div class="llm-field" style="display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;">
+          <button class="btn btn--sm" onclick="PsycherosNotifications.test()">Send test notification</button>
+          <span id="notif-permission" class="theme-section-desc"></span>
+        </div>
+        <div id="notif-status" class="settings-status"></div>
+      </div>
+    </section>
 
     </div>
 
   </div>
 </div>
+
 
 <script>
 function switchGeneralTab(tab) {
@@ -1585,16 +1972,23 @@ function switchGeneralTab(tab) {
   }
 })();
 
+// previewTextScales lives in psycheros.js (globalThis) — HTMX does not
+// reliably re-execute inline scripts in swapped fragments.
+
 async function saveGeneralSettings() {
   const entityName = document.getElementById('general-entity-name').value.trim();
   const userName = document.getElementById('general-user-name').value.trim();
   const timezone = document.getElementById('general-timezone').value;
+  const sizeEl = document.getElementById('general-text-size');
+  const lineEl = document.getElementById('general-line-height');
+  const textScale = sizeEl ? parseInt(sizeEl.value, 10) / 100 : 1;
+  const lineHeight = lineEl ? parseInt(lineEl.value, 10) / 100 : 1;
 
   try {
     const res = await fetch('/api/general-settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entityName, userName, timezone }),
+      body: JSON.stringify({ entityName, userName, timezone, textScale, lineHeight }),
     });
     const data = await res.json();
     const el = document.getElementById('general-settings-status');
@@ -2051,12 +2445,11 @@ export function renderSASettings(
                 <label class="toggle-label" style="gap:6px;">
                   <input type="checkbox" data-sa-device="${
               escapeHtml(device.id)
-            }" data-sa-stream="${escapeHtml(streamId)}" ${
-              config.enabled ? "checked" : ""
-            } role="switch" style="accent-color:var(--c-accent);">
-                  <span style="font-size:var(--font-size-sm);">${
-              escapeHtml(config.label)
-            }</span>
+            }" data-sa-stream="${escapeHtml(streamId)}"${
+              config.enabled ? " checked" : ""
+            } role="switch" aria-label="${escapeHtml(config.label)}">
+                  <span class="toggle-slider"></span>
+                  <span class="toggle-text">${escapeHtml(config.label)}</span>
                 </label>
                 <span style="font-size:var(--font-size-xs);color:var(--c-fg-muted);font-family:monospace;">&lt;${
               escapeHtml(config.xmlTag)
@@ -2130,7 +2523,7 @@ export function renderSASettings(
           </div>
           <div class="llm-field">
             <label>Connected Devices</label>
-            <div class="sa-signal-desc">Shows which Lovense toys, Intiface devices, and home smart devices are currently connected. Refreshed every 30 seconds.</div>
+            <div class="sa-signal-desc">Shows which Lovense toys, Intiface devices, home smart devices, and Bluetooth devices are currently connected. Refreshed every 30 seconds.</div>
           </div>
         </div>
       </section>
@@ -2590,7 +2983,11 @@ export function renderMessage(
   // Derive [Voice Chat] prefix from the isVoice column (authoritative).
   // Also strip any stray prefix from content as defense-in-depth — the
   // column is the source of truth, content should never carry the prefix.
-  const cleanContent = msg.content.replace(/\[Voice Chat\]\s*/g, "");
+  // The live-frame marker rides the STORED content (the entity's record of
+  // what each video-call frame showed) but never the display.
+  const cleanContent = msg.content
+    .replace(/\[Voice Chat\]\s*/g, "")
+    .replace(LIVE_FRAME_MARKER_RE, "");
   const voicedMsg = msg.isVoice
     ? { ...msg, content: "[Voice Chat] " + cleanContent }
     : { ...msg, content: cleanContent };
@@ -2628,9 +3025,21 @@ export function renderMessage(
  *   already used different classes (msg-edit-btn vs discord-msg-edit-btn);
  *   we mirror that for the new buttons.
  */
+/**
+ * Whether read-aloud buttons render on message rows this pass — true when
+ * the active voice profile has a TTS provider. Render passes are
+ * synchronous, so a module-level flag set by the route handler is race-free
+ * in Deno's single-threaded model.
+ */
+let renderTtsAvailable = false;
+export function setRenderTtsAvailable(v: boolean): void {
+  renderTtsAvailable = v;
+}
+
 function renderMessageActionButtons(
   messageId: string | undefined,
   prefix: "msg" | "discord-msg" = "msg",
+  allowReadAloud = true,
 ): string {
   if (!messageId) return "";
   const id = escapeHtml(messageId);
@@ -2656,12 +3065,24 @@ function renderMessageActionButtons(
         </svg>
       </button>`
     : "";
+  // Read-aloud rides regular chat rows only (Discord rows belong to
+  // Discord's surface), and only when TTS is configured.
+  const readAloudButton = prefix === "msg" && allowReadAloud &&
+      renderTtsAvailable
+    ? `<button class="msg-edit-btn" onclick="Psycheros.readMessageAloud('${id}', this)" title="Read aloud">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+        </svg>
+      </button>`
+    : "";
   return `<button class="${editCls}" onclick="Psycheros.startMessageEdit('${id}')" title="Edit message">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
           <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
         </svg>
-      </button>${manageButtons}`;
+      </button>${readAloudButton}${manageButtons}`;
 }
 
 /**
@@ -2715,6 +3136,34 @@ function renderGlitchedMessage(msg: Message): string {
   </div>`;
 }
 
+/** A sent clip or audio file in the thread: play on click, what the source
+ * heard (always in view — a glance should be enough), and a retry while
+ * nothing was heard. */
+function renderAudioClip(
+  audio: ParsedAudioMarker,
+  messageId?: string,
+): string {
+  const answer = audio.answer
+    ? `<div class="audio-clip-answer"><div class="audio-clip-answer-label">What was heard</div><div class="audio-clip-answer-text">${
+      escapeHtml(audio.answer)
+    }</div></div>`
+    : "";
+  const retry = !audio.answer && messageId
+    ? `<div class="audio-clip-failed">Not understood yet${
+      audio.failure ? `: ${escapeHtml(audio.failure)}` : ""
+    } <button type="button" class="audio-clip-retry" onclick="Psycheros.retryAudioUnderstanding('${
+      escapeHtml(messageId)
+    }')">Try again</button></div>`
+    : "";
+  return `<div class="audio-clip">
+  <audio controls preload="metadata" src="${
+    escapeHtml(audio.url)
+  }" class="audio-clip-player"></audio>
+  <div class="audio-clip-label">${escapeHtml(audio.label || "audio")}</div>
+  ${answer}${retry}
+</div>`;
+}
+
 /**
  * Render a user message.
  *
@@ -2732,7 +3181,7 @@ export function renderUserMessage(
   const editedIndicator = editedAt
     ? `<span class="msg-edited-indicator">(edited)</span>`
     : "";
-  const actionButtons = renderMessageActionButtons(messageId);
+  const actionButtons = renderMessageActionButtons(messageId, "msg", false);
   const dataAttr = messageId
     ? `data-message-id="${escapeHtml(messageId)}"`
     : "";
@@ -2741,6 +3190,26 @@ export function renderUserMessage(
     ? `<span class="msg-timestamp">${escapeHtml(timeStr)}</span>`
     : "";
   const displayName = escapeHtml(userName || "You");
+
+  // An audio attachment: the player, what the source heard, and a retry
+  // when nothing was heard yet. It never plays by itself.
+  const audio = parseAudioMarker(content);
+  let audioHtml = "";
+  if (audio) {
+    audioHtml = renderAudioClip(audio, messageId);
+    const contentHtml = audio.text ? renderMarkdown(audio.text) : "";
+    return `<div class="msg msg--user" ${dataAttr}>
+  <div class="msg-header">
+    ${timeEl}
+    <span>${displayName}</span>
+    ${editedIndicator}
+    ${actionButtons}
+  </div>
+  <div class="msg-content user-text" data-raw-content="${
+      escapeHtml(content)
+    }">${audioHtml}${contentHtml}</div>
+</div>`;
+  }
 
   // Extract [USER_IMAGE: path | ...] markers and render as images
   let imageHtml = "";
@@ -2784,7 +3253,7 @@ function renderPulseMessage(msg: Message): string {
     : "";
   const pulseName = escapeHtml(msg.pulseName || "Pulse");
   const icon = pulseIconSvg(14);
-  const actionButtons = renderMessageActionButtons(msg.id);
+  const actionButtons = renderMessageActionButtons(msg.id, "msg", false);
 
   return `<div class="msg msg--pulse" ${dataAttr}>
   <div class="msg-header">
@@ -2884,6 +3353,11 @@ export function renderAssistantMessage(
       if (toolMsg?.metadata?.image) {
         html += renderGeneratedImageSibling(toolMsg.metadata.image, tc.id);
       }
+      // An audio clip the tool sent sits below the card the same way. It
+      // plays only when the person clicks it.
+      if (toolMsg?.metadata?.audio) {
+        html += renderAudioClipSibling(toolMsg.metadata.audio);
+      }
     }
   }
 
@@ -2982,7 +3456,11 @@ export function renderMetricsIndicator(metrics: TurnMetrics): string {
  * Render the empty state when no conversation is selected.
  */
 export function renderEmptyState(): string {
-  return `<div class="messages" id="messages">
+  // NO id="messages" here — that id is the conversation-view signal
+  // (avatar pane, stage layer, action state all gate on it). The home
+  // view is not a conversation: no avatar shows, the branding spans the
+  // main area instead of docking into the chat panel.
+  return `<div class="messages">
   <div class="empty-state" id="empty-state">
     <div class="empty-logo">
       ${renderBrandMark("empty-logo-grad", 120, "Psycheros")}
@@ -2995,19 +3473,28 @@ export function renderEmptyState(): string {
 }
 
 /**
- * Render the input area.
+ * The message box — the one copy of its markup. `renderInputArea()` shows
+ * it on first load, and the app shell carries it as
+ * `<template id="composer-template">`, which `composerHtml()`
+ * (web/js/psycheros.js) reads wherever the page script rebuilds the chat
+ * view. Change it here and nowhere else.
+ *
+ * Left to right: `+` (photo or audio file), the text box, then the Send
+ * button. There is no microphone in the markup: while audio clips are
+ * enabled, holding Send over an empty box turns it into the microphone
+ * (audio.js adds `is-hold-mic`; the image is drawn in audio.css). The Stop
+ * button's own logic never touches that.
  */
-export function renderInputArea(): string {
+function composerMarkup(): string {
   return `<div class="input-area">
   <div class="input-container">
-    <label class="attach-btn" title="Attach image" style="position:relative;overflow:hidden;cursor:pointer;">
-      <input type="file" id="attach-input" accept="image/*" style="position:absolute;inset:0;opacity:0;cursor:pointer;" onchange="Psycheros.handleAttachment(this)" />
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-        <circle cx="8.5" cy="8.5" r="1.5"/>
-        <polyline points="21 15 16 10 5 21"/>
+    <button type="button" class="attach-btn" id="attach-btn" title="Add a photo or an audio file" aria-label="Add a photo or an audio file" aria-haspopup="true" aria-expanded="false" onclick="Psycheros.toggleAttachSheet(this)">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="12" y1="5" x2="12" y2="19"/>
+        <line x1="5" y1="12" x2="19" y2="12"/>
       </svg>
-    </label>
+    </button>
+    <input type="file" id="attach-input" accept="image/*" style="display:none" onchange="Psycheros.handleAttachment(this)">
     <textarea
       class="input-field"
       id="message-input"
@@ -3020,8 +3507,53 @@ export function renderInputArea(): string {
       <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
     </button>
   </div>
+  <div class="attach-sheet" id="attach-sheet" hidden>
+    <button type="button" class="attach-sheet-item" onclick="Psycheros.pickAttachment('image')">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+        <circle cx="8.5" cy="8.5" r="1.5"/>
+        <polyline points="21 15 16 10 5 21"/>
+      </svg>
+      <span>Photo</span>
+    </button>
+    <button type="button" class="attach-sheet-item" onclick="Psycheros.pickAttachment('audio')">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 18V5l12-2v13"/>
+        <circle cx="6" cy="18" r="3"/>
+        <circle cx="18" cy="16" r="3"/>
+      </svg>
+      <span>Audio file</span>
+    </button>
+  </div>
+  <div class="record-bar" id="record-bar" hidden aria-live="polite">
+    <span class="record-dot" aria-hidden="true"></span>
+    <span class="record-time" id="record-time">0:00</span>
+    <span class="record-hint" id="record-hint"></span>
+    <button type="button" class="record-lock" id="record-lock" title="Lock, to record without holding" aria-label="Lock, to record without holding" tabindex="-1">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+        <path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+      </svg>
+    </button>
+    <button type="button" class="record-cancel" id="record-cancel" title="Discard the clip" aria-label="Discard the clip" onclick="Psycheros.cancelRecording()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="18" y1="6" x2="6" y2="18"/>
+        <line x1="6" y1="6" x2="18" y2="18"/>
+      </svg>
+    </button>
+    <button type="button" class="record-done" id="record-done" title="Done — the clip waits for Send" aria-label="Done — the clip waits for Send" onclick="Psycheros.finishRecording()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+    </button>
+  </div>
   <div id="attachment-preview" class="attachment-preview" style="display:none;"></div>
 </div>`;
+}
+
+/**
+ * Render the input area.
+ */
+export function renderInputArea(): string {
+  return composerMarkup();
 }
 
 // =============================================================================
@@ -3108,6 +3640,22 @@ function renderGeneratedImageSibling(
   }" class="generated-image" loading="lazy"/>
   <div class="generated-image-meta">${escapeHtml(image.generatorName)}</div>
   ${captionHtml}
+</div>`;
+}
+
+/** One of the entity's audio clips, below the tool card that sent it.
+ * Same DOM as the streaming `tool_result` path builds. */
+function renderAudioClipSibling(
+  audio: NonNullable<NonNullable<Message["metadata"]>["audio"]>,
+): string {
+  return `<div class="audio-clip entity-clip">
+  <audio controls preload="metadata" src="${
+    escapeHtml(audio.path)
+  }" class="audio-clip-player"></audio>
+  <div class="audio-clip-label">Audio clip, ${
+    escapeHtml(formatDuration(audio.durationMs))
+  }</div>
+  <div class="entity-clip-text">${escapeHtml(audio.text)}</div>
 </div>`;
 }
 
@@ -3333,25 +3881,20 @@ export function renderFileList(
 }
 
 /**
- * Render the active tab indicator as an OOB swap.
+ * Render the active tab indicator as an OOB swap — the tabs
+ * `renderCorePromptsSettings` draws, and no others. An out-of-band element
+ * whose tab is not in the bar has no target, and htmx logs an error for it.
  */
-function renderTabActiveState(
-  activeDir: PromptDirectory | "snapshots",
-): string {
-  const tabs = ["self", "user", "relationship", "custom", "snapshots"];
+function renderTabActiveState(activeDir: PromptDirectory): string {
+  const tabs: PromptDirectory[] = ["self", "user", "relationship", "custom"];
   return tabs.map((dir) => {
     const isActive = dir === activeDir;
     const label = dir === "custom"
       ? "Custom"
-      : dir === "snapshots"
-      ? "Snapshots"
       : dir.charAt(0).toUpperCase() + dir.slice(1);
-    const url = dir === "snapshots"
-      ? "/fragments/settings/snapshots"
-      : `/fragments/settings/core-prompts/${dir}`;
     return `<button
       class="settings-tab${isActive ? " active" : ""}"
-      hx-get="${url}"
+      hx-get="/fragments/settings/core-prompts/${dir}"
       hx-target="#settings-content"
       hx-swap="innerHTML"
       hx-swap-oob="true"
@@ -3488,7 +4031,7 @@ export function renderSnapshotsView(
         hx-target="#settings-content"
         hx-swap="innerHTML"
       >Create Manual Snapshot</button>
-    </div>` + renderTabActiveState("snapshots");
+    </div>`;
   }
 
   let html = `<div class="snapshots-header">
@@ -3534,9 +4077,6 @@ export function renderSnapshotsView(
 
     html += `</div>`;
   }
-
-  // OOB swap to update active tab
-  html += renderTabActiveState("snapshots");
 
   return html;
 }
@@ -3769,12 +4309,12 @@ export function renderMemoriesView(
  * Render the active tab indicator for memories as an OOB swap.
  */
 function renderMemoryTabActiveState(activeGranularity: string): string {
-  const tabs = [...VALID_MEMORY_GRANULARITIES, "consolidation", "instructions"];
+  // The tabs `renderMemoriesView` draws, and no others. The catch-up view is
+  // reached by a button, not a tab, so there is no tab for it to light up.
+  const tabs = [...VALID_MEMORY_GRANULARITIES, "instructions"];
   const tabSwaps = tabs.map((g) => {
     const isActive = g === activeGranularity;
-    const label = g === "consolidation"
-      ? "Catch-up"
-      : g === "instructions"
+    const label = g === "instructions"
       ? "Configuration"
       : g.charAt(0).toUpperCase() + g.slice(1);
     return `<button
@@ -4044,6 +4584,15 @@ export function renderMemoryEditor(
         hx-target="#settings-content"
         hx-swap="innerHTML"
       >Cancel</button>
+      ${
+    granularity !== "significant"
+      ? `<button type="button" class="btn btn--ghost" id="memory-reroll-btn"
+          title="Discard this text and regenerate it from the source material. The current version is kept as a .bak file."
+          onclick="Psycheros.rerollMemory('${escapeHtml(granularity)}', '${
+        escapeHtml(date)
+      }')">Regenerate</button>`
+      : ""
+  }
       <button type="submit" class="btn btn--primary">Save</button>
     </div>
     <div id="settings-editor-status" class="settings-editor-status"></div>
@@ -4065,7 +4614,7 @@ export function renderLorebooksView(lorebooks: Lorebook[]): string {
         ${renderSettingsBackButton()}
         <div>
           <h1 class="settings-title">Context Books</h1>
-          <p class="settings-desc">Collections of context entries that are injected into context when triggered by keywords.</p>
+          <p class="settings-desc">Collections of context entries that are injected into context when triggered by keywords in the user's messages.</p>
         </div>
       </div>
     </div>
@@ -4266,7 +4815,7 @@ export function renderLorebookDetailView(
           </select>
         </div>
         <div class="form-group form-group--small">
-          <label for="entry-scanDepth">Scan Depth</label>
+          <label for="entry-scanDepth">Scan Depth (user messages)</label>
           <input type="number" id="entry-scanDepth" name="scanDepth" value="5" min="1" max="50" />
         </div>
       </div>
@@ -4414,7 +4963,7 @@ export function renderEntryEditor(entry: LorebookEntry): string {
         </select>
       </div>
       <div class="form-group form-group--small">
-        <label for="entry-scanDepth">Scan Depth</label>
+        <label for="entry-scanDepth">Scan Depth (user messages)</label>
         <input type="number" id="entry-scanDepth" name="scanDepth" value="${entry.scanDepth}" min="1" max="50" />
       </div>
     </div>
@@ -5750,9 +6299,6 @@ export function renderLLMProfileHub(settings: LLMProfileSettings): string {
        hx-get="/fragments/settings/llm/${escapeHtml(p.id)}"
        hx-target="#chat"
        hx-swap="innerHTML">
-      <div class="settings-hub-card-icon">
-        ${renderProviderIcon(p.provider)}
-      </div>
       <div class="settings-hub-card-body">
         <span class="settings-hub-card-title">${escapeHtml(p.name)}</span>
         <span class="settings-hub-card-desc">
@@ -5761,6 +6307,23 @@ export function renderLLMProfileHub(settings: LLMProfileSettings): string {
     }
           ${isActive ? ' <span class="badge badge--active">Active</span>' : ""}
         </span>
+      </div>
+      <div class="settings-hub-card-actions">
+        ${
+      !isActive
+        ? `<button type="button" class="settings-hub-card-action" title="Make this the active profile" onclick="event.stopPropagation(); event.preventDefault(); setAsActive('${
+          escapeHtml(p.id)
+        }')">Set Active</button>`
+        : ""
+    }
+        <button type="button" class="settings-hub-card-action settings-hub-card-action--icon" title="Duplicate profile" aria-label="Duplicate profile" onclick="event.stopPropagation(); event.preventDefault(); duplicateLLMProfile('${
+      escapeHtml(p.id)
+    }')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        </button>
       </div>
       <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <polyline points="9 18 15 12 9 6"/>
@@ -6117,7 +6680,9 @@ export function renderLLMProfileEdit(
     <!-- Worker Model Section -->
     <section class="theme-section">
       <h3 class="theme-section-title">Worker Model</h3>
-      <p class="theme-section-desc">Lighter model for auto-titling and summarization tasks</p>
+      <p class="theme-section-desc">Lighter model for auto-titling and summarization tasks, daily memories included. It is sent none of the sampling settings on this page — only a token limit, up to ${
+    WORKER_MAX_TOKENS.toLocaleString("en-US")
+  }. With none named, the main model does these jobs itself — and it steps in whenever the worker fails.</p>
       <div class="llm-fields">
         <div class="llm-field">
           <label for="llm-worker-model">Worker Model</label>
@@ -6132,6 +6697,16 @@ export function renderLLMProfileEdit(
     <section class="theme-section">
       <h3 class="theme-section-title">Sampling Parameters</h3>
       <p class="theme-section-desc">Control randomness and diversity of responses</p>
+      <div style="margin-bottom:1rem;">
+        <label class="toggle-label">
+          <input type="checkbox" id="llm-use-default-sampling" role="switch" aria-label="Use the model's default sampling" ${
+    profile?.useDefaultSampling ? "checked" : ""
+  }>
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Use the model's default sampling</span>
+        </label>
+        <p class="label-hint" style="margin-top:0.5rem;font-size:0.8rem;opacity:0.7;">When on, the settings below are not sent and the model uses its own defaults. Max tokens is still sent. For models that reject sampling settings, such as newer Claude models.</p>
+      </div>
       <div class="llm-sliders">
         <div class="slider-group">
           <label for="llm-temperature">Temperature</label>
@@ -6212,6 +6787,15 @@ export function renderLLMProfileEdit(
         <span class="toggle-text">Chain-of-Thought Reasoning</span>
       </label>
 
+      <!-- Reasoning Effort -->
+      <div style="margin-top:1rem;">
+        <label for="llm-reasoning-effort" style="display:block;font-weight:600;margin-bottom:0.25rem;">Reasoning Effort</label>
+        <input type="text" id="llm-reasoning-effort" class="input-field llm-input" value="${
+    escapeHtml(profile?.reasoningEffort ?? "")
+  }" placeholder="e.g. low, high, max — empty for provider default">
+        <p class="label-hint" style="margin-top:0.25rem;font-size:0.8rem;opacity:0.7;">Write-in, provider-specific (low / medium / high / max — some accept more). Requires Chain-of-Thought to be on; models without an effort setting ignore it.</p>
+      </div>
+
       <!-- Caching Mode (cache-friendly context placement) -->
       <div style="margin-top:1rem;">
         <span style="display:block;font-weight:600;margin-bottom:0.25rem;">Caching Mode</span>
@@ -6229,7 +6813,7 @@ export function renderLLMProfileEdit(
       <!-- Persistent Reasoning (Intra-Turn) -->
       <div style="margin-top:1rem;">
         <label for="llm-persistent-intra" style="display:block;font-weight:600;margin-bottom:0.25rem;">Persistent Reasoning (Intra-Turn)</label>
-        <select id="llm-persistent-intra" onchange="updatePersistentReasoningWarnings()" style="width:100%;padding:0.4rem;background:var(--c-bg-raised);color:var(--c-fg);border:1px solid var(--c-border);border-radius:4px;">
+        <select id="llm-persistent-intra" class="input-field" onchange="updatePersistentReasoningWarnings()" style="width:100%">
           <option value="auto" ${
     isNew || profile?.persistentReasoningIntraTurn !== "on" &&
         profile?.persistentReasoningIntraTurn !== "off"
@@ -6257,15 +6841,22 @@ export function renderLLMProfileEdit(
         <p class="label-hint" id="persistent-inter-warning" style="margin-top:0.25rem;font-size:0.8rem;color:var(--c-warning);display:none;">This provider isn't in the verified list for persistent reasoning. If the API returns 400 errors, set this back to 0.</p>
       </div>
 
-      <!-- Multimodal: declared, never assumed -->
+      <!-- What the model takes itself: declared, never assumed -->
       <div style="margin-top:0.75rem;">
-        <label style="display:flex;align-items:center;gap:0.5rem;font-weight:600;cursor:pointer;">
-          <input type="checkbox" id="llm-multimodal" role="switch" ${
+        <div style="font-weight:600;margin-bottom:0.25rem;">Accepts</div>
+        <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;">
+          <input type="checkbox" id="llm-accepts-images" role="switch" ${
     profile?.multimodal ? "checked" : ""
   }>
-          <span>Multimodal</span>
+          <span>Images</span>
         </label>
-        <p class="label-hint" style="margin-top:0.25rem;font-size:0.8rem;opacity:0.7;">Declare that this model is natively multimodal — image uploads ride the turn as native content parts (pixels are transient; the transcript keeps markers). Off by default; the captioning fallback applies when off. <strong>Currently images only</strong> — audio and video arrive in a later phase.</p>
+        <label style="display:flex;align-items:center;gap:0.5rem;cursor:pointer;margin-top:0.35rem;">
+          <input type="checkbox" id="llm-accepts-audio" role="switch" ${
+    profile?.acceptsAudio ? "checked" : ""
+  }>
+          <span>Audio</span>
+        </label>
+        <p class="label-hint" style="margin-top:0.25rem;font-size:0.8rem;opacity:0.7;">Declare what this model takes itself. Images ride the turn as native content parts (pixels are transient; the transcript keeps markers). Audio: audio clips and uploaded files are understood by this model in one pass before the turn. Off by default; the captioning and audio-source fallbacks apply when off.</p>
       </div>
     </section>
 
@@ -6305,35 +6896,6 @@ export function renderLLMProfileEdit(
     JSON.stringify(LLM_PROVIDER_PRESETS)
   }</script>
 `;
-}
-
-/**
- * Render an SVG icon for a given LLM provider.
- */
-function renderProviderIcon(provider: LLMProvider): string {
-  const icons: Record<string, string> = {
-    openrouter:
-      `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M22 2L11 13"/><path d="M22 2L15 22L11 13L2 9L22 2Z"/>
-    </svg>`,
-    openai:
-      `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
-    </svg>`,
-    alibaba:
-      `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-    </svg>`,
-    nanogpt:
-      `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
-    </svg>`,
-    custom:
-      `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
-    </svg>`,
-  };
-  return icons[provider] || icons.custom;
 }
 
 /**
@@ -6590,6 +7152,7 @@ export function renderConnectionsSettings(
         </svg>
         BLE
       </button>
+      <button class="connections-nav-tab" data-tab="remote" onclick="switchConnectionsTab('remote');PsycherosRemoteAccess.refresh()">Remote Access</button>
     </nav>
 
     <div id="connections-tab-channels" class="connections-tab-panel">${channelsContent}</div>
@@ -6739,6 +7302,26 @@ export function renderConnectionsSettings(
       <template id="ble-blank-device-row">${renderBLEDeviceRow()}</template>
     </div>
 
+    <div id="connections-tab-remote" class="connections-tab-panel" style="display:none;">
+      <section class="theme-section">
+        <h3 class="theme-section-title">Secure Remote Access</h3>
+        <p class="theme-section-desc">Phone browsers only allow camera and microphone over a secure connection (HTTPS or localhost). Enabling this puts a secure, private URL in front of Psycheros via Tailscale — open that URL on your phone and voice calls and camera features work from anywhere. Existing ways in (this one included) keep working unchanged.</p>
+        <div class="llm-fields">
+          <div class="llm-field" id="remote-access-toggle-wrap">
+            <label class="toggle-label">
+              <input type="checkbox" id="remote-access-toggle" role="switch" aria-label="Enable secure remote access" onchange="PsycherosRemoteAccess.toggle(this.checked)">
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Enable secure remote access</span>
+            </label>
+          </div>
+          <div class="llm-field" id="remote-access-status-wrap" style="display:none;">
+            <span class="llm-field-hint" id="remote-access-url" style="font-size:var(--font-size-md);color:var(--c-fg);word-break:break-all;"></span>
+            <span class="llm-field-hint">Open this on your phone (it must be on your Tailscale network). The first visit may take a moment while the certificate is provisioned.</span>
+          </div>
+          <p class="theme-section-desc" id="remote-access-error" style="display:none;color:var(--c-error);"></p>
+        </div>
+      </section>
+    </div>
   </div>
 
   <style>
@@ -7059,8 +7642,10 @@ export function renderConnectionsDiscordSettings(
 </div>
 
 <script>
-const discordEnabled = document.getElementById('discord-enabled');
-const discordChannel = document.getElementById('discord-channel-section');
+// var, not const: this script runs again on every render of the page, and a
+// second const of the same name throws.
+var discordEnabled = document.getElementById('discord-enabled');
+var discordChannel = document.getElementById('discord-channel-section');
 if (discordEnabled && discordChannel) {
   discordEnabled.addEventListener('change', () => {
     discordChannel.style.display = discordEnabled.checked ? '' : 'none';
@@ -7145,9 +7730,9 @@ async function removeDmWhitelistEntry(userId) {
 
 renderDmWhitelistUI();
 
-const discordGatewayEnabled = document.getElementById('discord-gateway-enabled');
-const discordGatewayFields = document.getElementById('discord-gateway-fields');
-const discordRestartBtn = document.getElementById('discord-restart-btn');
+var discordGatewayEnabled = document.getElementById('discord-gateway-enabled');
+var discordGatewayFields = document.getElementById('discord-gateway-fields');
+var discordRestartBtn = document.getElementById('discord-restart-btn');
 if (discordGatewayEnabled && discordGatewayFields) {
   discordGatewayEnabled.addEventListener('change', () => {
     const show = discordGatewayEnabled.checked;
@@ -7252,7 +7837,7 @@ function restartDiscordGateway() {
     .catch(e => showDiscordStatus('error', 'Failed to restart: ' + e.message));
 }
 
-let discordResetPending = false;
+var discordResetPending = false;
 async function resetDiscordDefaults(event) {
   const btn = event.currentTarget;
   if (!discordResetPending) {
@@ -7923,7 +8508,9 @@ function renderHomeSettingsContent(
   </style>
 
 <script>
-let homeDevices = ${JSON.stringify(settings.devices || [])};
+// var, not let: this script runs again on every render of the page, and a
+// second let of the same name throws.
+var homeDevices = ${JSON.stringify(settings.devices || [])};
 
 function renderHomeDevices() {
   const list = document.getElementById('home-device-list');
@@ -8403,8 +8990,10 @@ export function renderToolsSettings(
   </style>
 
 <script>
-// Tool parameters data embedded for detail view
-const TOOL_PARAMS = ${JSON.stringify(allToolParams)};
+// Tool parameters data embedded for detail view.
+// var, not const: this script runs again on every render of the page, and a
+// second const of the same name throws.
+var TOOL_PARAMS = ${JSON.stringify(allToolParams)};
 
 function showToolsStatus(type, message) {
   const el = document.getElementById('tools-status');
@@ -8740,6 +9329,16 @@ export function renderInstructionsTab(settings: MemorySettings): string {
 
 type ImageGenConfig = import("../llm/image-gen-settings.ts").ImageGenConfig;
 type ImageGenSettings = import("../llm/image-gen-settings.ts").ImageGenSettings;
+type CaptionerConfig = import("../llm/image-gen-settings.ts").CaptionerConfig;
+interface GalleryImg {
+  filename: string;
+  url: string;
+  createdAt: string;
+  purged: boolean;
+  /** Full-size bytes (0 when purged). */
+  size: number;
+  prompt?: string;
+}
 
 /**
  * Render the Vision settings page with Generators and Anchors tabs.
@@ -8818,13 +9417,6 @@ export function renderVisionGeneratorsTab(settings: ImageGenSettings): string {
       hx-get="/fragments/settings/vision/image-gen/${escapeHtml(g.id)}"
       hx-target="#chat"
       hx-swap="innerHTML">
-      <div class="settings-hub-card-icon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-          <circle cx="8.5" cy="8.5" r="1.5"/>
-          <polyline points="21 15 16 10 5 21"/>
-        </svg>
-      </div>
       <div class="settings-hub-card-body">
         <span class="settings-hub-card-title">${escapeHtml(g.name)}</span>
         <span class="settings-hub-card-desc">${
@@ -8832,6 +9424,16 @@ export function renderVisionGeneratorsTab(settings: ImageGenSettings): string {
       ? escapeHtml(g.provider) + " — Enabled"
       : escapeHtml(g.provider) + " — Disabled"
   }</span>
+      </div>
+      <div class="settings-hub-card-actions">
+        <button type="button" class="settings-hub-card-action settings-hub-card-action--icon" title="Duplicate generator" aria-label="Duplicate generator" onclick="event.stopPropagation(); event.preventDefault(); duplicateImageGenSlot('${
+    escapeHtml(g.id)
+  }')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        </button>
       </div>
       <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <polyline points="9 18 15 12 9 6"/>
@@ -8855,46 +9457,140 @@ export function renderVisionGeneratorsTab(settings: ImageGenSettings): string {
       </div>
     </button>`;
 
+  const capProviderLabel = (p: string) =>
+    p === "openrouter"
+      ? "OpenRouter"
+      : p === "custom"
+      ? "Custom endpoint"
+      : "Google AI Studio";
+  const capCards = settings.captioners.map((c) => {
+    const isActive = c.id === settings.activeCaptionerId;
+    return `
+    <a class="settings-hub-card ${isActive ? "settings-hub-card--active" : ""}"
+       hx-get="/fragments/settings/vision/captioner/${escapeHtml(c.id)}"
+       hx-target="#chat"
+       hx-swap="innerHTML">
+      <div class="settings-hub-card-body">
+        <span class="settings-hub-card-title">${escapeHtml(c.name)}</span>
+        <span class="settings-hub-card-desc">
+          ${escapeHtml(capProviderLabel(c.provider))}
+          ${isActive ? ' <span class="badge badge--active">Active</span>' : ""}
+        </span>
+      </div>
+      <div class="settings-hub-card-actions">
+        ${
+      !isActive
+        ? `<button type="button" class="settings-hub-card-action" title="Make this the active captioner" onclick="event.stopPropagation(); event.preventDefault(); activateCaptioner('${
+          escapeHtml(c.id)
+        }')">Set Active</button>`
+        : ""
+    }
+        <button type="button" class="settings-hub-card-action settings-hub-card-action--icon" title="Duplicate captioner" aria-label="Duplicate captioner" onclick="event.stopPropagation(); event.preventDefault(); duplicateCaptioner('${
+      escapeHtml(c.id)
+    }')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        </button>
+      </div>
+      <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="9 18 15 12 9 6"/>
+      </svg>
+    </a>`;
+  }).join("");
+
+  const capAddCard = `
+    <button class="settings-hub-card settings-hub-card-add"
+      hx-get="/fragments/settings/vision/captioner/new"
+      hx-target="#chat"
+      hx-swap="innerHTML">
+      <div class="settings-hub-card-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="12" y1="5" x2="12" y2="19"/>
+          <line x1="5" y1="12" x2="19" y2="12"/>
+        </svg>
+      </div>
+      <div class="settings-hub-card-body">
+        <span class="settings-hub-card-title">Add Captioner</span>
+        <span class="settings-hub-card-desc">Another captioning connection to test or switch between</span>
+      </div>
+    </button>`;
+
   const oobTabs = renderVisionTabActiveState("generators");
 
   return `${oobTabs}
-  <section>
-    <h3 style="font-size:var(--font-size-sm);color:var(--c-fg-muted);margin-bottom:var(--sp-3);">Image Generators</h3>
+  <section class="theme-section">
+    <div class="theme-section-title">Image Generators</div>
+    <p class="theme-section-desc">One card per image provider connection. Enabled generators are available to the entity's image tools.</p>
     <div class="settings-hub-grid">
       ${cards}
       ${addCard}
     </div>
   </section>
-  ${renderVisionCaptioningSection(settings.captioning)}`;
+  <section class="theme-section">
+    <div class="theme-section-title">Captioners</div>
+    <p class="theme-section-desc">Captioning profiles that describe attached images so text-only models can see them. One is active at a time — it feeds chat attachments, Discord media, voice camera frames, and the image tools.</p>
+    <label class="toggle-label" style="margin-bottom: var(--sp-3);">
+      <input type="checkbox" id="cap-auto-enabled" role="switch" aria-label="Auto-caption chat attachments" ${
+    settings.captioningEnabled ? "checked" : ""
+  } onchange="setCaptioningEnabled(this.checked)">
+      <span class="toggle-slider"></span>
+      <span class="toggle-text">Auto-caption chat attachments</span>
+    </label>
+    <div class="settings-hub-grid">
+      ${capCards}
+      ${capAddCard}
+    </div>
+  </section>`;
 }
 
 /**
  * Render the captioning config section (inline, no page wrapper).
  */
-function renderVisionCaptioningSection(
-  captioning:
-    | import("../llm/image-gen-settings.ts").CaptioningSettings
-    | undefined,
+export function renderVisionCaptionerPage(
+  captioner: CaptionerConfig | null,
+  activeCaptionerId: string | null,
 ): string {
-  const c = captioning || {
-    enabled: false,
-    provider: "gemini" as const,
-    gemini: { apiKey: "", model: "gemini-2.0-flash" },
+  const isNew = captioner === null;
+  const c: CaptionerConfig = captioner ?? {
+    id: crypto.randomUUID(),
+    name: "",
+    provider: "gemini",
+    settings: { gemini: { apiKey: "", model: "gemini-2.5-flash" } },
   };
   const provider = c.provider || "gemini";
+  const isActive = !isNew && c.id === activeCaptionerId;
 
-  return `<section class="theme-section" style="margin-top:var(--sp-6);padding-top:var(--sp-4);border-top:1px solid var(--c-border);">
-    <h3 style="font-size:var(--font-size-sm);color:var(--c-fg-muted);margin-bottom:var(--sp-3);">Captioning</h3>
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      <a class="settings-back-btn"
+        hx-get="/fragments/settings/vision/generators"
+        hx-target="#chat"
+        hx-swap="innerHTML">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6"/>
+        </svg>
+      </a>
+      <div>
+        <h1 class="settings-title">${
+    isNew ? "Add Captioner" : (escapeHtml(c.name) || "Captioner")
+  }${isActive ? ' <span class="badge badge--active">Active</span>' : ""}</h1>
+        <p class="settings-desc">Captioning profile — describes images for models that cannot take them directly</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+  <section class="theme-section">
+    <h3 class="theme-section-title">Captioner</h3>
     <div class="llm-fields">
+      <input type="hidden" id="cap-id" value="${escapeHtml(c.id)}">
       <div class="llm-field">
-        <label class="toggle-label">
-          <input type="checkbox" id="cap-enabled" role="switch" aria-label="Auto-caption chat attachments" ${
-    c.enabled ? "checked" : ""
-  }>
-          <span class="toggle-slider"></span>
-          <span class="toggle-text">Auto-caption chat attachments</span>
-        </label>
-        <p class="settings-note">When enabled, images attached to chat messages are automatically described before sending to the entity. The description is included in the message context.</p>
+        <label for="cap-name">Name</label>
+        <input type="text" id="cap-name" class="input-field llm-input" value="${
+    escapeHtml(c.name)
+  }" placeholder="e.g. Fast captions, Local vision model">
       </div>
 
       <div class="llm-field">
@@ -8906,6 +9602,9 @@ function renderVisionCaptioningSection(
           <option value="openrouter" ${
     provider === "openrouter" ? "selected" : ""
   }>OpenRouter</option>
+          <option value="custom" ${
+    provider === "custom" ? "selected" : ""
+  }>Custom endpoint (OpenAI-compatible)</option>
         </select>
       </div>
 
@@ -8915,23 +9614,27 @@ function renderVisionCaptioningSection(
         <div class="llm-field">
           <label for="cap-gemini-key">API Key</label>
           <input type="password" id="cap-gemini-key" class="input-field llm-input" value="${
-    escapeHtml(c.gemini?.apiKey || "")
+    escapeHtml(c.settings.gemini?.apiKey || "")
   }" placeholder="AIza...">
         </div>
         <div class="llm-field">
           <label for="cap-gemini-model">Model</label>
           <select id="cap-gemini-model" class="input-field llm-input">
             <option value="gemini-2.5-flash" ${
-    (c.gemini?.model || "") === "gemini-2.5-flash" ? "selected" : ""
+    (c.settings.gemini?.model || "") === "gemini-2.5-flash" ? "selected" : ""
   }>gemini-2.5-flash</option>
             <option value="gemini-2.5-flash-lite" ${
-    (c.gemini?.model || "") === "gemini-2.5-flash-lite" ? "selected" : ""
+    (c.settings.gemini?.model || "") === "gemini-2.5-flash-lite"
+      ? "selected"
+      : ""
   }>gemini-2.5-flash-lite</option>
             <option value="gemini-2.5-pro" ${
-    (c.gemini?.model || "") === "gemini-2.5-pro" ? "selected" : ""
+    (c.settings.gemini?.model || "") === "gemini-2.5-pro" ? "selected" : ""
   }>gemini-2.5-pro</option>
             <option value="gemini-3-flash-preview" ${
-    (c.gemini?.model || "") === "gemini-3-flash-preview" ? "selected" : ""
+    (c.settings.gemini?.model || "") === "gemini-3-flash-preview"
+      ? "selected"
+      : ""
   }>gemini-3-flash-preview</option>
           </select>
         </div>
@@ -8943,66 +9646,69 @@ function renderVisionCaptioningSection(
         <div class="llm-field">
           <label for="cap-or-key">API Key</label>
           <input type="password" id="cap-or-key" class="input-field llm-input" value="${
-    escapeHtml(c.openrouter?.apiKey || "")
+    escapeHtml(c.settings.openrouter?.apiKey || "")
   }" placeholder="sk-or-...">
         </div>
         <div class="llm-field">
           <label for="cap-or-model">Model</label>
           <input type="text" id="cap-or-model" class="input-field llm-input" value="${
-    escapeHtml(c.openrouter?.model || "")
+    escapeHtml(c.settings.openrouter?.model || "")
   }" placeholder="google/gemini-2.0-flash-001">
         </div>
         <div class="llm-field">
           <label for="cap-or-baseurl">Base URL</label>
           <input type="text" id="cap-or-baseurl" class="input-field llm-input" value="${
-    escapeHtml(c.openrouter?.baseUrl || "")
+    escapeHtml(c.settings.openrouter?.baseUrl || "")
   }" placeholder="https://openrouter.ai/api/v1 (default)">
         </div>
       </div>
 
-      <div class="llm-field" style="display:flex;gap:var(--sp-3);margin-top:var(--sp-4);">
-        <button class="btn btn--primary" onclick="saveCaptioning()">Save</button>
+      <div id="cap-custom-section" style="${
+    provider === "custom" ? "" : "display:none;"
+  }">
+        <div class="llm-field">
+          <label for="cap-custom-baseurl">Base URL</label>
+          <input type="text" id="cap-custom-baseurl" class="input-field llm-input" value="${
+    escapeHtml(c.settings.custom?.baseUrl || "")
+  }" placeholder="http://127.0.0.1:8080/v1 (llama.cpp, LM Studio, vLLM, Ollama...)">
+        </div>
+        <div class="llm-field">
+          <label for="cap-custom-model">Model</label>
+          <input type="text" id="cap-custom-model" class="input-field llm-input" value="${
+    escapeHtml(c.settings.custom?.model || "")
+  }" placeholder="The vision model your server hosts">
+        </div>
+        <div class="llm-field">
+          <label for="cap-custom-key">API Key (optional)</label>
+          <input type="password" id="cap-custom-key" class="input-field llm-input" value="${
+    escapeHtml(c.settings.custom?.apiKey || "")
+  }" placeholder="Only if the endpoint requires a bearer token">
+        </div>
+        <p class="settings-note">Any OpenAI-compatible image-to-text endpoint. The model receives the image plus the captioning prompt and its reply becomes the description.</p>
+      </div>
+
+      <div class="llm-field" style="display:flex;gap:var(--sp-3);margin-top:var(--sp-4);flex-wrap:wrap;">
+        <button class="btn btn--primary" onclick="saveCaptioner()">Save</button>
+        <button class="btn" id="cap-test-btn" onclick="testCaptionerConnection()">Test</button>
+        ${
+    !isActive
+      ? `<button class="btn" id="cap-activate-btn" onclick="activateCaptioner()">Set Active</button>`
+      : ""
+  }
+        ${
+    !isNew
+      ? `<button class="btn btn--danger" id="cap-delete-btn" onclick="deleteCaptioner()">Delete</button>`
+      : ""
+  }
+      </div>
+      <div id="cap-test-status" style="display:none;margin-top:var(--sp-3);">
+        <div id="cap-test-status-text" class="settings-note"></div>
+        <div id="cap-test-caption" class="settings-note" style="margin-top:var(--sp-2);font-style:italic;"></div>
       </div>
     </div>
   </section>
-
-<script>
-function toggleCaptioningProvider() {
-  const provider = document.getElementById('cap-provider').value;
-  document.getElementById('cap-gemini-section').style.display = provider === 'gemini' ? '' : 'none';
-  document.getElementById('cap-openrouter-section').style.display = provider === 'openrouter' ? '' : 'none';
-}
-
-async function saveCaptioning() {
-  const provider = document.getElementById('cap-provider').value;
-  const enabled = document.getElementById('cap-enabled').checked;
-  let gemini, openrouter;
-
-  if (provider === 'gemini') {
-    gemini = {
-      apiKey: document.getElementById('cap-gemini-key').value,
-      model: document.getElementById('cap-gemini-model').value,
-    };
-  } else {
-    openrouter = {
-      apiKey: document.getElementById('cap-or-key').value,
-      model: document.getElementById('cap-or-model').value,
-      baseUrl: document.getElementById('cap-or-baseurl').value,
-    };
-  }
-
-  try {
-    await fetch('/api/image-gen-settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ captioning: { enabled, provider, gemini, openrouter } }),
-    });
-    htmx.ajax('GET', '/fragments/settings/vision', '#chat');
-  } catch (e) {
-    console.error('Failed to save captioning settings:', e);
-  }
-}
-</script>`;
+  </div>
+</div>`;
 }
 
 /**
@@ -9017,14 +9723,20 @@ export function renderVisionAnchorsTab(
       filename: string;
       file_size: number;
       created_at: string;
+      /** False when the picture's file is not in the anchors folder. */
+      hasFile?: boolean;
     }
   >,
 ): string {
   const rows = anchors.map((a) => `
     <div class="anchor-card" id="anchor-${escapeHtml(a.id)}">
-      <img src="/anchors/${escapeHtml(a.filename)}" class="anchor-thumb" alt="${
-    escapeHtml(a.label)
-  }" loading="lazy"/>
+      ${
+    a.hasFile === false
+      ? `<div class="anchor-thumb anchor-thumb--missing">file missing</div>`
+      : `<img src="/anchors/${
+        escapeHtml(a.filename)
+      }" class="anchor-thumb" alt="${escapeHtml(a.label)}" loading="lazy"/>`
+  }
       <div class="anchor-info">
         <input type="text" class="input-field anchor-label" value="${
     escapeHtml(a.label)
@@ -9032,7 +9744,11 @@ export function renderVisionAnchorsTab(
         <input type="text" class="input-field anchor-desc" value="${
     escapeHtml(a.description)
   }" placeholder="Description" style="font-size:var(--font-size-xs);padding:var(--sp-1) var(--sp-2);color:var(--c-fg-muted);">
-        <div class="anchor-meta">${(a.file_size / 1024).toFixed(1)} KB</div>
+        <div class="anchor-meta">${
+    a.hasFile === false
+      ? "The file for this picture is missing from this install, so the entity can't use the picture. Delete this entry and upload the picture again."
+      : `${(a.file_size / 1024).toFixed(1)} KB`
+  }</div>
       </div>
       <div class="anchor-actions">
         <button class="btn btn--sm btn--primary" onclick="saveAnchorMeta('${
@@ -9049,9 +9765,11 @@ export function renderVisionAnchorsTab(
   return `${oobTabs}
   <style>
     .anchor-list { display: flex; flex-direction: column; gap: var(--sp-3); }
-    .anchor-card { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-md); background: var(--c-bg); }
+    .anchor-card { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--radius-md); background: var(--c-bg); }
     .anchor-thumb { width: 64px; height: 64px; object-fit: cover; border-radius: var(--radius-sm); }
-    .anchor-info { flex: 1; }
+    .anchor-thumb--missing { display: flex; align-items: center; justify-content: center; font-size: var(--font-size-xs); color: var(--c-fg-muted); border: 1px dashed var(--c-border); background: var(--c-bg-raised); }
+    .anchor-info { flex: 1 1 10rem; min-width: 0; }
+    .anchor-info .input-field { max-width: 100%; min-width: 0; }
     .anchor-meta { font-size: var(--font-size-xs); color: var(--c-fg-muted); margin-top: var(--sp-1); }
     .anchor-actions { display: flex; gap: var(--sp-2); }
   </style>
@@ -9123,32 +9841,32 @@ async function handleAnchorUpload() {
  * Images are rendered server-side; load-more, lightbox, and copy are client-side.
  */
 export function renderVisionGalleryTab(data: {
-  totalSize: number;
-  generatedCount: number;
-  userCount: number;
-  total: number;
-  hasMore: boolean;
-  images: Array<{
-    filename: string;
-    url: string;
-    category: string;
-    size: number;
-    createdAt: string;
-    prompt?: string;
-  }>;
+  generated: { images: GalleryImg[]; count: number; usageBytes: number };
+  uploads: { images: GalleryImg[]; count: number; usageBytes: number };
+  libraryPath: string;
+  libraryPathConfigured: string | null;
+  libraryReason: LibraryLocationReason;
 }): string {
   const oobTabs = renderVisionTabActiveState("gallery");
+  const fmtBytes = (n: number) =>
+    n >= 1024 * 1024
+      ? (n / (1024 * 1024)).toFixed(1) + " MB"
+      : n >= 1024
+      ? (n / 1024).toFixed(1) + " KB"
+      : n + " B";
 
-  const totalMB = (data.totalSize / (1024 * 1024)).toFixed(1);
-  const totalKB = (data.totalSize / 1024).toFixed(1);
-  const sizeStr = data.totalSize >= 1024 * 1024
-    ? totalMB + " MB"
-    : totalKB + " KB";
+  const all = [
+    ...data.generated.images.map((i) => ({ ...i, category: "generated" })),
+    ...data.uploads.images.map((i) => ({ ...i, category: "user" })),
+  ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const totalUsage = data.generated.usageBytes + data.uploads.usageBytes;
 
   let cardsHtml = "";
-  if (data.images.length > 0) {
-    cardsHtml = data.images.map((img) => {
-      const sizeStr = img.size >= 1024 * 1024
+  if (all.length > 0) {
+    cardsHtml = all.map((img) => {
+      const sizeStr = img.purged
+        ? "purged"
+        : img.size >= 1024 * 1024
         ? (img.size / (1024 * 1024)).toFixed(1) + " MB"
         : (img.size / 1024).toFixed(1) + " KB";
       const dateStr = img.createdAt
@@ -9180,7 +9898,11 @@ export function renderVisionGalleryTab(data: {
       }"${promptAttr}>
       <div class="gallery-thumb-wrap">
         <img src="${escapedThumb}" class="gallery-thumb" loading="lazy" onclick="openLightbox('${escapedUrl}','${escapedFilename}')"/>
-        <span class="gallery-badge ${categoryClass}">${categoryLabel}</span>
+        <span class="gallery-badge ${categoryClass}">${categoryLabel}</span>${
+        img.purged
+          ? '<span class="gallery-badge gallery-badge--user" style="background:var(--c-warning);">purged</span>'
+          : ""
+      }
       </div>
       <div class="gallery-meta">
       <span class="gallery-filename" title="${escapedFilename}">${
@@ -9195,13 +9917,9 @@ export function renderVisionGalleryTab(data: {
     }).join("");
   }
 
-  const loadMoreHtml = data.hasMore
-    ? '<div class="gallery-load-more"><button class="btn btn--sm" onclick="loadMoreGallery()">Load more</button></div>'
-    : "";
-
-  const galleryContent = data.images.length === 0
+  const galleryContent = all.length === 0
     ? '<div class="gallery-empty">No images yet</div>'
-    : `<div class="gallery-grid">${cardsHtml}</div>${loadMoreHtml}`;
+    : `<div class="gallery-grid">${cardsHtml}</div>`;
 
   return `${oobTabs}
   <style>
@@ -9215,6 +9933,7 @@ export function renderVisionGalleryTab(data: {
     .gallery-badge { position: absolute; top: 6px; left: 6px; font-size: 10px; font-weight: 500; padding: 1px 6px; border-radius: var(--radius-sm); pointer-events: none; text-transform: uppercase; letter-spacing: 0.3px; }
     .gallery-badge--generated { background: var(--c-scrim-strong); color: #fff; }
     .gallery-badge--user { background: var(--c-fg); color: var(--c-bg); }
+    .gallery-badge + .gallery-badge { left: auto; right: 6px; }
     .gallery-meta { padding: var(--sp-2); display: flex; align-items: center; gap: var(--sp-1); }
     .gallery-filename { font-family: var(--font-mono, monospace); font-size: 11px; color: var(--c-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; cursor: default; }
     .gallery-copy-btn { flex-shrink: 0; background: none; border: none; color: var(--c-fg-muted); cursor: pointer; padding: 2px; border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; transition: color var(--transition); }
@@ -9223,24 +9942,51 @@ export function renderVisionGalleryTab(data: {
     .gallery-info { padding: 0 var(--sp-2) var(--sp-2); font-size: var(--font-size-xs); color: var(--c-fg-muted); }
     .gallery-empty { color: var(--c-fg-muted); font-size: var(--font-size-sm); text-align: center; padding: var(--sp-8) 0; }
     .gallery-load-more { margin-top: var(--sp-4); text-align: center; }
-    .gallery-lightbox { position: fixed; inset: 0; z-index: 9999; background: var(--c-scrim-heavy); display: flex; align-items: center; justify-content: center; flex-direction: column; gap: var(--sp-3); cursor: pointer; }
-    .gallery-lightbox img { max-width: 90vw; max-height: 85vh; object-fit: contain; border-radius: var(--radius-sm); cursor: default; }
-    @media (max-width: 768px) {
-      .gallery-lightbox img { max-width: 100vw; max-height: 80vh; border-radius: 0; }
-      .gallery-lightbox-close { top: 8px; right: 8px; width: 40px; height: 40px; }
-      .gallery-lightbox-info { padding: 0 12px; }
-    }
-    .gallery-lightbox-info { color: #ccc; font-size: var(--font-size-sm); font-family: var(--font-mono, monospace); text-align: center; max-width: 90vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .gallery-lightbox-close { position: absolute; top: var(--sp-4); right: var(--sp-4); background: rgba(255,255,255,0.1); border: none; color: #fff; width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; }
-    .gallery-lightbox-close:hover { background: rgba(255,255,255,0.2); }
+    /* Lightbox styles live in components.css — shared with conversation images. */
   </style>
 
-<div id="gallery-container" data-gallery-offset="${data.images.length}">
+<section class="theme-section">
+  <h3 class="theme-section-title">Image Library</h3>
+  <p class="theme-section-desc">Full-size images live in a decoupled library — point it at an external drive or network share to keep entity exports light (exports carry thumbnails only). Thumbnails always stay with the entity and survive a missing library. Generated: ${
+    escapeHtml(fmtBytes(data.generated.usageBytes))
+  } &middot; Uploads: ${escapeHtml(fmtBytes(data.uploads.usageBytes))}.</p>
+  ${
+    data.libraryReason === "kept"
+      ? ""
+      : data.libraryReason === "configured-not-kept"
+      ? `<p class="label-hint" role="status" style="color:var(--c-warning);">The configured library path would be discarded when this container is rebuilt, so it is not used. Full-size images are stored at ${
+        escapeHtml(data.libraryPath)
+      }.</p>`
+      : `<p class="label-hint" role="status" style="color:var(--c-warning);">The default library location would be discarded when this container is rebuilt. Full-size images are stored at ${
+        escapeHtml(data.libraryPath)
+      }.</p>`
+  }
+  <div class="llm-fields">
+    <div class="llm-field" style="flex:1;min-width:260px;">
+      <label for="image-library-path">Library path (blank = default)</label>
+      <input type="text" id="image-library-path" class="input-field llm-input" value="${
+    escapeHtml(data.libraryPathConfigured ?? "")
+  }" placeholder="default — <dataRoot>/image-library">
+    </div>
+    <div class="llm-field" style="min-width:150px;">
+      <label for="upload-purge-days">Auto-purge fullsize uploads after (days, 0 = off)</label>
+      <input type="number" id="upload-purge-days" class="input-field llm-input" min="0" value="0">
+    </div>
+    <div style="display:flex;gap:var(--sp-2);align-items:flex-end;flex-wrap:wrap;">
+      <button class="btn btn--primary btn--sm" onclick="Psycheros.saveImageLibrarySettings()">Save</button>
+      <button class="btn btn--ghost btn--sm" onclick="Psycheros.verifyImageLibrary(this)">Verify</button>
+      <button class="btn btn--danger btn--sm" id="purge-uploads-btn" onclick="Psycheros.purgeUploadFulls()">Purge Fullsize Uploads</button>
+    </div>
+  </div>
+  <div id="image-library-verify-result" class="settings-note" style="margin-top:var(--sp-2);"></div>
+</section>
+
+<div id="gallery-container">
   <div class="gallery-stats">
-    <span><strong>${data.total}</strong> images</span>
-    <span><strong>${sizeStr}</strong> total</span>
-    <span><strong>${data.generatedCount}</strong> generated</span>
-    <span><strong>${data.userCount}</strong> uploaded</span>
+    <span><strong>${all.length}</strong> images</span>
+    <span><strong>${escapeHtml(fmtBytes(totalUsage))}</strong> total</span>
+    <span><strong>${data.generated.count}</strong> generated</span>
+    <span><strong>${data.uploads.count}</strong> uploaded</span>
   </div>
   ${galleryContent}
 </div>`;
@@ -9269,6 +10015,9 @@ export function renderImageGenSlotSettings(
   const veniceSettings = g.settings.venice;
   const nanogptSettings = g.settings.nanogpt;
   const gatewaySettings = g.settings.gateway;
+  const novelaiSettings = g.settings.novelai;
+  const sdwebuiSettings = g.settings.sdwebui;
+  const comfyuiSettings = g.settings.comfyui;
 
   return `<div class="settings-view">
   <div class="settings-header">
@@ -9342,7 +10091,15 @@ export function renderImageGenSlotSettings(
             <option value="gateway" ${
     g.provider === "gateway" ? "selected" : ""
   }>Self-Hosted Gateway</option>
-            <option value="comfyui" disabled>ComfyUI (coming soon)</option>
+            <option value="novelai" ${
+    g.provider === "novelai" ? "selected" : ""
+  }>NovelAI</option>
+            <option value="sdwebui" ${
+    g.provider === "sdwebui" ? "selected" : ""
+  }>SD-WebUI (A1111/Forge)</option>
+            <option value="comfyui" ${
+    g.provider === "comfyui" ? "selected" : ""
+  }>ComfyUI</option>
             <option value="native" disabled>Native (coming soon)</option>
           </select>
         </div>
@@ -9495,10 +10252,94 @@ export function renderImageGenSlotSettings(
           <p class="settings-note">For gateways exposing an OpenAI-compatible image generation endpoint with bearer auth.</p>
         </div>
 
+        <div id="ig-novelai-section" style="${
+    g.provider === "novelai" ? "" : "display:none;"
+  }">
+          <h3 style="margin-top:var(--sp-4);font-size:var(--font-size-sm);color:var(--c-fg-muted);">NovelAI Settings</h3>
+          <div class="llm-field">
+            <label for="ig-novelai-key">API Key</label>
+            <input type="password" id="ig-novelai-key" class="input-field llm-input" value="${
+    escapeHtml(novelaiSettings?.apiKey || "")
+  }" placeholder="Persistent API token (pst-...) from novelai.net">
+          </div>
+          <div class="llm-field">
+            <label for="ig-novelai-model">Model</label>
+            <input type="text" id="ig-novelai-model" class="input-field llm-input" value="${
+    escapeHtml(novelaiSettings?.model || "")
+  }" placeholder="nai-diffusion-4-5-full (default)">
+          </div>
+          <div class="llm-field">
+            <label for="ig-novelai-baseurl">Base URL</label>
+            <input type="text" id="ig-novelai-baseurl" class="input-field llm-input" value="${
+    escapeHtml(novelaiSettings?.baseUrl || "")
+  }" placeholder="https://image.novelai.net (default)">
+          </div>
+          <p class="settings-note">Text-to-image only — image anchors are ignored. The generator's NSFW toggle picks NovelAI's undesired-content preset (safe uses the Heavy preset).</p>
+        </div>
+
+        <div id="ig-sdwebui-section" style="${
+    g.provider === "sdwebui" ? "" : "display:none;"
+  }">
+          <h3 style="margin-top:var(--sp-4);font-size:var(--font-size-sm);color:var(--c-fg-muted);">SD-WebUI Settings</h3>
+          <div class="llm-field">
+            <label for="ig-sdwebui-baseurl">Base URL</label>
+            <input type="text" id="ig-sdwebui-baseurl" class="input-field llm-input" value="${
+    escapeHtml(sdwebuiSettings?.baseUrl || "")
+  }" placeholder="http://127.0.0.1:7860">
+          </div>
+          <div class="llm-field">
+            <label for="ig-sdwebui-model">Checkpoint (optional)</label>
+            <input type="text" id="ig-sdwebui-model" class="input-field llm-input" value="${
+    escapeHtml(sdwebuiSettings?.model || "")
+  }" placeholder="Empty = the server's selected checkpoint">
+          </div>
+          <div class="llm-field">
+            <label for="ig-sdwebui-key">API Key (optional)</label>
+            <input type="password" id="ig-sdwebui-key" class="input-field llm-input" value="${
+    escapeHtml(sdwebuiSettings?.apiKey || "")
+  }" placeholder="Only when launched with --api-auth">
+          </div>
+          <p class="settings-note">For local AUTOMATIC1111 / Forge / reForge installs (launch with --api). Text-to-image only — image anchors are ignored.</p>
+        </div>
+
+        <div id="ig-comfyui-section" style="${
+    g.provider === "comfyui" ? "" : "display:none;"
+  }">
+          <h3 style="margin-top:var(--sp-4);font-size:var(--font-size-sm);color:var(--c-fg-muted);">ComfyUI Settings</h3>
+          <div class="llm-field">
+            <label for="ig-comfyui-baseurl">Base URL</label>
+            <input type="text" id="ig-comfyui-baseurl" class="input-field llm-input" value="${
+    escapeHtml(comfyuiSettings?.baseUrl || comfyuiSettings?.serverUrl || "")
+  }" placeholder="http://127.0.0.1:8188">
+          </div>
+          <div class="llm-field">
+            <label for="ig-comfyui-checkpoint">Checkpoint</label>
+            <input type="text" id="ig-comfyui-checkpoint" class="input-field llm-input" value="${
+    escapeHtml(comfyuiSettings?.checkpoint || "")
+  }" placeholder="Checkpoint filename exactly as ComfyUI lists it">
+          </div>
+          <div class="llm-field">
+            <label for="ig-comfyui-key">API Key (optional)</label>
+            <input type="password" id="ig-comfyui-key" class="input-field llm-input" value="${
+    escapeHtml(comfyuiSettings?.apiKey || "")
+  }" placeholder="Only if a proxy adds bearer auth">
+          </div>
+          <div class="llm-field">
+            <label for="ig-comfyui-workflow">Custom workflow JSON (optional)</label>
+            <textarea id="ig-comfyui-workflow" class="input-field llm-input" rows="6" style="font-family:var(--font-mono);font-size:0.75rem;" placeholder='Paste a ComfyUI "Save (API Format)" export to run your own pipeline instead of the built-in one. Put placeholders where the parts Psycheros controls go: {{prompt}}, {{negative_prompt}}, {{width}}, {{height}}, {{steps}}, {{seed}} (numeric ones in quotes). Include {{seed}} or every generation replays the same result.'>${
+    escapeHtml(comfyuiSettings?.workflow || "")
+  }</textarea>
+          </div>
+          <p class="settings-note">Without a custom workflow, a standard text-to-image workflow runs against the named checkpoint (built-in node types only). Text-to-image only either way.</p>
+        </div>
+
         <div class="llm-field" style="display:flex;gap:var(--sp-3);margin-top:var(--sp-4);">
           <button class="btn btn--primary" onclick="saveImageGenSlot('${
     escapeHtml(id)
   }', ${isNew})">Save</button>
+          <button class="btn" id="ig-test-btn" onclick="testImageGenConnection('${
+    escapeHtml(id)
+  }')">Test</button>
           ${
     !isNew
       ? `<button class="btn btn--danger" onclick="deleteImageGenSlot('${
@@ -9506,6 +10347,10 @@ export function renderImageGenSlotSettings(
       }')">Delete</button>`
       : ""
   }
+        </div>
+        <div id="ig-test-status" style="display:none;margin-top:var(--sp-3);">
+          <div id="ig-test-status-text" class="settings-note"></div>
+          <img id="ig-test-preview" alt="Test generation result" style="display:none;max-width:160px;margin-top:var(--sp-2);border-radius:6px;">
         </div>
       </div>
     </section>
@@ -9520,6 +10365,9 @@ function toggleImageGenProvider() {
   document.getElementById('ig-venice-section').style.display = provider === 'venice' ? '' : 'none';
   document.getElementById('ig-nanogpt-section').style.display = provider === 'nanogpt' ? '' : 'none';
   document.getElementById('ig-gateway-section').style.display = provider === 'gateway' ? '' : 'none';
+  document.getElementById('ig-novelai-section').style.display = provider === 'novelai' ? '' : 'none';
+  document.getElementById('ig-sdwebui-section').style.display = provider === 'sdwebui' ? '' : 'none';
+  document.getElementById('ig-comfyui-section').style.display = provider === 'comfyui' ? '' : 'none';
 }
 
 async function saveImageGenSlot(id, isNew) {
@@ -9569,6 +10417,28 @@ async function saveImageGenSlot(id, isNew) {
       modelPath: document.getElementById('ig-gateway-path').value || undefined,
       model: document.getElementById('ig-gateway-model').value || undefined,
       acceptsNegativePrompt: document.getElementById('ig-gateway-negprompt').checked,
+    };
+  }
+  if (provider === 'novelai') {
+    generator.settings.novelai = {
+      apiKey: document.getElementById('ig-novelai-key').value,
+      model: document.getElementById('ig-novelai-model').value,
+      baseUrl: document.getElementById('ig-novelai-baseurl').value || undefined,
+    };
+  }
+  if (provider === 'sdwebui') {
+    generator.settings.sdwebui = {
+      baseUrl: document.getElementById('ig-sdwebui-baseurl').value,
+      model: document.getElementById('ig-sdwebui-model').value || undefined,
+      apiKey: document.getElementById('ig-sdwebui-key').value || undefined,
+    };
+  }
+  if (provider === 'comfyui') {
+    generator.settings.comfyui = {
+      baseUrl: document.getElementById('ig-comfyui-baseurl').value,
+      checkpoint: document.getElementById('ig-comfyui-checkpoint').value,
+      workflow: document.getElementById('ig-comfyui-workflow').value.trim() || undefined,
+      apiKey: document.getElementById('ig-comfyui-key').value || undefined,
     };
   }
 
@@ -9720,15 +10590,16 @@ export function renderDiscordHub(data: DiscordHubData): string {
 </div>
 
 <script>
-// Channel picker: loads servers/channels from the gateway API
-let _discordPickerAbort = null;
-
+// Channel picker: loads servers/channels from the gateway API.
+// The abort controller is a window property, not a top-level let: this script
+// runs again on every render of the hub (a second let of the same name
+// throws), and a load under way must stay abortable across renders.
 async function loadDiscordChannelPicker() {
   const picker = document.getElementById('discord-channel-picker');
   if (!picker) return;
 
-  if (_discordPickerAbort) _discordPickerAbort.abort();
-  _discordPickerAbort = new AbortController();
+  if (window._discordPickerAbort) window._discordPickerAbort.abort();
+  window._discordPickerAbort = new AbortController();
 
   const existingConfig = JSON.parse(picker.dataset.config || '[]');
   const configuredChannels = new Map();
@@ -9745,7 +10616,7 @@ async function loadDiscordChannelPicker() {
       }
     }, 10000);
 
-    const resp = await fetch('/api/discord/status', { signal: _discordPickerAbort.signal });
+    const resp = await fetch('/api/discord/status', { signal: window._discordPickerAbort.signal });
     clearTimeout(loadingTimeout);
     const data = await resp.json();
 
@@ -9963,6 +10834,7 @@ export function renderDiscordChannelView(
       ? "discord-msg-user"
       : "discord-msg-entity";
     const timeStr = new Date(msg.createdAt).toLocaleTimeString([], {
+      timeZone: getDisplayTZ(),
       hour: "numeric",
       minute: "2-digit",
       hour12: true,
@@ -10095,20 +10967,6 @@ function clearDiscordContext(convId) {
 // Voice Settings Template
 // =============================================================================
 
-const TTS_PROVIDERS: { value: VoiceTTSProvider; label: string }[] = [
-  { value: "minimax", label: "Minimax" },
-  { value: "elevenlabs", label: "ElevenLabs" },
-  { value: "openai", label: "OpenAI" },
-  { value: "custom", label: "Custom (OpenAI-compatible)" },
-];
-
-const STT_PROVIDERS: { value: VoiceSTTProvider; label: string }[] = [
-  { value: "browser", label: "Browser-native (Web Speech API)" },
-  { value: "deepgram", label: "Deepgram" },
-  { value: "openai", label: "OpenAI" },
-  { value: "custom", label: "Custom (OpenAI-compatible)" },
-];
-
 /**
  * Convert a stored PTT key binding into a human-readable label.
  * "Space" → "Space", "KeyV" → "V", "Mouse3" → "Mouse Back",
@@ -10142,52 +11000,75 @@ function formatPTTKey(key: string): string {
   return mediaLabels[key] ?? key;
 }
 
-/**
- * Render the voice profile hub (card grid of profiles + master toggle).
- */
-export function renderVoiceProfileHub(settings: VoiceSettings): string {
-  const count = settings.profiles.length;
-  const plural = count !== 1 ? "s" : "";
+// =============================================================================
+// Audio Settings — Profiles / Calls / Clips
+// =============================================================================
 
-  const profileCards = settings.profiles.map((p) => {
-    const isActive = p.id === settings.activeProfileId;
-    const ttsLabel = TTS_PROVIDERS.find((t) =>
-      t.value === p.providerSettings.tts.provider
-    )?.label || p.providerSettings.tts.provider;
-    const sttLabel = STT_PROVIDERS.find((s) =>
-      s.value === p.providerSettings.stt.provider
-    )?.label || p.providerSettings.stt.provider;
-    return `
-    <a class="settings-hub-card ${isActive ? "settings-hub-card--active" : ""}"
-       hx-get="/fragments/settings/voice/${escapeHtml(p.id)}"
-       hx-target="#chat"
-       hx-swap="innerHTML">
-      <div class="settings-hub-card-icon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-          <line x1="12" y1="19" x2="12" y2="23"/>
-          <line x1="8" y1="23" x2="16" y2="23"/>
-        </svg>
-      </div>
-      <div class="settings-hub-card-body">
-        <span class="settings-hub-card-title">${escapeHtml(p.name)}</span>
-        <span class="settings-hub-card-desc">
-          TTS: ${escapeHtml(ttsLabel)} &bull; STT: ${escapeHtml(sttLabel)}
-          ${isActive ? ' <span class="badge badge--active">Active</span>' : ""}
-        </span>
-      </div>
-      <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <polyline points="9 18 15 12 9 6"/>
-      </svg>
-    </a>`;
-  }).join("");
+export type AudioSettingsTab = "profiles" | "calls" | "clips";
 
-  const addCard = `
-    <button class="settings-hub-card settings-hub-card-add"
-      hx-get="/fragments/settings/voice/new"
-      hx-target="#chat"
-      hx-swap="innerHTML">
+const AUDIO_TABS: Array<{ id: AudioSettingsTab; label: string }> = [
+  { id: "profiles", label: "Profiles" },
+  { id: "calls", label: "Calls" },
+  { id: "clips", label: "Clips" },
+];
+
+/** What the Audio page needs: the (masked) settings, the tab to show, and
+ * what only the Clips tab reads. */
+export interface AudioSettingsPageView {
+  settings: VoiceSettings;
+  tab: AudioSettingsTab;
+  captioners: Array<{ id: string; name: string }>;
+  clips: {
+    audio: AudioSettings;
+    usage: { clips: number; uploads: number; bytes: number };
+    mainModelTakesAudio: boolean;
+    mainModelName: string;
+    /** The audio_clip tool's own switch, as Settings > Tools holds it. */
+    clipTool: boolean;
+  };
+}
+
+const KEY_EYE_SVG =
+  `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+
+function renderAudioTabs(active: AudioSettingsTab): string {
+  return `<div class="settings-tabs">
+    ${
+    AUDIO_TABS.map((tab) =>
+      `<button class="settings-tab${
+        tab.id === active ? " active" : ""
+      }" hx-get="/fragments/settings/voice/${tab.id}" hx-target="#settings-content" hx-swap="innerHTML" id="audiotab-${tab.id}">${tab.label}</button>`
+    ).join("")
+  }
+  </div>`;
+}
+
+/** The tab bar's active state, swapped in place when a tab loads. */
+function renderAudioTabActiveState(active: AudioSettingsTab): string {
+  return AUDIO_TABS.map((tab) =>
+    `<button class="settings-tab${
+      tab.id === active ? " active" : ""
+    }" hx-get="/fragments/settings/voice/${tab.id}" hx-target="#settings-content" hx-swap="innerHTML" hx-swap-oob="true" id="audiotab-${tab.id}">${tab.label}</button>`
+  ).join("");
+}
+
+/** One line on a listening card and in the dropdowns: the service, what it
+ * returns, where it works, and whether it is set up. */
+function listeningAbility(profile: SttProfile): string {
+  const info = LISTENING_PROVIDERS[profile.provider];
+  const where = info.calls
+    ? (listeningHearsClips(profile) ? "calls and clips" : "calls only")
+    : "clips only";
+  // A service named after its provider does not say it twice.
+  const service = profile.name === info.label ? "" : `${info.label} · `;
+  return `${service}${
+    listeningWordsOnly(profile) ? "words only" : "words and how it sounded"
+  } · ${where}${listeningConfigured(profile) ? "" : " · not set up yet"}`;
+}
+
+function audioAddCard(href: string, title: string, desc: string): string {
+  return `
+    <button class="settings-hub-card settings-hub-card-add" hx-get="${href}" hx-target="#chat" hx-swap="innerHTML">
       <div class="settings-hub-card-icon">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <line x1="12" y1="5" x2="12" y2="19"/>
@@ -10195,120 +11076,122 @@ export function renderVoiceProfileHub(settings: VoiceSettings): string {
         </svg>
       </div>
       <div class="settings-hub-card-body">
-        <span class="settings-hub-card-title">Add Profile</span>
-        <span class="settings-hub-card-desc">Configure a new voice profile</span>
+        <span class="settings-hub-card-title">${escapeHtml(title)}</span>
+        <span class="settings-hub-card-desc">${escapeHtml(desc)}</span>
       </div>
     </button>`;
-
-  return `<div class="settings-view">
-  <div class="settings-header">
-    <div class="settings-header-row">
-      ${renderSettingsBackButton()}
-      <div>
-        <h1 class="settings-title">Audio</h1>
-        <p class="settings-desc">Voice chat profiles &mdash; ${count} profile${plural}</p>
-      </div>
-    </div>
-  </div>
-  <div class="settings-content" id="settings-content">
-    <div style="margin-bottom: var(--sp-3);">
-      <label class="toggle-label">
-        <input type="checkbox" id="voice-enabled" role="switch" aria-label="Enable voice chat" ${
-    settings.enabled ? "checked" : ""
-  } onchange="toggleVoiceEnabled()">
-        <span class="toggle-slider"></span>
-        <span class="toggle-text">Enable voice chat</span>
-      </label>
-      <span id="voice-status-msg" style="margin-left: var(--sp-2); font-size: var(--font-size-xs);"></span>
-    </div>
-    <div class="settings-hub-grid">
-      ${profileCards}
-      ${addCard}
-    </div>
-    <div class="settings-section" style="margin-top: var(--sp-5); padding: var(--sp-4); border: 1px solid var(--c-border); border-radius: 8px;">
-      <div style="margin-bottom: var(--sp-2);">
-        <strong style="font-size: var(--font-size-sm);">Hold to Talk</strong>
-        <p style="font-size: var(--font-size-xs); color: var(--c-fg-muted); margin: var(--sp-1) 0 0;">
-          Configure keys for hold-to-talk. Toggle on/off from the voice overlay.
-        </p>
-      </div>
-      <div id="ptt-keybindings">
-        <span style="font-size: var(--font-size-xs); color: var(--c-fg-muted); display: block; margin-bottom: var(--sp-1);">Key bindings</span>
-        <div id="ptt-keys-list" style="display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center;">
-          ${
-    (settings.pttKeys ?? ["Space"]).map((key, i) =>
-      `<span class="ptt-key-chip" data-index="${i}">
-              <span>${escapeHtml(formatPTTKey(key))}</span>
-              <button type="button" onclick="removePTTKeyBinding(${i})" style="background: none; border: none; color: var(--c-fg-subtle); cursor: pointer; padding: 0 0 0 4px; font-size: var(--font-size-xs);">&times;</button>
-            </span>`
-    ).join("")
-  }
-          <button type="button" class="btn btn--ghost btn--sm" id="ptt-add-key-btn" onclick="capturePTTKey()" style="font-size: var(--font-size-xs);">+ Add binding</button>
-        </div>
-        <div id="ptt-capture-hint" style="display: none; margin-top: var(--sp-2); font-size: var(--font-size-xs); color: var(--c-accent);">
-          Press any key or mouse button...
-          <button type="button" class="btn btn--ghost btn--sm" onclick="cancelPTTKeyCapture()" style="margin-left: var(--sp-2);">Cancel</button>
-        </div>
-      </div>
-    </div>
-    ${/* Debug section: sits below Hold to Talk; secondary utility. */ ""}
-    <div class="settings-section" style="margin-top: var(--sp-5); padding: var(--sp-4); border: 1px solid var(--c-border); border-radius: 8px;">
-      <div style="margin-bottom: var(--sp-2);">
-        <strong style="font-size: var(--font-size-sm);">Debug</strong>
-        <p style="font-size: var(--font-size-xs); color: var(--c-fg-muted); margin: var(--sp-1) 0 0;">
-          Diagnostic tools for voice chat. Enable the panel to capture the full pipeline (mic permission, WebSocket events, state transitions, TTS frame arrival, audio setup) &mdash; useful when asking for support or debugging audio glitches.
-        </p>
-      </div>
-      <div style="margin-bottom: var(--sp-2);">
-        <label style="display: flex; align-items: center; gap: var(--sp-2); cursor: pointer;">
-          <input type="checkbox" id="voice-chat-debug" ${
-    settings.voiceChatDebug ? "checked" : ""
-  } onchange="toggleVoiceChatDebug(this.checked)">
-          <span>Enable voice chat debug panel</span>
-        </label>
-      </div>
-      <div id="voice-chat-debug-panel" style="${
-    settings.voiceChatDebug ? "" : "display: none;"
-  }">
-        <textarea id="voice-chat-debug-log" readonly rows="8" class="input-field" style="font-family: monospace; font-size: 11px; white-space: pre; resize: vertical; width: 100%; box-sizing: border-box;" placeholder="Click 'Run test' to capture diagnostic info, or start a voice call — events will appear here."></textarea>
-        <div style="display: flex; gap: var(--sp-2); margin-top: var(--sp-2); flex-wrap: wrap;">
-          <button type="button" class="btn btn--ghost btn--sm" onclick="runVoiceChatTest()">Run test</button>
-          <button type="button" class="btn btn--ghost btn--sm" onclick="copyVoiceChatDebugLog(this)">Copy</button>
-          <button type="button" class="btn btn--ghost btn--sm" onclick="clearVoiceChatDebugLog()">Clear</button>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>`;
 }
 
-/**
- * Render the voice profile edit/create form.
- */
-export function renderVoiceProfileEdit(
-  profile: VoiceProfile | null,
-  isNew: boolean,
-  activeProfileId: string | null,
+/** A card that opens a profile's page. One in use by a call or by clips is
+ * marked with a badge. */
+function audioProfileCard(
+  href: string,
+  title: string,
+  desc: string,
+  badge: string | null,
+  duplicateCall: string,
 ): string {
-  const p = profile;
-  const id = p?.id || "";
-  const isActive = !isNew && id === activeProfileId;
-  const tts = p?.providerSettings.tts;
-  const stt = p?.providerSettings.stt;
+  return `
+    <a class="settings-hub-card${
+    badge ? " settings-hub-card--active" : ""
+  }" hx-get="${href}" hx-target="#chat" hx-swap="innerHTML">
+      <div class="settings-hub-card-body">
+        <span class="settings-hub-card-title">${escapeHtml(title)}</span>
+        <span class="settings-hub-card-desc">${escapeHtml(desc)}${
+    badge
+      ? ` <span class="badge badge--active">${escapeHtml(badge)}</span>`
+      : ""
+  }</span>
+      </div>
+      <div class="settings-hub-card-actions">
+        <button type="button" class="settings-hub-card-action settings-hub-card-action--icon" title="Duplicate" aria-label="Duplicate" onclick="event.stopPropagation(); event.preventDefault(); ${duplicateCall}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        </button>
+      </div>
+      <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="9 18 15 12 9 6"/>
+      </svg>
+    </a>`;
+}
+
+/** Profiles: the voices, and every service that turns sound into words. */
+function renderAudioProfilesTab(view: AudioSettingsPageView): string {
+  const { settings } = view;
+  const callVoiceId = callVoice(settings)?.id;
+  const callListeningId = callListening(settings)?.id;
+  const clipListenerId = view.clips.audio.listener.kind === "listening"
+    ? view.clips.audio.listener.id
+    : null;
+
+  const voices = settings.voices.map((v) =>
+    audioProfileCard(
+      `/fragments/settings/voice/${escapeHtml(v.id)}`,
+      v.name,
+      `${TTS_PROVIDERS[v.provider]}${
+        ttsConfigured(v) ? "" : " · not set up yet"
+      }`,
+      v.id === callVoiceId ? "Speaks in calls" : null,
+      `duplicateAudioProfile('voice', '${escapeHtml(v.id)}')`,
+    )
+  ).join("");
+
+  const listening = settings.listening.map((p) =>
+    audioProfileCard(
+      `/fragments/settings/voice/listening/${escapeHtml(p.id)}`,
+      p.name,
+      listeningAbility(p),
+      p.id === clipListenerId
+        ? "Listens to clips"
+        : p.id === callListeningId
+        ? "Hears calls"
+        : null,
+      `duplicateAudioProfile('listening', '${escapeHtml(p.id)}')`,
+    )
+  ).join("");
+
+  return `    <section class="theme-section">
+      <h3 class="theme-section-title">Voices</h3>
+      <p class="theme-section-desc">The entity's speaking voice. Each voice is one speech service, such as a text-to-speech (TTS) provider.</p>
+      <div class="settings-hub-grid">
+${voices}${
+    audioAddCard(
+      "/fragments/settings/voice/new",
+      "Add a voice",
+      "A speech service the entity speaks through",
+    )
+  }
+      </div>
+    </section>
+    <section class="theme-section">
+      <h3 class="theme-section-title">Listening</h3>
+      <p class="theme-section-desc">What turns sound into words — speech-to-text (STT) services and ones that also describe how a clip sounded. The browser's own speech recognition works in calls only; the other services can listen to audio clips, and some to calls too.</p>
+      <div class="settings-hub-grid">
+${listening}${
+    audioAddCard(
+      "/fragments/settings/voice/listening/new",
+      "Add a listening service",
+      "A service that turns sound into words",
+    )
+  }
+      </div>
+    </section>`;
+}
+
+/** A voice's page: its speech service, how it speaks, pronunciation. */
+export function renderVoiceEditPage(voice: TtsProfile | null): string {
+  const p = voice;
+  const id = p?.id ?? "";
+  const isNew = !p;
+  const tts = p ? { provider: p.provider, ...p.settings } : undefined;
 
   function ttsProviderOptions(): string {
-    return TTS_PROVIDERS.map((t) =>
-      `<option value="${t.value}" ${
-        tts?.provider === t.value ? "selected" : ""
-      }>${t.label}</option>`
-    ).join("");
-  }
-
-  function sttProviderOptions(): string {
-    return STT_PROVIDERS.map((s) =>
-      `<option value="${s.value}" ${
-        stt?.provider === s.value ? "selected" : ""
-      }>${s.label}</option>`
+    return (Object.keys(TTS_PROVIDERS) as VoiceTTSProvider[]).map((value) =>
+      `<option value="${value}"${tts?.provider === value ? " selected" : ""}>${
+        TTS_PROVIDERS[value]
+      }</option>`
     ).join("");
   }
 
@@ -10328,71 +11211,47 @@ export function renderVoiceProfileEdit(
     `).join("");
   }
 
-  function sttCorrectionRows(): string {
-    if (!p?.sttCorrections?.length) return "";
-    return p.sttCorrections.map((entry, idx) => `
-      <div class="pronunciation-row stt-correction-row" data-idx="${idx}">
-        <input type="text" class="input-field llm-input" value="${
-      escapeHtml(entry.misheard)
-    }" placeholder="Misheard (e.g. sih keh ros)">
-        <span style="color: var(--c-fg-muted);">&rarr;</span>
-        <input type="text" class="input-field llm-input" value="${
-      escapeHtml(entry.correct)
-    }" placeholder="Correct (e.g. Psycheros)">
-        <button class="btn btn--ghost btn--sm" onclick="removeSTTCorrectionEntry(${idx})" title="Remove">&times;</button>
-      </div>
-    `).join("");
-  }
-
   return `<div class="settings-view">
   <div class="settings-header">
     <div class="settings-header-row">
-      ${renderSettingsBackButton()}
+      ${renderSettingsBackButton("/fragments/settings/voice")}
       <div>
         <h1 class="settings-title">${
-    isNew ? "New Voice Profile" : escapeHtml(p!.name)
+    isNew ? "New voice" : escapeHtml(p?.name ?? "")
   }</h1>
         <p class="settings-desc">${
-    isNew ? "Configure a new voice profile" : "Edit voice profile settings"
+    isNew
+      ? "Set up the entity's speaking voice"
+      : "The entity's speaking voice in calls and clips"
   }</p>
       </div>
     </div>
   </div>
   <div class="settings-content" id="settings-content">
     <div class="llm-edit">
-      <input type="hidden" id="voice-profile-id" value="${escapeHtml(id)}">
+      <input type="hidden" id="voice-id" value="${escapeHtml(id)}">
 
-      <!-- Profile Identity -->
       <section class="theme-section">
-        <h3 class="theme-section-title">Profile</h3>
+        <h3 class="theme-section-title">Voice</h3>
         <div class="llm-fields">
           <div class="llm-field">
-            <label for="voice-profile-name">Name</label>
-            <input type="text" id="voice-profile-name" class="input-field llm-input" value="${
+            <label for="voice-name">Name</label>
+            <input type="text" id="voice-name" class="input-field llm-input" value="${
     p ? escapeHtml(p.name) : ""
   }" placeholder="e.g. Daily Driver">
           </div>
           <div class="llm-field">
-            <label for="voice-profile-desc">Description</label>
-            <input type="text" id="voice-profile-desc" class="input-field llm-input" value="${
+            <label for="voice-desc">Description</label>
+            <input type="text" id="voice-desc" class="input-field llm-input" value="${
     p ? escapeHtml(p.description) : ""
-  }" placeholder="Optional description">
-          </div>
-          <div class="llm-field">
-            <label class="toggle-label">
-              <input type="checkbox" id="voice-profile-enabled" role="switch" aria-label="Enable this profile" ${
-    p?.enabled !== false ? "checked" : ""
-  }>
-              <span class="toggle-slider"></span>
-              <span class="toggle-text">Enabled</span>
-            </label>
+  }" placeholder="Optional">
           </div>
         </div>
       </section>
 
       <!-- TTS Provider -->
       <section class="theme-section">
-        <h3 class="theme-section-title">TTS Provider</h3>
+        <h3 class="theme-section-title">Speech service</h3>
         <div class="llm-fields">
           <div class="llm-field">
             <label for="voice-tts-provider">Provider</label>
@@ -10514,6 +11373,15 @@ export function renderVoiceProfileEdit(
     tts?.provider === "openai" ? escapeHtml(tts.openai?.voice || "") : ""
   }" placeholder="alloy">
             </div>
+            <div class="llm-field">
+              <label for="tts-openai-pcm-rate">PCM Sample Rate (Hz)</label>
+              <input type="number" id="tts-openai-pcm-rate" class="input-field llm-input" min="8000" max="96000" step="100" value="${
+    tts?.provider === "openai" && tts.openai?.pcmSampleRate
+      ? String(tts.openai.pcmSampleRate)
+      : ""
+  }" placeholder="24000">
+              <span class="field-hint">Only relevant when Base URL points at a non-OpenAI server: the rate it emits for raw PCM audio, in Hz. Defaults to 24000 (OpenAI's PCM rate). Wrong values cause pitch/speed errors.</span>
+            </div>
           </div>
         </div>
 
@@ -10552,19 +11420,246 @@ export function renderVoiceProfileEdit(
     tts?.provider === "custom" ? escapeHtml(tts.custom?.voice || "") : ""
   }" placeholder="default">
             </div>
+            <div class="llm-field">
+              <label for="tts-custom-pcm-rate">PCM Sample Rate (Hz)</label>
+              <input type="number" id="tts-custom-pcm-rate" class="input-field llm-input" min="8000" max="96000" step="100" value="${
+    tts?.provider === "custom" && tts.custom?.pcmSampleRate
+      ? String(tts.custom.pcmSampleRate)
+      : ""
+  }" placeholder="24000">
+              <span class="field-hint">Sample rate the server emits for raw PCM audio, in Hz. Most servers use 24000 (the default). Only needed if the server streams a different rate AND omits a <code>rate=</code> hint in its response headers — wrong values cause pitch/speed errors. Ignored for WAV/MP3 responses (rate is read from the file).</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="theme-section">
+        <h3 class="theme-section-title">How it speaks</h3>
+        <div class="llm-fields">
+          <div class="llm-field">
+            <label for="voice-effect">Voice effects</label>
+            <select id="voice-effect" class="input-field llm-input">
+              <option value="none"${
+    p?.voiceEffect === "none" || !p?.voiceEffect ? " selected" : ""
+  }>None</option>
+              <option value="comms"${
+    p?.voiceEffect === "comms" ? " selected" : ""
+  }>Comms &mdash; sci-fi intercom</option>
+              <option value="robot"${
+    p?.voiceEffect === "robot" ? " selected" : ""
+  }>Robot &mdash; metallic</option>
+              <option value="telephone"${
+    p?.voiceEffect === "telephone" ? " selected" : ""
+  }>Telephone &mdash; retro lo-fi</option>
+              <option value="deep"${
+    p?.voiceEffect === "deep" ? " selected" : ""
+  }>Deep &mdash; commanding</option>
+              <option value="cavern"${
+    p?.voiceEffect === "cavern" ? " selected" : ""
+  }>Cavern &mdash; distant space</option>
+            </select>
+            <button type="button" class="btn btn--ghost btn--sm" onclick="testVoiceEffect()" style="margin-top: var(--sp-1);">Test Effect</button>
+            <span class="llm-field-hint">Adds character to TTS playback.</span>
+          </div>
+          <div class="llm-field">
+            <label class="toggle-label">
+              <input type="checkbox" id="voice-vocal-emotes" role="switch" ${
+    p?.ttsVocalEmotes ? "checked" : ""
+  }>
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Vocal emotes</span>
+            </label>
+            <span class="llm-field-hint">For TTS providers that perform bracket vocal emotes, short emotes like *laughs* convert to performed emote format; longer action emotes remain spoken.</span>
+          </div>
+          <div class="llm-field">
+            <label class="toggle-label">
+              <input type="checkbox" id="voice-pass-emojis" role="switch" ${
+    p?.ttsPassEmojis ? "checked" : ""
+  }>
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Pass emojis to TTS</span>
+            </label>
+            <span class="llm-field-hint">Emojis stripped from TTS by default, enable to allow emojis.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Keep-Alive -->
+      <section class="theme-section">
+        <h3 class="theme-section-title">TTS Keep-Alive</h3>
+        <p class="theme-section-desc">Prevents voice deletion on providers like Minimax (deletes unused voices after 7 days).</p>
+        <div class="llm-fields">
+          <div class="llm-field">
+            <label for="voice-keep-alive-days">Keep-alive interval (days, 0 = disabled)</label>
+            <input type="number" id="voice-keep-alive-days" class="input-field llm-input" value="${
+    p?.ttsKeepAliveDays || 0
+  }" min="0" max="30" step="1">
+          </div>
+          ${
+    p?.lastKeepAlive
+      ? `<div class="llm-field"><span style="font-size: var(--font-size-xs); color: var(--c-fg-muted);">Last keep-alive: ${
+        escapeHtml(p.lastKeepAlive)
+      }</span></div>`
+      : ""
+  }
+        </div>
+      </section>
+
+      <!-- Pronunciation -->
+      <section class="theme-section">
+        <h3 class="theme-section-title">Pronunciation (TTS)</h3>
+        <p class="theme-section-desc">Map written words to phonetic spellings so the TTS engine pronounces them correctly. Applied to LLM output before synthesis.</p>
+        <div id="pronunciation-list">
+          ${pronunciationRows()}
+        </div>
+        <button class="btn btn--ghost btn--sm" onclick="addPronunciationEntry()" style="margin-top: var(--sp-2);">+ Add Entry</button>
+      </section>
+
+      <div class="llm-actions">
+        <div class="llm-actions-left">
+          <button class="btn btn--primary" onclick="saveVoice()">Save voice</button>
+          <button class="btn btn--ghost" onclick="testTTSConnection()" id="test-tts-btn">Test voice</button>
+        </div>
+        <div class="llm-actions-right">
+          ${
+    isNew
+      ? ""
+      : `<button class="btn btn--ghost" onclick="deleteVoice('${
+        escapeHtml(id)
+      }')" id="delete-voice-btn">Delete</button>`
+  }
+          <button class="btn btn--ghost" onclick="htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' })">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+
+/** A listening service's page: the service and its key, the languages a
+ * call can switch between, and corrections to what it hears. */
+export function renderListeningEditPage(profile: SttProfile | null): string {
+  const p = profile;
+  const id = p?.id ?? "";
+  const isNew = !p;
+  const stt = p ? { provider: p.provider, ...p.settings } : undefined;
+
+  function sttProviderOptions(): string {
+    return (Object.keys(LISTENING_PROVIDERS) as VoiceSTTProvider[]).map((
+      value,
+    ) =>
+      `<option value="${value}"${stt?.provider === value ? " selected" : ""}>${
+        LISTENING_PROVIDERS[value].label
+      }${
+        LISTENING_PROVIDERS[value].wordsOnly
+          ? ""
+          : " — words and how it sounded"
+      }${LISTENING_PROVIDERS[value].calls ? "" : " — clips only"}</option>`
+    ).join("");
+  }
+
+  /** Inworld, Speechmatics, AssemblyAI and Gladia share one shape: a key
+   * and an optional language. */
+  function serviceBlock(
+    provider: "inworld" | "speechmatics" | "assemblyai" | "gladia",
+  ): string {
+    const label = LISTENING_PROVIDERS[provider].label;
+    return `
+        <div id="stt-fields-${provider}" class="voice-provider-fields" style="display: ${
+      stt?.provider === provider ? "block" : "none"
+    }">
+          <div class="llm-fields">
+            <div class="llm-field">
+              <label for="stt-${provider}-api-key">API Key</label>
+              <div class="llm-api-key-row">
+                <input type="password" id="stt-${provider}-api-key" class="input-field llm-input" value="${
+      stt?.provider === provider ? escapeHtml(stt[provider]?.apiKey || "") : ""
+    }" placeholder="${label} API key">
+                <button class="btn btn--ghost btn--sm llm-toggle-key" onclick="toggleVoiceFieldVisibility('stt-${provider}-api-key')" title="Show/hide key">${KEY_EYE_SVG}</button>
+              </div>
+            </div>
+            <div class="llm-field">
+              <label for="stt-${provider}-language">Language</label>
+              <input type="text" id="stt-${provider}-language" class="input-field llm-input" value="${
+      stt?.provider === provider
+        ? escapeHtml(stt[provider]?.language || "")
+        : ""
+    }" placeholder="Optional, e.g. en">
+            </div>
+          </div>
+        </div>`;
+  }
+
+  const moreServices =
+    (["inworld", "speechmatics", "assemblyai", "gladia"] as const)
+      .map(serviceBlock).join("");
+
+  function correctionRows(): string {
+    if (!p?.corrections?.length) return "";
+    return p.corrections.map((entry, idx) => `
+      <div class="pronunciation-row stt-correction-row" data-idx="${idx}">
+        <input type="text" class="input-field llm-input" value="${
+      escapeHtml(entry.misheard)
+    }" placeholder="Misheard (e.g. sih keh ros)">
+        <span style="color: var(--c-fg-muted);">&rarr;</span>
+        <input type="text" class="input-field llm-input" value="${
+      escapeHtml(entry.correct)
+    }" placeholder="Correct (e.g. Psycheros)">
+        <button class="btn btn--ghost btn--sm" onclick="removeSTTCorrectionEntry(${idx})" title="Remove">&times;</button>
+      </div>
+    `).join("");
+  }
+
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton("/fragments/settings/voice")}
+      <div>
+        <h1 class="settings-title">${
+    isNew ? "New listening service" : escapeHtml(p?.name ?? "")
+  }</h1>
+        <p class="settings-desc">What turns sound into words</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+    <div class="llm-edit">
+      <input type="hidden" id="listening-id" value="${escapeHtml(id)}">
+
+      <section class="theme-section">
+        <h3 class="theme-section-title">Listening service</h3>
+        <div class="llm-fields">
+          <div class="llm-field">
+            <label for="listening-name">Name</label>
+            <input type="text" id="listening-name" class="input-field llm-input" value="${
+    p ? escapeHtml(p.name) : ""
+  }" placeholder="e.g. Deepgram">
+          </div>
+          <div class="llm-field">
+            <label for="listening-desc">Description</label>
+            <input type="text" id="listening-desc" class="input-field llm-input" value="${
+    p ? escapeHtml(p.description) : ""
+  }" placeholder="Optional">
           </div>
         </div>
       </section>
 
       <!-- STT Provider -->
       <section class="theme-section">
-        <h3 class="theme-section-title">STT Provider</h3>
+        <h3 class="theme-section-title">Service</h3>
         <div class="llm-fields">
           <div class="llm-field">
             <label for="voice-stt-provider">Provider</label>
             <select id="voice-stt-provider" class="input-field llm-input" onchange="onVoiceSTTProviderChange()">
               ${sttProviderOptions()}
             </select>
+          </div>
+          <div class="llm-field">
+            <label for="voice-stt-languages">Conversation languages (optional)</label>
+            <input type="text" id="voice-stt-languages" class="input-field llm-input" value="${
+    escapeHtml((p?.languages ?? []).join(", "))
+  }" placeholder="e.g. en, vi">
+            <span class="field-hint">ISO codes, comma-separated; the first is the call's default. With two or more, the action drawer's Voice row switches languages mid-call. "auto" = let the provider detect per utterance (Whisper-family; Deepgram defaults to English).</span>
           </div>
         </div>
 
@@ -10688,12 +11783,134 @@ export function renderVoiceProfileEdit(
             </div>
           </div>
         </div>
+        <div id="stt-fields-gemini" class="voice-provider-fields" style="display: ${
+    stt?.provider === "gemini" ? "block" : "none"
+  }">
+          <div class="llm-fields">
+            <div class="llm-field">
+              <label for="stt-gemini-api-key">API Key</label>
+              <div class="llm-api-key-row">
+                <input type="password" id="stt-gemini-api-key" class="input-field llm-input" value="${
+    stt?.provider === "gemini" ? escapeHtml(stt.gemini?.apiKey || "") : ""
+  }" placeholder="Google AI Studio API key">
+                <button class="btn btn--ghost btn--sm llm-toggle-key" onclick="toggleVoiceFieldVisibility('stt-gemini-api-key')" title="Show/hide key">${KEY_EYE_SVG}</button>
+              </div>
+            </div>
+            <div class="llm-field">
+              <label for="stt-gemini-model">Model</label>
+              <input type="text" id="stt-gemini-model" class="input-field llm-input" value="${
+    stt?.provider === "gemini"
+      ? escapeHtml(stt.gemini?.model || "gemini-2.5-flash")
+      : "gemini-2.5-flash"
+  }" placeholder="gemini-2.5-flash">
+            </div>
+          </div>
+        </div>
+${moreServices}
       </section>
 
-      <!-- Voice Behavior -->
+      <!-- STT Corrections -->
       <section class="theme-section">
-        <h3 class="theme-section-title">Behavior</h3>
-        <div class="llm-fields">
+        <h3 class="theme-section-title">Corrections</h3>
+        <p class="theme-section-desc">Fix what this service consistently mishears before the entity reads it &mdash; e.g. map "sih keh ros" &rarr; "Psycheros".</p>
+        <div id="stt-corrections-list">
+          ${correctionRows()}
+        </div>
+        <button class="btn btn--ghost btn--sm" onclick="addSTTCorrectionEntry()" style="margin-top: var(--sp-2);">+ Add Entry</button>
+      </section>
+
+      <div class="llm-actions">
+        <div class="llm-actions-left">
+          <button class="btn btn--primary" onclick="saveListening()">Save</button>
+          <button class="btn btn--ghost" onclick="testListening()" id="test-listening-btn">Test</button>
+          <span class="llm-field-hint" id="test-listening-status" role="status"></span>
+        </div>
+        <div class="llm-actions-right">
+          ${
+    isNew
+      ? ""
+      : `<button class="btn btn--ghost" onclick="deleteListening('${
+        escapeHtml(id)
+      }')" id="delete-listening-btn">Delete</button>`
+  }
+          <button class="btn btn--ghost" onclick="htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' })">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+
+/** Calls: whether calls are on, what a call speaks and hears with, and how
+ * a call behaves. */
+function renderAudioCallsTab(view: AudioSettingsPageView): string {
+  const { settings } = view;
+  const captioners = view.captioners;
+  const p = settings.calls;
+  const voice = callVoice(settings);
+  const hearing = callListening(settings);
+  const callAble = settings.listening.filter(listeningCanCall);
+
+  const voiceOptions = settings.voices.map((v) =>
+    `<option value="${escapeHtml(v.id)}"${
+      v.id === voice?.id ? " selected" : ""
+    }>${escapeHtml(v.name)} — ${TTS_PROVIDERS[v.provider]}${
+      ttsConfigured(v) ? "" : " (not set up yet)"
+    }</option>`
+  ).join("");
+  const listeningOptions = callAble.map((l) =>
+    `<option value="${escapeHtml(l.id)}"${
+      l.id === hearing?.id ? " selected" : ""
+    }>${escapeHtml(l.name)} — ${escapeHtml(listeningAbility(l))}</option>`
+  ).join("");
+
+  return `    <section class="theme-section">
+      <h3 class="theme-section-title">Voice calls</h3>
+      <div style="margin-bottom: var(--sp-3);">
+        <label class="toggle-label">
+          <input type="checkbox" id="voice-enabled" role="switch" aria-label="Enable voice calls" ${
+    settings.enabled ? "checked" : ""
+  } onchange="toggleVoiceEnabled()">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Enable voice calls</span>
+        </label>
+        <span id="voice-status-msg" style="margin-left: var(--sp-2); font-size: var(--font-size-xs);"></span>
+      </div>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label for="call-voice">Speaks with</label>
+          <select id="call-voice" class="input-field settings-input" aria-label="Speaks with" onchange="setCallVoice(this.value)" ${
+    settings.voices.length ? "" : " disabled"
+  }>${
+    voiceOptions || `<option value="" disabled selected>No voice yet</option>`
+  }</select>
+          ${
+    settings.voices.length
+      ? ""
+      : `<span class="llm-field-hint">No voice yet. <a class="settings-inline-link" hx-get="/fragments/settings/voice/new" hx-target="#chat" hx-swap="innerHTML">Add a voice</a></span>`
+  }
+        </div>
+        <div class="llm-field">
+          <label for="call-listening">Hears with</label>
+          <select id="call-listening" class="input-field settings-input" aria-label="Hears with" onchange="setCallListening(this.value)" ${
+    callAble.length ? "" : " disabled"
+  }>${
+    listeningOptions ||
+    `<option value="" disabled selected>No listening service yet</option>`
+  }</select>
+          ${
+    callAble.length
+      ? ""
+      : `<span class="llm-field-hint">Nothing can hear a call yet. <a class="settings-inline-link" hx-get="/fragments/settings/voice/listening/new" hx-target="#chat" hx-swap="innerHTML">Add a listening service</a></span>`
+  }
+        </div>
+      </div>
+      <p class="theme-section-desc">A call uses these from its next start. The entity's audio clips are spoken in the call's voice.</p>
+    </section>
+
+    <details class="theme-section">
+      <summary>Advanced call settings</summary>
+      <div class="llm-fields">
           <div class="llm-field">
             <label for="voice-context-window">Context Window (tokens)</label>
             <input type="number" id="voice-context-window" class="input-field llm-input" value="${
@@ -10724,11 +11941,12 @@ export function renderVoiceProfileEdit(
             <span class="llm-field-hint">Browser STT fires a final result at every natural pause &mdash; this batches consecutive phrases into one utterance. Higher = longer sentences before sending; lower = faster but more fragmented.</span>
           </div>
           <div class="llm-field">
-            <label style="display: flex; align-items: center; gap: var(--sp-2); cursor: pointer;">
-              <input type="checkbox" id="voice-stt-debug" ${
+            <label class="toggle-label">
+              <input type="checkbox" id="voice-stt-debug" role="switch" ${
     p?.sttDebug ? "checked" : ""
   }>
-              <span>Show STT debug toasts</span>
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Show STT debug toasts</span>
             </label>
             <span class="llm-field-hint">Surfaces SpeechRecognition events during a call (listening started, speech detected, interim and final transcripts). STT error toasts always show.</span>
           </div>
@@ -10740,38 +11958,14 @@ export function renderVoiceProfileEdit(
             <span class="llm-field-hint">0 = never auto-end. Flux-hosted calls always run with no idle timeout — quiet is when his spontaneous speech happens.</span>
           </div>
           <div class="llm-field">
-            <label style="display: flex; align-items: center; gap: var(--sp-2); cursor: pointer;">
-              <input type="checkbox" id="voice-disable-reasoning" ${
+            <label class="toggle-label">
+              <input type="checkbox" id="voice-disable-reasoning" role="switch" ${
     p?.disableReasoning !== false ? "checked" : ""
   }>
-              <span>Disable LLM reasoning/thinking</span>
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Disable LLM reasoning/thinking</span>
             </label>
             <span class="llm-field-hint">Faster responses. Default on.</span>
-          </div>
-          <div class="llm-field">
-            <label for="voice-effect">Voice effects</label>
-            <select id="voice-effect" class="input-field llm-input">
-              <option value="none" ${
-    p?.voiceEffect === "none" || !p?.voiceEffect ? "selected" : ""
-  }>None</option>
-              <option value="comms" ${
-    p?.voiceEffect === "comms" ? "selected" : ""
-  }>Comms &mdash; sci-fi intercom</option>
-              <option value="robot" ${
-    p?.voiceEffect === "robot" ? "selected" : ""
-  }>Robot &mdash; metallic</option>
-              <option value="telephone" ${
-    p?.voiceEffect === "telephone" ? "selected" : ""
-  }>Telephone &mdash; retro lo-fi</option>
-              <option value="deep" ${
-    p?.voiceEffect === "deep" ? "selected" : ""
-  }>Deep &mdash; commanding</option>
-              <option value="cavern" ${
-    p?.voiceEffect === "cavern" ? "selected" : ""
-  }>Cavern &mdash; distant space</option>
-            </select>
-            <button type="button" class="btn btn--ghost btn--sm" onclick="testVoiceEffect()" style="margin-top: var(--sp-1);">Test Effect</button>
-            <span class="llm-field-hint">Adds character to TTS playback.</span>
           </div>
           <div class="llm-field">
             <label for="voice-custom-instructions">Custom Instructions</label>
@@ -10779,75 +11973,270 @@ export function renderVoiceProfileEdit(
     p ? escapeHtml(p.customInstructions) : ""
   }</textarea>
           </div>
-        </div>
-      </section>
-
-      <!-- Keep-Alive -->
-      <section class="theme-section">
-        <h3 class="theme-section-title">TTS Keep-Alive</h3>
-        <p class="theme-section-desc">Prevents voice deletion on providers like Minimax (deletes unused voices after 7 days).</p>
-        <div class="llm-fields">
-          <div class="llm-field">
-            <label for="voice-keep-alive-days">Keep-alive interval (days, 0 = disabled)</label>
-            <input type="number" id="voice-keep-alive-days" class="input-field llm-input" value="${
-    p?.ttsKeepAliveDays || 0
-  }" min="0" max="30" step="1">
-          </div>
-          ${
-    p?.lastKeepAlive
-      ? `<div class="llm-field"><span style="font-size: var(--font-size-xs); color: var(--c-fg-muted);">Last keep-alive: ${
-        escapeHtml(p.lastKeepAlive)
-      }</span></div>`
-      : ""
-  }
-        </div>
-      </section>
-
-      <!-- Pronunciation -->
-      <section class="theme-section">
-        <h3 class="theme-section-title">Pronunciation (TTS)</h3>
-        <p class="theme-section-desc">Map written words to phonetic spellings so the TTS engine pronounces them correctly. Applied to LLM output before synthesis.</p>
-        <div id="pronunciation-list">
-          ${pronunciationRows()}
-        </div>
-        <button class="btn btn--ghost btn--sm" onclick="addPronunciationEntry()" style="margin-top: var(--sp-2);">+ Add Entry</button>
-      </section>
-
-      <!-- STT Corrections -->
-      <section class="theme-section">
-        <h3 class="theme-section-title">STT Corrections</h3>
-        <p class="theme-section-desc">Fix consistent misrecognitions before the LLM sees them. Useful for proper nouns &mdash; e.g. map "sih keh ros" &rarr; "Psycheros" so Whisper/Deepgram mistakes get corrected automatically.</p>
-        <div id="stt-corrections-list">
-          ${sttCorrectionRows()}
-        </div>
-        <button class="btn btn--ghost btn--sm" onclick="addSTTCorrectionEntry()" style="margin-top: var(--sp-2);">+ Add Entry</button>
-      </section>
-
-      <!-- Action Bar -->
+      </div>
       <div class="llm-actions">
         <div class="llm-actions-left">
-          <button class="btn btn--primary" onclick="saveVoiceProfile(event)">Save Profile</button>
-          <button class="btn btn--ghost" onclick="testTTSConnection()" id="test-tts-btn">Test TTS</button>
-          ${
-    !isNew && !isActive
-      ? `<button class="btn btn--ghost" onclick="setActiveVoiceProfile('${
-        escapeHtml(id)
-      }')">Set as Active</button>`
-      : ""
-  }
-        </div>
-        <div class="llm-actions-right">
-          ${
-    !isNew
-      ? `<button class="btn btn--ghost" onclick="deleteVoiceProfile('${
-        escapeHtml(id)
-      }')" id="delete-voice-profile-btn">Delete Profile</button>`
-      : ""
-  }
-          <button class="btn btn--ghost" onclick="htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' })">Cancel</button>
+          <button class="btn btn--primary" onclick="saveCallAdvanced()">Save call settings</button>
+          <span class="llm-field-hint" id="call-advanced-status" role="status"></span>
         </div>
       </div>
+    </details>
+
+    <section class="theme-section">
+      <h3 class="theme-section-title">Hold to Talk</h3>
+        <p class="theme-section-desc">
+          Configure keys for hold-to-talk. Toggle on/off from the voice overlay.
+        </p>
+      <div id="ptt-keybindings">
+        <span style="font-size: var(--font-size-xs); color: var(--c-fg-muted); display: block; margin-bottom: var(--sp-1);">Key bindings</span>
+        <div id="ptt-keys-list" style="display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center;">
+          ${
+    (settings.pttKeys ?? ["Space"]).map((key, i) =>
+      `<span class="ptt-key-chip" data-index="${i}">
+              <span>${escapeHtml(formatPTTKey(key))}</span>
+              <button type="button" onclick="removePTTKeyBinding(${i})" style="background: none; border: none; color: var(--c-fg-subtle); cursor: pointer; padding: 0 0 0 4px; font-size: var(--font-size-xs);">&times;</button>
+            </span>`
+    ).join("")
+  }
+          <button type="button" class="btn btn--ghost btn--sm" id="ptt-add-key-btn" onclick="capturePTTKey()" style="font-size: var(--font-size-xs);">+ Add binding</button>
+        </div>
+        <div id="ptt-capture-hint" style="display: none; margin-top: var(--sp-2); font-size: var(--font-size-xs); color: var(--c-accent);">
+          Press any key or mouse button...
+          <button type="button" class="btn btn--ghost btn--sm" onclick="cancelPTTKeyCapture()" style="margin-left: var(--sp-2);">Cancel</button>
+        </div>
+      </div>
+    </section>
+    <section class="theme-section">
+      <h3 class="theme-section-title">Live camera frames</h3>
+        <p class="theme-section-desc">
+          Adds a per-call camera button to the voice call UI. While on, a single camera frame is sent with each voice call user message sent; frames are not saved in the database.
+        </p>
+      <label class="toggle-label">
+              <input type="checkbox" id="voice-camera-frames" role="switch" ${
+    settings.cameraFramesEnabled ? "checked" : ""
+  } onchange="toggleVoiceCameraFrames(this.checked)">
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Enable camera frames in voice calls</span>
+            </label>
+      ${
+    captioners.length > 0
+      ? `
+      <div style="margin-top: var(--sp-3);">
+        <label for="voice-camera-captioner" style="font-size: var(--font-size-xs); color: var(--c-fg-muted); display: block; margin-bottom: var(--sp-1);">
+          Captioner for camera frames
+        </label>
+        <select id="voice-camera-captioner" class="input-field" style="max-width: 320px;" onchange="setCameraFramesCaptioner(this.value)">
+          <option value=""${
+        !settings.cameraFramesCaptionerId ? " selected" : ""
+      }>Same as the active captioner</option>
+          ${
+        captioners.map((c) =>
+          `<option value="${escapeHtml(c.id)}"${
+            settings.cameraFramesCaptionerId === c.id ? " selected" : ""
+          }>${escapeHtml(c.name)}</option>`
+        ).join("")
+      }
+        </select>
+        <p style="font-size: var(--font-size-xs); color: var(--c-fg-muted); margin: var(--sp-1) 0 0;">
+          Used when the LLM profile isn't multimodal — pick a cheaper or faster captioner just for calls.
+        </p>
+      </div>`
+      : ""
+  }
+    </section>
+    <details class="theme-section">
+      <summary>Debug</summary>
+        <p class="theme-section-desc">
+          Diagnostic tools for voice chat. Enable the panel to capture the full pipeline (mic permission, WebSocket events, state transitions, TTS frame arrival, audio setup) &mdash; useful when asking for support or debugging audio glitches.
+        </p>
+      <div style="margin-bottom: var(--sp-2);">
+        <label class="toggle-label">
+              <input type="checkbox" id="voice-chat-debug" role="switch" ${
+    settings.voiceChatDebug ? "checked" : ""
+  } onchange="toggleVoiceChatDebug(this.checked)">
+              <span class="toggle-slider"></span>
+              <span class="toggle-text">Enable voice chat debug panel</span>
+            </label>
+      </div>
+      <div id="voice-chat-debug-panel" style="${
+    settings.voiceChatDebug ? "" : "display: none;"
+  }">
+        <textarea id="voice-chat-debug-log" readonly rows="8" class="input-field" style="font-family: monospace; font-size: 11px; white-space: pre; resize: vertical; width: 100%; box-sizing: border-box;" placeholder="Click 'Run test' to capture diagnostic info, or start a voice call — events will appear here."></textarea>
+        <div style="display: flex; gap: var(--sp-2); margin-top: var(--sp-2); flex-wrap: wrap;">
+          <button type="button" class="btn btn--ghost btn--sm" onclick="runVoiceChatTest()">Run test</button>
+          <button type="button" class="btn btn--ghost btn--sm" onclick="copyVoiceChatDebugLog(this)">Copy</button>
+          <button type="button" class="btn btn--ghost btn--sm" onclick="clearVoiceChatDebugLog()">Clear</button>
+        </div>
+      </div>
+    </details>`;
+}
+
+/** Clips: whether the chat bar offers the microphone, what listens to voice
+ * clips and audio files, and how long the recordings are kept. */
+function renderAudioClipsTab(view: AudioSettingsPageView): string {
+  const { settings, clips } = view;
+  const listeners = settings.listening.filter(listeningHearsClips);
+  const chosen = clips.audio.listener.kind === "listening"
+    ? clips.audio.listener.id
+    : "";
+  // Enabled, yet nothing would hear a clip: say why, instead of leaving
+  // the switch looking broken.
+  const chosenProfile = listeners.find((l) => l.id === chosen);
+  const nothingHears = !clips.mainModelTakesAudio &&
+    !(chosenProfile && listeningConfigured(chosenProfile));
+  const switchHint = !clips.audio.enabled
+    ? "While this is on, press and hold the Send button to record an audio clip. Send stays Send the rest of the time."
+    : nothingHears
+    ? (listeners.length
+      ? "Audio clips are on, but nothing is listening yet, so holding Send records nothing. Choose what listens below."
+      : "Audio clips are on, but nothing can hear a clip yet, so holding Send records nothing.")
+    : "Press and hold the Send button in the chat bar to record an audio clip; when released the clip is attached to your message.";
+  // The voice the entity's clips are spoken in: this tab's own pick, shown
+  // as the call's voice until it has one.
+  const clipVoiceId = settings.clipVoiceId ?? settings.calls.voiceId;
+  const clipVoiceOptions = settings.voices.map((v) =>
+    `<option value="${escapeHtml(v.id)}"${
+      v.id === clipVoiceId ? " selected" : ""
+    }>${escapeHtml(v.name)} — ${TTS_PROVIDERS[v.provider]}${
+      ttsConfigured(v) ? "" : " (not set up yet)"
+    }</option>`
+  ).join("");
+  const days = clips.audio.retentionDays;
+  const retentionChoices = [...new Set([7, 14, 30, 90, days])]
+    .filter((d) => d > 0)
+    .sort((a, b) => a - b);
+  const usage = clips.usage;
+  const usageText = [
+    usage.clips
+      ? `${usage.clips} audio clip${usage.clips === 1 ? "" : "s"}`
+      : "",
+    usage.uploads
+      ? `${usage.uploads} audio file${usage.uploads === 1 ? "" : "s"}`
+      : "",
+    usage.clips + usage.uploads > 0 ? audioSizeText(usage.bytes) : "",
+  ].filter(Boolean).join(", ");
+
+  return `    <section class="theme-section">
+      <h3 class="theme-section-title">Audio clips and files</h3>
+      <div style="margin-bottom: var(--sp-3);">
+        <label class="toggle-label">
+          <input type="checkbox" id="audio-clips-enabled" role="switch" aria-label="Enable audio clips"${
+    clips.audio.enabled ? " checked" : ""
+  } onchange="toggleAudioClips()">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Enable audio clips</span>
+        </label>
+      </div>
+      <p class="llm-field-hint">${escapeHtml(switchHint)}</p>
+      ${
+    clips.mainModelTakesAudio
+      ? `<p class="llm-field-hint">The active model (${
+        escapeHtml(clips.mainModelName)
+      }) takes audio itself and listens to every clip directly. The pick below is used only while that model's &ldquo;Accepts audio&rdquo; toggle is off.</p>`
+      : ""
+  }
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label for="clip-listener">Listened to by</label>
+          <select id="clip-listener" class="input-field settings-input" aria-label="What listens to clips" onchange="setClipListener(this.value)">
+            <option value=""${
+    chosen === "" ? " selected" : ""
+  }>Nothing yet</option>
+            ${
+    listeners.map((l) =>
+      `<option value="${escapeHtml(l.id)}"${
+        l.id === chosen ? " selected" : ""
+      }>${escapeHtml(l.name)} — ${escapeHtml(listeningAbility(l))}</option>`
+    ).join("")
+  }
+          </select>
+          ${
+    listeners.length
+      ? ""
+      : `<span class="llm-field-hint">Nothing can listen to a clip yet. Browser speech recognition only works during a call. <a class="settings-inline-link" hx-get="/fragments/settings/voice/listening/new" hx-target="#chat" hx-swap="innerHTML">Add a listening service</a>.</span>`
+  }
+        </div>
+      </div>
+      <div style="margin: var(--sp-4) 0 var(--sp-3);">
+        <label class="toggle-label">
+          <input type="checkbox" id="clip-tool-enabled" role="switch" aria-label="Enable audio_clips tool, allows entity to send audio clips"${
+    clips.clipTool ? " checked" : ""
+  } onchange="toggleClipTool()">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Enable audio_clips tool, allows entity to send audio clips</span>
+        </label>
+      </div>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label for="clip-voice">Voice for entity's audio clips</label>
+          <select id="clip-voice" class="input-field settings-input" aria-label="Voice for entity's audio clips" onchange="setClipVoice(this.value)" ${
+    settings.voices.length ? "" : " disabled"
+  }>${
+    clipVoiceOptions ||
+    `<option value="" disabled selected>No voice yet</option>`
+  }</select>
+          ${
+    settings.voices.length
+      ? ""
+      : `<span class="llm-field-hint">The entity can send clips once a voice is set up. <a class="settings-inline-link" hx-get="/fragments/settings/voice/new" hx-target="#chat" hx-swap="innerHTML">Add a voice</a>.</span>`
+  }
+        </div>
+      </div>
+    </section>
+    <section class="theme-section">
+      <h3 class="theme-section-title">Keeping recordings</h3>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <label for="audio-retention">Keep recordings sent to the entity for</label>
+          <select id="audio-retention" class="input-field settings-input" onchange="saveAudioRetention(this.value)">
+            ${
+    retentionChoices.map((d) =>
+      `<option value="${d}"${days === d ? " selected" : ""}>${d} days</option>`
+    ).join("")
+  }
+            <option value="0"${days === 0 ? " selected" : ""}>Never</option>
+          </select>
+        </div>
+      </div>
+      <p class="llm-field-hint">${
+    usageText
+      ? `On this device: ${escapeHtml(usageText)}. `
+      : "No recordings are stored right now. "
+  }Only these recordings are ever deleted. The entity's own clips are kept, like generated images.</p>
+      <button type="button" class="btn btn--ghost btn--sm" onclick="purgeAudio()">Delete recordings now</button>
+    </section>`;
+}
+
+function audioSizeText(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** The Audio settings page. `shell` false renders only the tab's panel
+ * (what a tab click swaps in); true renders the whole page. */
+export function renderAudioSettingsPage(
+  view: AudioSettingsPageView,
+  shell = false,
+): string {
+  const panel = view.tab === "calls"
+    ? renderAudioCallsTab(view)
+    : view.tab === "clips"
+    ? renderAudioClipsTab(view)
+    : renderAudioProfilesTab(view);
+  if (!shell) return renderAudioTabActiveState(view.tab) + "\n" + panel;
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton()}
+      <div>
+        <h1 class="settings-title">Audio</h1>
+        <p class="settings-desc">Voices, listening services, voice calls and audio clips</p>
+      </div>
     </div>
+  </div>
+  ${renderAudioTabs(view.tab)}
+  <div class="settings-content" id="settings-content">
+${panel}
   </div>
 </div>`;
 }
@@ -10856,6 +12245,7 @@ export function renderVoiceCallView(
   conversationId: string,
   profile: VoiceProfile,
   pttKeys: string[],
+  cameraFramesEnabled: boolean,
   voiceChatDebug: boolean,
 ): string {
   const sttProvider = profile.providerSettings.stt.provider;
@@ -10883,6 +12273,13 @@ export function renderVoiceCallView(
     </div>
 
     <div class="voice-controls">
+      ${
+    cameraFramesEnabled
+      ? `<button class="voice-btn" id="voice-btn-camera" onclick="toggleVoiceCamera()" aria-label="Toggle live camera frames" title="Live camera frames">
+        🎥
+      </button>`
+      : ""
+  }
       <button class="voice-btn" id="voice-btn-yinyang" onclick="toggleYinYangMode()" aria-label="Toggle Yin Yang mode" title="Yin Yang mode (type instead of speak)">
         ☯
       </button>
@@ -10908,26 +12305,26 @@ export function renderVoiceCallView(
 </div>
 
 <script type="application/json" id="voice-config">${
-    escapeHtml(
-      JSON.stringify({ conversationId }),
-    )
+    JSON.stringify({ conversationId }).replace(/</g, "\u003c")
   }</script>
 <script type="application/json" id="voice-status-cfg">${
-    escapeHtml(
-      JSON.stringify({
-        wsUrl: `/api/voice/ws?conversationId=${conversationId}`,
-        sttProvider,
-        pttKeys,
-        endOfTurnSilence: profile.endOfTurnSilence ?? 1.5,
-        vadThreshold: profile.vadThreshold ?? 0.5,
-        phraseDebounceMs: profile.phraseDebounceMs ?? 1200,
-        sttDebug: profile.sttDebug ?? false,
-        voiceChatDebug: voiceChatDebug ?? false,
-        sttLanguage: profile.providerSettings.stt.browser?.language ?? "",
-        voiceEffect: profile.voiceEffect ?? "none",
-      }),
-    )
-  }</script>`;
+    // Raw JSON, not HTML-escaped: script data blocks are raw text, so
+    // entities never decode inside them — the escaped form made
+    // JSON.parse throw (silently, caught) on every load.
+    JSON.stringify({
+      wsUrl: `/api/voice/ws?conversationId=${conversationId}`,
+      sttProvider,
+      sttLanguages: profile.sttLanguages ?? [],
+      pttKeys,
+      cameraFramesEnabled: cameraFramesEnabled ?? false,
+      endOfTurnSilence: profile.endOfTurnSilence ?? 1.5,
+      vadThreshold: profile.vadThreshold ?? 0.5,
+      phraseDebounceMs: profile.phraseDebounceMs ?? 1200,
+      sttDebug: profile.sttDebug ?? false,
+      voiceChatDebug: voiceChatDebug ?? false,
+      sttLanguage: profile.providerSettings.stt.browser?.language ?? "",
+      voiceEffect: profile.voiceEffect ?? "none",
+    }).replace(/</g, "\\u003c")}</script>`;
 }
 
 /**
@@ -10984,17 +12381,18 @@ export function renderFluxOverlayView(
 <div id="flux-toast"></div>
 
 <script type="application/json" id="flux-config">${
-    escapeHtml(JSON.stringify({ conversationId, entityName, userName }))
+    JSON.stringify({ conversationId, entityName, userName }).replace(
+      /</g,
+      "\u003c",
+    )
   }</script>
 <script type="application/json" id="flux-overlay-cfg">${
-    escapeHtml(
-      JSON.stringify({
-        state: initialState.state,
-        moodState: initialState.moodState ?? null,
-        organHealth: initialState.organHealth ?? null,
-        hostTitle,
-      }),
-    )
+    JSON.stringify({
+      state: initialState.state,
+      moodState: initialState.moodState ?? null,
+      organHealth: initialState.organHealth ?? null,
+      hostTitle,
+    }).replace(/</g, "\\u003c")
   }</script>`;
 }
 
@@ -11087,6 +12485,7 @@ export function renderFluxSpacePage(
     .flux-mode-badge.visible { display: inline-block; }
     .flux-mode-badge.mode-sleep { color: #7c8cf8; border-color: #3d46a8; }
     .organ-health-item { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #8b8f99; }
+    .organ-health-item.organ-off { opacity: 0.45; text-decoration: line-through; }
     .organ-health-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
     .organ-health-dot.green { background: #22c55e; }
     .organ-health-dot.yellow { background: #eab308; }
@@ -11776,17 +13175,59 @@ export function renderFluxSpacePage(
     // the flux_organ_health SSE event (30s monitor ticks).
     var organHealthEl = document.getElementById('flux-organ-health');
     function renderOrganHealth(organs) {
-      if (!organHealthEl) return;
-      if (!organs || !organs.length) { organHealthEl.innerHTML = ''; return; }
-      organHealthEl.innerHTML = organs.map(function(o) {
-        var st = o.health && o.health.state ? o.health.state : 'green';
-        var title = o.health && o.health.detail ? o.organId + ' — ' + o.health.detail : o.organId;
-        return '<span class="organ-health-item" title="' + escapeHtml(title) + '">' +
-          '<span class="organ-health-dot ' + st + '"></span>' +
-          escapeHtml(o.organId) +
-        '</span>';
+      const el = document.getElementById('flux-organ-health');
+      if (!el) return;
+      // Empty report = mid-restart broadcast, not "no organs" — never
+      // wipe a populated strip on it.
+      if (!organs || !organs.length) return;
+      el.innerHTML = organs.map(function (o) {
+        const off = o.enabled === false;
+        const st = o.health && o.health.state ? o.health.state : 'green';
+        const title = off
+          ? o.organId + ' — disabled (tap to enable)'
+          : o.organId + (o.health && o.health.detail
+            ? ' — ' + o.health.detail + ' (tap to disable)'
+            : ' (tap to disable)');
+        var inner =
+          '<span class="organ-health-item' + (off ? ' organ-off' : '') + '"' +
+          ' data-organ="' + escapeHtml(o.organId) + '"' +
+          ' title="' + escapeHtml(title) + '" role="button" tabindex="0" style="cursor:pointer">' +
+          (off ? '' : '<span class="organ-health-dot ' + st + '"></span>') +
+          escapeHtml(o.organId);
+        if (o.organId === 'motion-vision' && !off && window.PsycherosFluxEyes && window.PsycherosFluxEyes.active) {
+          inner += ' <span class="organ-flip" data-flip="1" title="Switch front/back camera" role="button" tabindex="0">⇄</span>';
+        }
+        inner += '</span>';
+        return inner;
       }).join('');
     }
+
+    // Chip taps toggle the organ; the flip glyph swaps the browser camera.
+    document.addEventListener('click', function (e) {
+      var flip = e.target.closest && e.target.closest('[data-flip]');
+      if (flip) {
+        e.stopPropagation();
+        window.PsycherosFluxEyes && window.PsycherosFluxEyes.flipCamera();
+        return;
+      }
+      var chip = e.target.closest && e.target.closest('.organ-health-item[data-organ]');
+      if (!chip) return;
+      chip.style.opacity = '0.4';
+      fetch('/api/flux/organs/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ organId: chip.getAttribute('data-organ') }),
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d || d.ok === false) { chip.style.opacity = ''; return; }
+        // Optimistic local flip — the server list races the Flux restart
+        // a live toggle triggers; the 30s health SSE reconciles truth.
+        const off = d.off === true;
+        chip.classList.toggle('organ-off', off);
+        const dot = chip.querySelector('.organ-health-dot');
+        if (off && dot) dot.remove();
+        chip.style.opacity = '';
+      }).catch(function () { chip.style.opacity = ''; });
+    });
 
     function fetchMood() {
       fetch('/api/flux/status').then(function(r) { return r.json(); }).then(function(d) {
@@ -12060,10 +13501,13 @@ function renderFluxSensoryCards(
       enabled ? "" : "opacity:0.6;"
     }">
       <div style="display:flex;align-items:center;gap:var(--sp-3);margin-bottom:6px;">
-        <label style="display:flex;align-items:center;gap:var(--sp-2);cursor:pointer;font-weight:600;">
-          <input type="checkbox" data-flux-organ="${escapeHtml(id)}"${
+        <label class="toggle-label">
+          <input type="checkbox" data-flux-organ="${
+      escapeHtml(id)
+    }" role="switch" aria-label="Enable ${escapeHtml(id)}"${
       enabled ? " checked" : ""
     }>
+          <span class="toggle-slider"></span>
           <span>${escapeHtml(id)}</span>
         </label>
         ${
@@ -12087,6 +13531,1330 @@ function renderFluxSensoryCards(
   }">
       <span class="llm-field-hint">Plugins are discovered from .psycheros/sensory-organs/ at Flux start; their cards appear here after the first start.</span>
     </div>`;
+}
+
+/** Look source labels (hub cards + edit views). */
+const SOURCE_LABELS: Record<string, string> = {
+  vrm: "3D model",
+  sprites: "Sprite set",
+  image: "Image",
+};
+
+/** The author's guide to connecting a custom avatar pipeline (Live2D, a
+ * PNGTuber app, another renderer) — linked from the create-look form. */
+const AVATAR_PIPELINE_GUIDE =
+  "https://github.com/PsycherosAI/Psycheros/blob/main/packages/psycheros/docs/avatar-pipelines.md";
+
+/** An avatar source a plugin declares (manifest `avatarSources`). */
+export type PluginAvatarSource = {
+  source: string;
+  pluginName: string;
+  enabled: boolean;
+};
+
+/** What a source is called on a card or chip: a built-in by its name, a
+ * plugin's pipeline by the plugin's name (the id is a slug nobody
+ * reads as a word). The bare id stands only when no plugin declares it. */
+function sourceLabel(
+  source: string,
+  pluginSources: PluginAvatarSource[] = [],
+): string {
+  if (SOURCE_LABELS[source]) return SOURCE_LABELS[source];
+  const plugin = pluginSources.find((p) => p.source === source);
+  return plugin
+    ? `Custom pipeline · ${plugin.pluginName}`
+    : `Custom pipeline (${source})`;
+}
+
+/** The six mood umbrellas — the quick-pick row in a sprites look's view. */
+const UMBRELLAS: Array<[string, string]> = [
+  ["joy", "Joy"],
+  ["sadness", "Sadness"],
+  ["anger", "Anger"],
+  ["fear", "Fear"],
+  ["surprise", "Surprise"],
+  ["affection", "Affection"],
+];
+
+/**
+ * Avatar display settings fragment (GET /fragments/settings/avatar).
+ *
+ * Controls are wired to window.PsycherosAvatar (web/js/avatar.js, loaded
+ * once in the app shell) — fragment inline scripts never execute.
+ */
+/** Motion-clip rows (shared by the hub's shared library and a look's
+ * override layer). The idle rule mirrors avatar-vrm.js's pool filter —
+ * shown as a badge, since the convention is the vocabulary; own rows
+ * that shadow a shared filename carry an "override" badge. */
+function renderAnimationRows(
+  animations: Array<
+    import("../avatar/mod.ts").MotionPoolEntry
+  >,
+): string {
+  return animations.map((a) => {
+    const base = a.file.replace(/\.(bvh|vrma)$/i, "");
+    const idle = /^(neutral|.*idle)/i.test(base) &&
+      !/sit|kneel|lay/i.test(a.file);
+    const kb = a.size > 1048576
+      ? (a.size / 1048576).toFixed(1) + " MB"
+      : Math.max(1, Math.round(a.size / 1024)) + " KB";
+    const badge = (text: string, color: string) =>
+      `<span style="font-size:10px;color:var(--c-${color});border:1px solid var(--c-${color});border-radius:2px;padding:0 4px;white-space:nowrap;">${text}</span>`;
+    return `<div style="display:flex;align-items:center;gap:0.5rem;padding:0.3rem 0;border-bottom:1px solid var(--c-border);">
+      <span style="font-family:var(--font-mono);font-size:var(--font-size-xs);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${a.file}">${a.file}</span>` +
+      (idle ? badge("idle", "success") : "") +
+      (a.own && a.overrides ? badge("override", "highlight") : "") +
+      `<span class="theme-section-desc" style="white-space:nowrap;">${a.kind} · ${kb}</span>
+      <button class="btn" style="border:none;background:transparent;color:var(--c-error);padding:0 0.45rem;cursor:pointer;" onclick="PsycherosAvatar.deleteAnimationFromUI('${a.file}')" title="Remove ${a.file}">✕</button>
+    </div>`;
+  }).join("");
+}
+
+export function renderAvatarSettings(
+  settings: import("../avatar/mod.ts").AvatarSettings,
+  looks: import("../avatar/mod.ts").Look[],
+  moodModelOnDiskFlag: boolean,
+  /** The shared motion library's manifest — rendered at the hub when
+   * any 3D look exists (null otherwise). */
+  sharedAnimations: {
+    animations: Array<
+      import("../avatar/mod.ts").MotionPoolEntry
+    >;
+  } | null = null,
+  /** Every avatar source an installed plugin declares — the look cards
+   * name a custom pipeline by its plugin. */
+  pluginSources: PluginAvatarSource[] = [],
+): string {
+  const sideOption = (value: string, label: string) =>
+    `<option value="${value}"${
+      settings.side === value ? " selected" : ""
+    }>${label}</option>`;
+
+  // The looks hub (LLM-profile-hub pattern): one card per discovered
+  // look, opening its own edit sub-view. The directory IS the look —
+  // this grid is a disk scan, not a settings map. The hub renders even
+  // while the avatar system is off: managing the wardrobe with the
+  // curtain closed is legitimate.
+  const lookCards = looks.map((look) => {
+    const isDefault = look.key === settings.defaultLook;
+    const emote = look.emoteTrigger
+      ? ` — emotes: ${
+        look.emoteTrigger === "speech" ? "speaking" : look.emoteTrigger
+      }`
+      : "";
+    return `
+    <a class="settings-hub-card ${isDefault ? "settings-hub-card--active" : ""}"
+       hx-get="/fragments/settings/avatar/looks/${escapeHtml(look.key)}"
+       hx-target="#chat"
+       hx-swap="innerHTML">
+      <div class="settings-hub-card-body">
+        <span class="settings-hub-card-title">${escapeHtml(look.name)}${
+      isDefault ? " ●" : ""
+    }</span>
+        <span class="settings-hub-card-desc">
+          ${sourceLabel(look.source, pluginSources)}${emote}
+          ${
+      isDefault ? ' <span class="badge badge--active">Default</span>' : ""
+    }
+        </span>${
+      look.description
+        ? `
+        <span class="settings-hub-card-desc" style="display:block;">${
+          escapeHtml(look.description)
+        }</span>`
+        : ""
+    }
+      </div>
+      <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="9 18 15 12 9 6"/>
+      </svg>
+    </a>`;
+  }).join("");
+
+  const modelNote = moodModelOnDiskFlag
+    ? `<span class="settings-status visible success" style="display:inline;">Mood model downloaded</span>`
+    : `<span class="settings-status visible error" style="display:inline;">Mood model not downloaded</span> — provision it in <a href="/fragments/settings/flux" hx-get="/fragments/settings/flux" hx-target="#chat" hx-swap="innerHTML">Settings &gt; Flux</a> (Flux does not need to be enabled)`;
+
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton()}
+      <div>
+        <h1 class="settings-title">Stage</h1>
+        <p class="settings-desc">Avatar and scene settings</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+    ${renderStageTabs("avatar")}
+
+    <section class="theme-section">
+      <div class="theme-section-title">Avatar</div>
+      <p class="theme-section-desc">The master switch for the whole avatar system — the entity's avatar tool, its awareness stanza, and the display. Disabling it hides everything but erases nothing. The display toggle also lives in the action drawer.</p>
+      <div class="llm-field-group">
+        <label class="toggle-label">
+          <input type="checkbox" id="avatar-enabled" role="switch" aria-label="Enable the avatar system" onchange="PsycherosAvatar.saveEnabledFromUI()"${
+    settings.enabled ? " checked" : ""
+  }>
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Enabled — show the avatar immediately when switched on</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Looks</div>
+      <p class="theme-section-desc">Each look is its own directory — its own sprite set or 3D model, and its files live and die with it. Open a look to manage everything about it. The marked look is the everyday default, worn everywhere the entity hasn't dressed for a specific conversation (the avatar tool outfits a conversation until reset). Looks without their own animations folder share the common animation pool.</p>
+      <div class="settings-hub-grid">
+        ${lookCards}
+        <button class="settings-hub-card settings-hub-card-add"
+          hx-get="/fragments/settings/avatar/looks/new"
+          hx-target="#chat"
+          hx-swap="innerHTML">
+          <div class="settings-hub-card-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="12" y1="5" x2="12" y2="19"/>
+              <line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+          </div>
+          <div class="settings-hub-card-body">
+            <span class="settings-hub-card-title">Add Look</span>
+            <span class="settings-hub-card-desc">Create a new look</span>
+          </div>
+        </button>
+      </div>
+      ${
+    looks.length
+      ? `<div class="llm-field-group" style="max-width:340px;">
+        <label class="llm-label" for="avatar-default-look">Default look:</label>
+        <select id="avatar-default-look" class="input-field llm-input" onchange="PsycherosAvatar.makeDefaultLookFromUI()">
+          ${
+        looks.map((look) =>
+          `<option value="${escapeHtml(look.key)}"${
+            look.key === settings.defaultLook ? " selected" : ""
+          }>${escapeHtml(look.name)}</option>`
+        ).join("")
+      }
+        </select>
+      </div>`
+      : ""
+  }
+    </section>
+${
+    sharedAnimations
+      ? `
+    <section class="theme-section" id="anim-section" data-pool="shared">
+      <div class="theme-section-title">Shared animations</div>
+      <p class="theme-section-desc">The motion library every 3D look reads. Neutral- or idle-named clips form the standing rest cycle; emotion-named ones play on matching beats; a trailing number is a take. A look can override any of these by name or add its own (its settings page).</p>
+      <div class="llm-field-group">
+        <input type="file" id="anim-file" class="settings-file-input" accept=".bvh,.vrma" multiple>
+        <button class="btn" onclick="PsycherosAvatar.uploadAnimationsFromUI()">Upload animations</button>
+        <span id="anim-status" class="settings-status"></span>
+      </div>
+      <details style="margin-top:0.5rem;">
+        <summary class="theme-section-desc">${sharedAnimations.animations.length} clips${
+        sharedAnimations.animations.length ? " — show list" : ""
+      }</summary>
+        <div class="llm-field-group">${
+        renderAnimationRows(sharedAnimations.animations) ||
+        `<p class="theme-section-desc">No clips yet.</p>`
+      }</div>
+      </details>
+    </section>`
+      : ""
+  }
+
+    <div id="avatar-config-sections"${
+    settings.enabled ? "" : ` style="display:none;"`
+  }>
+    <section class="theme-section">
+      <div class="theme-section-title">Layout</div>
+      <p class="theme-section-desc">The avatar sits behind the conversation. On widescreen displays the conversation becomes a column beside it; on narrow displays it stacks below the avatar.</p>
+      <div class="llm-field-group" id="avatar-vnlock-group"${
+    settings.mode === "on" ? "" : ` style="display:none;"`
+  }>
+        <label class="toggle-label">
+          <input type="checkbox" id="avatar-vnlock" role="switch" aria-label="Lock to the stacked visual-novel layout" onchange="PsycherosAvatar.saveVnLockFromUI()"${
+    settings.vnLock ? " checked" : ""
+  }>
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Visual novel lock — always stack the conversation below the avatar, even on widescreen displays</span>
+        </label>
+      </div>
+      <div class="llm-field-group" id="avatar-voice-focus-group"${
+    settings.mode === "on" && !settings.vnLock ? "" : ` style="display:none;"`
+  }>
+        <label class="toggle-label">
+          <input type="checkbox" id="avatar-voice-focus" role="switch" aria-label="Keep the conversation beside the avatar during voice calls" onchange="PsycherosAvatar.saveVoiceFocusFromUI()"${
+    settings.voiceFocus === "chat" ? " checked" : ""
+  }>
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Keep the conversation beside the avatar during voice calls — voice calls center the avatar by default; this keeps the chat visible beside it</span>
+        </label>
+      </div>
+      <div class="llm-field-group" id="avatar-side-group"${
+    settings.mode === "on" && !settings.vnLock ? "" : ` style="display:none;"`
+  }>
+        <label class="llm-label" for="avatar-side">Side-by-side avatar:</label>
+        <select id="avatar-side" class="input-field llm-input" onchange="PsycherosAvatar.saveFromUI()">
+          ${sideOption("left", "Left")}
+          ${sideOption("right", "Right")}
+        </select>
+      </div>
+      <div class="llm-field-group" id="avatar-side-col-width-group"${
+    settings.mode === "on" && !settings.vnLock ? "" : ` style="display:none;"`
+  }>
+        <label class="llm-label" for="avatar-side-col-width">Side-by-side chat area width:</label>
+        <input type="range" id="avatar-side-col-width" min="40" max="80" step="1" value="${
+    settings.sideColumnWidth ?? 60
+  }" oninput="document.getElementById('avatar-side-col-width-value').textContent = this.value" onchange="PsycherosAvatar.saveSliderFromUI('sideColumnWidth', 'avatar-side-col-width')">
+        <span id="avatar-side-col-width-value">${
+    settings.sideColumnWidth ?? 60
+  }</span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-vn-text-scale">Stacked text size:</label>
+        <input type="range" id="avatar-vn-text-scale" min="0.75" max="1.3" step="0.05" value="${
+    settings.vnTextScale ?? 1
+  }" oninput="document.getElementById('avatar-vn-text-scale-value').textContent = this.value" onchange="PsycherosAvatar.saveSliderFromUI('vnTextScale', 'avatar-vn-text-scale')">
+        <span id="avatar-vn-text-scale-value">${
+    settings.vnTextScale ?? 1
+  }</span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-vn-msg-spacing">Stacked text vertical spacing:</label>
+        <input type="range" id="avatar-vn-msg-spacing" min="0.5" max="2" step="0.1" value="${
+    settings.vnMessageSpacing ?? 1
+  }" oninput="document.getElementById('avatar-vn-msg-spacing-value').textContent = this.value" onchange="PsycherosAvatar.saveSliderFromUI('vnMessageSpacing', 'avatar-vn-msg-spacing')">
+        <span id="avatar-vn-msg-spacing-value">${
+    settings.vnMessageSpacing ?? 1
+  }</span>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Emotes</div>
+      <p class="theme-section-desc">Automatic avatar emotes via mood classification on messages; emote displays for N loops (vrm) or N seconds (sprite), when window is active. Toolcalled emotes override automatic emotes. Individual looks can have customized emote behavior.</p>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-emote-trigger">When emotes show</label>
+        <select id="avatar-emote-trigger" class="input-field llm-input" onchange="PsycherosAvatar.saveFromUI()">
+          <option value="speech"${
+    settings.emote.trigger === "speech" ? " selected" : ""
+  }>While speaking (voice)</option>
+          <option value="messages"${
+    settings.emote.trigger === "messages" ? " selected" : ""
+  }>Every message</option>
+          <option value="never"${
+    settings.emote.trigger === "never" ? " selected" : ""
+  }>Never — only the entity's own emote calls</option>
+        </select>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-emote-loops">Emote display loops (VRM):</label>
+        <input type="number" id="avatar-emote-loops" class="input-field llm-input" style="max-width:90px;" min="1" max="10" value="${settings.emote.windowLoops}" onchange="PsycherosAvatar.saveEmoteWindowsFromUI()">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-emote-seconds">Emote display seconds (sprites):</label>
+        <input type="number" id="avatar-emote-seconds" class="input-field llm-input" style="max-width:90px;" min="1" max="60" value="${settings.emote.windowSeconds}" onchange="PsycherosAvatar.saveEmoteWindowsFromUI()">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="avatar-emote-residual">Lingering expression (VRM)</label>
+        <input type="range" id="avatar-emote-residual" min="0" max="100" step="5" value="${
+    Math.round((settings.emote.residual ?? 0.4) * 100)
+  }" oninput="document.getElementById('avatar-emote-residual-value').textContent = this.value + '%'" onchange="PsycherosAvatar.saveEmoteWindowsFromUI()">
+        <span id="avatar-emote-residual-value">${
+    Math.round((settings.emote.residual ?? 0.4) * 100)
+  }%</span>
+      </div>
+      <div class="llm-field-group">
+        ${modelNote}
+      </div>
+    </section>
+
+    </div>
+
+  </div>
+</div>`;
+}
+
+/** The lighting-preset options (None + the six shipped + customs), for
+ * the scene and variation selects. */
+function lightingOptions(
+  selected: string | null,
+  customLights: Array<
+    import("../stage/mod.ts").CustomLight
+  > = [],
+): string {
+  const none = `<option value=""${
+    !selected ? " selected" : ""
+  }>None — unlit</option>`;
+  const presets = LIGHTING_PRESETS.map((p) =>
+    `<option value="${p.id}"${
+      selected === p.id ? " selected" : ""
+    }>${p.name}</option>`
+  ).join("");
+  const customs = customLights.length
+    ? customLights.map((c) =>
+      `<option value="${escapeHtml(c.id)}"${
+        selected === c.id ? " selected" : ""
+      }>${escapeHtml(c.name)}</option>`
+    ).join("")
+    : "";
+  return none + presets + customs;
+}
+
+function directionOptions(selected: string): string {
+  return LIGHT_DIRECTIONS.map((d) =>
+    `<option value="${d}"${selected === d ? " selected" : ""}>${d}</option>`
+  ).join("");
+}
+
+/** One custom-light row — compact inline editor + live sphere preview
+ * (stage.js renders + derives the sprite recipe text). */
+function customLightRow(
+  light: import("../stage/mod.ts").CustomLight,
+  index: number,
+): string {
+  const p = `stage-light-${index}`;
+  const groupTitle = (text: string) =>
+    `<div class="llm-label" style="margin:0.6rem 0 0.1rem;font-size:var(--font-size-xs);color:var(--c-text-muted, inherit);">${text}</div>`;
+  const field = (label: string, control: string) =>
+    `<div style="margin-top:0.25rem;"><span class="llm-field-hint" style="display:block;margin-bottom:0.15rem;">${label}</span>${control}</div>`;
+  return `
+<details class="stage-light-row" data-id="${
+    escapeHtml(light.id)
+  }" style="border:1px solid var(--c-border);border-radius:var(--radius-md,8px);padding:0.35rem 0.75rem;margin-bottom:0.35rem;">
+  <summary style="cursor:pointer;display:flex;align-items:center;gap:0.5rem;list-style:none;">
+    <span style="width:12px;height:12px;border-radius:50%;background:${
+    escapeHtml(light.keyColor)
+  };display:inline-block;border:1px solid var(--c-border);"></span>${
+    light.secondColor
+      ? `<span style="width:12px;height:12px;border-radius:50%;background:${
+        escapeHtml(light.secondColor)
+      };display:inline-block;border:1px solid var(--c-border);"></span>`
+      : ""
+  }<strong>${escapeHtml(light.name)}</strong>
+    <span class="theme-section-desc" style="margin:0;">— ${
+    escapeHtml(light.keyDirection)
+  } key${light.secondColor ? " + second" : ""}, shade ${
+    light.shadeDepth.toFixed(2)
+  }</span>
+  </summary>
+  <div style="display:flex;gap:0.75rem;align-items:flex-start;flex-wrap:wrap;padding-top:0.5rem;">
+    <div style="flex-shrink:0;">
+      <canvas class="stage-light-preview-3d" width="180" height="120" style="border-radius:6px;background:#111;display:block;"></canvas>
+      <p class="llm-field-hint" style="margin:0.15rem 0 0.5rem;">3D avatar</p>
+      <canvas class="stage-light-preview-2d" width="180" height="120" style="border-radius:6px;background:#161616;display:block;"></canvas>
+      <p class="llm-field-hint ${p}-sprite" style="margin:0.15rem 0 0;">Sprite</p>
+    </div>
+    <div style="flex:1;min-width:240px;">
+      <input type="text" class="input-field llm-input ${p}-name" value="${
+    escapeHtml(light.name)
+  }" placeholder="Light name" style="margin-bottom:0.35rem;">
+      ${groupTitle("Key light")}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.1rem 0.6rem;">
+        ${
+    field(
+      "Color",
+      `<input type="color" class="${p}-key-color" value="${
+        escapeHtml(light.keyColor)
+      }">`,
+    )
+  }
+        ${
+    field(
+      "Intensity",
+      `<input type="range" class="${p}-key-int" min="0.2" max="2.5" step="0.05" value="${light.keyIntensity}">`,
+    )
+  }
+        ${
+    field(
+      "Direction",
+      `<select class="input-field llm-input ${p}-key-dir">${
+        directionOptions(light.keyDirection)
+      }</select>`,
+    )
+  }
+      </div>
+      ${groupTitle("Second key (optional)")}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.1rem 0.6rem;">
+        ${
+    field(
+      "Color",
+      `<input type="color" class="${p}-second-color" value="${
+        escapeHtml(light.secondColor ?? light.keyColor)
+      }" ${light.secondColor ? "" : "data-off='1'"}>`,
+    )
+  }
+        ${
+    field(
+      "Intensity",
+      `<input type="range" class="${p}-second-int" min="0.2" max="2.5" step="0.05" value="${
+        light.secondIntensity ?? 1.2
+      }">`,
+    )
+  }
+        ${
+    field(
+      "Direction",
+      `<select class="input-field llm-input ${p}-second-dir">${
+        directionOptions(light.secondDirection ?? "side-right")
+      }</select>`,
+    )
+  }
+      </div>
+      ${groupTitle("Ambient")}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.1rem 0.6rem;">
+        ${
+    field(
+      "Color",
+      `<input type="color" class="${p}-ambient-color" value="${
+        escapeHtml(light.ambientColor)
+      }">`,
+    )
+  }
+        ${
+    field(
+      "Intensity",
+      `<input type="range" class="${p}-ambient-int" min="0" max="2" step="0.05" value="${light.ambientIntensity}">`,
+    )
+  }
+      </div>
+      ${groupTitle("Shading")}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.1rem 0.6rem;">
+        ${
+    field(
+      "Shade depth (lower = deeper)",
+      `<input type="range" class="${p}-shade" min="0.15" max="1" step="0.05" value="${light.shadeDepth}">`,
+    )
+  }
+        ${
+    field(
+      "Sprite blend (2D only)",
+      `<select class="input-field llm-input ${p}-sprite-blend">${
+        SPRITE_BLEND_MODES.map((m) =>
+          `<option value="${m}"${
+            (light.spriteBlend ?? "soft-light") === m ? " selected" : ""
+          }>${m}</option>`
+        ).join("")
+      }</select>`,
+    )
+  }
+      </div>
+      <div style="margin-top:0.6rem;">
+        <button class="btn" style="color:var(--c-error);padding:0.15rem 0.5rem;" onclick="PsycherosStage.deleteCustomLight(${index})">Delete</button>
+      </div>
+    </div>
+  </div>
+</details>`;
+}
+
+/** The Stage card's tab row (the core-prompts tabs pattern — full-view
+ * swaps into #chat, so sub-view routing stays uniform). */
+function renderStageTabs(active: "avatar" | "scenes"): string {
+  const tab = (id: "avatar" | "scenes", label: string) =>
+    `<button class="settings-tab${
+      active === id ? " active" : ""
+    }" hx-get="/fragments/settings/stage/${id}" hx-target="#chat" hx-swap="innerHTML">${label}</button>`;
+  return `<div class="settings-tabs">${tab("avatar", "Avatar")}${
+    tab("scenes", "Scenes")
+  }</div>`;
+}
+
+/**
+ * The Stage card's Scenes tab (GET /fragments/settings/stage/scenes) —
+ * the scene library hub (the looks-hub pattern): one card per discovered
+ * scene, opening its own edit sub-view. The directory IS the scene. All
+ * handlers are window.PsycherosStage (stage.js).
+ */
+export function renderScenesSettings(
+  scenes: Array<
+    import("../stage/mod.ts").Scene
+  >,
+  globals: import("../stage/mod.ts").StageGlobals,
+  generators: Array<
+    import("../llm/image-gen-settings.ts").ImageGenConfig
+  > = [],
+): string {
+  const sceneCards = scenes.map((scene) => {
+    const variations = scene.variations.length
+      ? ` — variations: ${scene.variations.map((v) => v.key).join(", ")}`
+      : "";
+    return `
+    <a class="settings-hub-card"
+       hx-get="/fragments/settings/stage/scenes/${escapeHtml(scene.key)}"
+       hx-target="#chat"
+       hx-swap="innerHTML">
+      <div class="settings-hub-card-body">
+        <span class="settings-hub-card-title">${escapeHtml(scene.name)}</span>
+        <span class="settings-hub-card-desc">
+          ${scene.variations.length} variation${
+      scene.variations.length === 1 ? "" : "s"
+    }${variations}${scene.imageUrl ? "" : " — no image yet"}
+        </span>${
+      scene.description
+        ? `
+        <span class="settings-hub-card-desc" style="display:block;">${
+          escapeHtml(scene.description)
+        }</span>`
+        : ""
+    }
+      </div>
+      <svg class="settings-hub-card-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="9 18 15 12 9 6"/>
+      </svg>
+    </a>`;
+  }).join("");
+
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton()}
+      <div>
+        <h1 class="settings-title">Stage</h1>
+        <p class="settings-desc">Avatar and scene settings</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+    ${renderStageTabs("scenes")}
+
+    <section class="theme-section">
+      <div class="theme-section-title">Scenes</div>
+      <div class="llm-field-group">
+        <label class="toggle-label">
+          <input type="checkbox" id="stage-scenes-enabled" role="switch" aria-label="Enable the scenes system" onchange="PsycherosStage.saveScenesEnabledFromUI()"${
+    globals.scenesEnabled ? " checked" : ""
+  }>
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Enable scene tool and entity's awareness of scenes.</span>
+        </label>
+      </div>
+      <p class="theme-section-desc">Scenes are backdrops shown to both user and entity (text-only for the entity), able to support variations (morning/night, empty/crowded, etc). The entity can call an existing scene with their scene tool, or create a new one when image generation is configured.</p>
+      <div class="settings-hub-grid">
+        ${sceneCards}
+        <button class="settings-hub-card settings-hub-card-add"
+          hx-get="/fragments/settings/stage/scenes/new"
+          hx-target="#chat"
+          hx-swap="innerHTML">
+          <div class="settings-hub-card-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="12" y1="5" x2="12" y2="19"/>
+              <line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+          </div>
+          <div class="settings-hub-card-body">
+            <span class="settings-hub-card-title">Add Scene</span>
+            <span class="settings-hub-card-desc">Create a new scene</span>
+          </div>
+        </button>
+      </div>
+      <div class="llm-field-group" style="margin-top:var(--sp-4);">
+        <label class="llm-label" for="scene-import-file">Import a scene</label>
+        <input type="file" id="scene-import-file" class="settings-file-input" accept=".zip">
+        <button class="btn" onclick="PsycherosStage.importSceneFromUI()">Import</button>
+        <span id="scene-import-status" class="settings-status"></span>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Frosted conversation</div>
+      <p class="theme-section-desc">Applied to the chat panel while a scene is staged.</p>
+      <div class="llm-field-group">
+        <label class="llm-label" for="stage-chat-glass-blur">Panel blur — <span id="stage-chat-glass-blur-value">${globals.chatGlassBlur}px</span></label>
+        <input type="range" id="stage-chat-glass-blur" min="0" max="24" step="1" value="${globals.chatGlassBlur}" oninput="document.getElementById('stage-chat-glass-blur-value').textContent = this.value + 'px'" onchange="PsycherosStage.saveChatGlassFromUI('blur')">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="stage-chat-glass-tint">Panel tint — <span id="stage-chat-glass-tint-value">${globals.chatGlassTint}%</span></label>
+        <input type="range" id="stage-chat-glass-tint" min="0" max="50" step="1" value="${globals.chatGlassTint}" oninput="document.getElementById('stage-chat-glass-tint-value').textContent = this.value + '%'" onchange="PsycherosStage.saveChatGlassFromUI('tint')">
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Scene generation</div>
+      <p class="theme-section-desc">Which generator paints backdrops when the entity creates a scene.</p>
+      <div class="llm-field-group">
+        <label class="llm-label" for="stage-image-generator">Image generator</label>
+        ${
+    generators.length
+      ? `<select id="stage-image-generator" class="input-field llm-input" onchange="PsycherosStage.saveImageGeneratorFromUI()">
+          <option value=""${
+        !globals.imageGeneratorId ? " selected" : ""
+      }>First configured</option>
+          ${
+        generators.map((g) =>
+          `<option value="${escapeHtml(g.id)}"${
+            globals.imageGeneratorId === g.id ? " selected" : ""
+          }>${escapeHtml(g.name)}</option>`
+        ).join("")
+      }
+        </select>`
+      : `<p class="theme-section-desc">No image generators configured — configure one in Settings &gt; Vision.</p>`
+  }
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="stage-image-gen-instructions">Additional instructions to append to entity scene generation:</label>
+        <textarea id="stage-image-gen-instructions" class="input-field llm-input" style="width:100%;" rows="2" placeholder="Soft painterly style, warm tones, no people in frame" onchange="PsycherosStage.saveImageGenInstructionsFromUI()">${
+    escapeHtml(globals.imageGenInstructions ?? "")
+  }</textarea>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Custom Lights</div>
+      <p class="theme-section-desc">Custom lighting presets for VRM and 2d Sprites.</p>
+      <div class="llm-field-group">
+        <div id="stage-custom-lights">${
+    globals.customLights.map((light, i) => customLightRow(light, i)).join("")
+  }</div>
+        <button class="btn" onclick="PsycherosStage.addCustomLight()">Add light</button>
+        <span class="theme-section-desc" style="display:inline;">edits save automatically</span>
+        <span id="stage-lights-status" class="settings-status"></span>
+      </div>
+    </section>
+
+  </div>
+</div>`;
+}
+
+/**
+ * Per-scene edit sub-view (GET /fragments/settings/stage/scenes/:key and
+ * the create mode at /scenes/new) — the look-edit-view pattern: one
+ * standalone settings view holding everything a scene IS. Identity and
+ * variations are manifest fields; images land via upload (base + one per
+ * variation, named by convention). Back returns to the Scenes tab, where
+ * the hub lives. All handlers are window.PsycherosStage (stage.js).
+ */
+export function renderSceneEditView(
+  scene: import("../stage/mod.ts").Scene | null,
+): string {
+  const isNew = scene === null;
+  const key = scene?.key ?? "";
+
+  if (isNew) {
+    return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton("/fragments/settings/stage/scenes")}
+      <div>
+        <h1 class="settings-title">New Scene</h1>
+        <p class="settings-desc">A scene for conversations to happen in</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+    <section class="theme-section">
+      <div class="theme-section-title">Scene</div>
+      <p class="theme-section-desc">A new scene starts empty — name it, then upload its image once it exists.</p>
+      <div class="llm-field-group">
+        <label class="llm-label" for="scene-name">Name</label>
+        <input type="text" id="scene-name" class="input-field llm-input" placeholder="Rainy Market">
+        <button class="btn" onclick="PsycherosStage.createSceneFromUI()">Create scene</button>
+        <span id="scene-create-status" class="settings-status"></span>
+      </div>
+    </section>
+  </div>
+</div>`;
+  }
+
+  const variationRows = scene.variations.map((v) => {
+    return `
+      <div class="llm-field-group" style="border:1px solid var(--c-border);border-radius:var(--radius-md,8px);padding:0.75rem;">
+        <label class="llm-label">${escapeHtml(v.key)}</label>
+        ${
+      v.imageUrl
+        ? `<div class="avatar-settings-preview"><img src="${v.imageUrl}" alt="${
+          escapeHtml(v.key)
+        }"></div>`
+        : `<p class="theme-section-desc">No image yet.</p>`
+    }
+        <label class="llm-label" for="scene-variation-desc-${
+      escapeHtml(v.key)
+    }">Description</label>
+        <input type="text" id="scene-variation-desc-${
+      escapeHtml(v.key)
+    }" class="input-field llm-input" value="${
+      escapeHtml(v.description ?? "")
+    }" onchange="PsycherosStage.saveVariationFields('${escapeHtml(key)}', '${
+      escapeHtml(v.key)
+    }')">
+        <label class="llm-label" for="scene-variation-detail-${
+      escapeHtml(v.key)
+    }">Detail</label>
+        <textarea id="scene-variation-detail-${
+      escapeHtml(v.key)
+    }" class="input-field llm-input" style="width:100%;" rows="3" onchange="PsycherosStage.saveVariationFields('${
+      escapeHtml(key)
+    }', '${escapeHtml(v.key)}')">${escapeHtml(v.detail ?? "")}</textarea>
+        <input type="file" id="scene-variation-file-${
+      escapeHtml(v.key)
+    }" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosStage.uploadVariationImage('${
+      escapeHtml(key)
+    }', '${escapeHtml(v.key)}')">Upload</button>
+        <label class="llm-label" for="scene-variation-lighting-${
+      escapeHtml(v.key)
+    }" style="margin-top:0.5rem;">Lighting</label>
+        <select id="scene-variation-lighting-${
+      escapeHtml(v.key)
+    }" class="input-field llm-input" onchange="PsycherosStage.saveVariationLighting('${
+      escapeHtml(key)
+    }', '${escapeHtml(v.key)}')">
+          ${lightingOptions(v.lighting, getStageGlobals().customLights)}
+        </select>
+        <div style="margin-top:0.5rem;">
+          <button class="btn" style="color:var(--c-error);" onclick="PsycherosStage.removeVariation('${
+      escapeHtml(key)
+    }', '${escapeHtml(v.key)}')">Remove</button>
+          <span id="scene-variation-status-${
+      escapeHtml(v.key)
+    }" class="settings-status"></span>
+        </div>
+      </div>`;
+  }).join("");
+
+  const save = `PsycherosStage.saveSceneView('${escapeHtml(key)}')`;
+
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton("/fragments/settings/stage/scenes")}
+      <div>
+        <h1 class="settings-title">Stage</h1>
+        <p class="settings-desc">${escapeHtml(scene.name)}</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content">
+
+    <section class="theme-section">
+      <div class="theme-section-title">Scene</div>
+      <p class="theme-section-desc">The name and description are how the entity finds and picks this scene — keep the description short and evocative. Edits save automatically.</p>
+      <div class="llm-field-group">
+        <label class="llm-label" for="scene-name">Name</label>
+        <input type="text" id="scene-name" class="input-field llm-input" value="${
+    escapeHtml(scene.name)
+  }" onchange="${save}">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="scene-description">Description</label>
+        <textarea id="scene-description" class="input-field llm-input" style="width:100%;" rows="2" placeholder="A covered market street in warm rain — awnings, stalls, puddles." onchange="${save}">${
+    scene.description ? escapeHtml(scene.description) : ""
+  }</textarea>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="scene-detail">Detail — shown to the entity while this scene is staged</label>
+        <textarea id="scene-detail" class="input-field llm-input" style="width:100%;" rows="4" placeholder="The lived-in version — landmarks, frequented spots, shared history." onchange="${save}">${
+    scene.detail ? escapeHtml(scene.detail) : ""
+  }</textarea>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="scene-lighting">Default lighting, overridable by variation or scene tool.</label>
+        <select id="scene-lighting" class="input-field llm-input" onchange="${save}">
+          ${lightingOptions(scene.lighting, getStageGlobals().customLights)}
+        </select>
+        <label class="toggle-label" style="margin-top:0.5rem;">
+          <input type="checkbox" id="scene-drift" role="switch" aria-label="Subtle continuous drift effect"${
+    scene.drift ? " checked" : ""
+  } onchange="${save}">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Subtle continuous drift effect</span>
+        </label>
+        <div style="margin-top:0.5rem;">
+          <a class="btn" href="/api/stage/scenes/${
+    escapeHtml(key)
+  }/export" download>Export Scene Zip</a>
+        </div>
+        <span id="scene-save-status" class="settings-status"></span>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Base image</div>
+      <p class="theme-section-desc">The scene's backdrop (jpg, png, or webp, up to 8 MB) — what shows when no variation is staged.</p>
+      <div class="llm-field-group">
+        ${
+    scene.imageUrl
+      ? `<div class="avatar-settings-preview"><img src="${scene.imageUrl}" alt="Scene backdrop"></div>`
+      : `<p class="theme-section-desc">No image yet — the scene can't show without one.</p>`
+  }
+        <input type="file" id="scene-base-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosStage.uploadBaseImage('${
+    escapeHtml(key)
+  }')">Upload</button>
+        <span id="scene-base-status" class="settings-status"></span>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Variations</div>
+      <p class="theme-section-desc">Named states of the same scene — morning/night, empty/crowded. The entity stages one at a time.</p>
+      ${variationRows || `<p class="theme-section-desc">No variations yet.</p>`}
+      <div class="llm-field-group" style="margin-top:var(--sp-4);">
+        <label class="llm-label">Add a variation</label>
+        <input type="text" id="scene-variation-key" class="input-field llm-input" placeholder="Name (morning, crowded, dusk…)">
+        <input type="text" id="scene-variation-desc" class="input-field llm-input" placeholder="Description (Early light, stalls just opening)">
+        <input type="file" id="scene-variation-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosStage.addVariation('${
+    escapeHtml(key)
+  }')">Add variation</button>
+        <span id="scene-variation-status" class="settings-status"></span>
+      </div>
+    </section>
+
+    <div class="llm-field-group">
+      <button class="btn" style="color:var(--c-error);" onclick="PsycherosStage.deleteSceneFromUI('${
+    escapeHtml(key)
+  }')">Delete this scene</button>
+    </div>
+
+  </div>
+</div>`;
+}
+
+/**
+ * Per-look edit sub-view (GET /fragments/settings/avatar/looks/:key and
+ * the create mode at /looks/new) — the LLM-profile-edit pattern: one
+ * standalone settings view holding everything a look IS. Identity and
+ * the emote profile override apply to every source; the asset section is
+ * source-conditional (discovered from the look's directory at render
+ * time). Back returns to the Avatar settings page, where the looks hub
+ * lives. All handlers are window.PsycherosAvatar (avatar.js).
+ */
+export function renderLookEditView(
+  look: import("../avatar/mod.ts").Look | null,
+  isDefault: boolean,
+  /** The plugin-owned ASSETS section for custom-source looks (already
+   * section-wrapped; empty for built-ins). */
+  pluginSection = "",
+  /** Plugin-declared sources (every installed one, enabled or not) —
+   * they label the Medium chip and join the create form's options. */
+  pluginSources: PluginAvatarSource[] = [],
+  /** The look's anchor.<ext> filename when one exists (the snapshot
+   * reference), null otherwise. */
+  anchorFile: string | null = null,
+  /** The look's MERGED motion-pool manifest (vrm looks; null
+   * otherwise) — own entries render as the override layer's list. */
+  animationsManifest: {
+    animations: Array<
+      import("../avatar/mod.ts").MotionPoolEntry
+    >;
+    ownCount: number;
+  } | null = null,
+): string {
+  const isNew = look === null;
+  const key = look?.key ?? "";
+
+  const spriteMood = look && look.source === "sprites"
+    ? (() => {
+      const basePreview = look.sprites?.neutral
+        ? `<div class="avatar-settings-preview"><img src="${look.sprites.neutral}" alt="Current base sprite"></div>`
+        : `<p class="theme-section-desc">No base image set — this shows when no emote is active.</p>`;
+      const umbrellaButtons = UMBRELLAS.map(([term, label]) => {
+        const variants = look.moodSprites?.[term]?.length ?? 0;
+        const has = variants > 0
+          ? ` ✓${variants > 1 ? "×" + variants : ""}`
+          : "";
+        // Same pill as the specific-mood chips: pick on the term, red ✕
+        // inside the pill when the family has sprites.
+        const remove = variants > 0
+          ? `<button class="btn" style="border:none;background:transparent;color:var(--c-error);padding:0 0.45rem;cursor:pointer;font-size:var(--font-size-sm);" onclick="PsycherosAvatar.deleteMoodSprite('${term}')" title="Remove the ${term} sprite">✕</button>`
+          : "";
+        return `<span style="display:inline-flex;align-items:center;border:1px solid var(--c-border);border-radius:999px;padding:0.1rem 0.1rem 0.1rem 0.6rem;margin:0 0.25rem 0.25rem 0;gap:0.3rem;">
+          <span style="cursor:pointer;font-size:var(--font-size-sm);" onclick="PsycherosAvatar.pickMoodTerm('${term}')">${label}${has}</span>${remove}
+        </span>`;
+      }).join("");
+      const vocabulary = catalogueByUmbrella();
+      const browserGroups = UMBRELLAS.map(([umbrella, label]) => {
+        const terms = vocabulary[umbrella] ?? [];
+        const chips = terms.map((term) => {
+          const variants = look.moodSprites?.[term]?.length ?? 0;
+          const label = term +
+            (variants > 0 ? ` ✓${variants > 1 ? "×" + variants : ""}` : "");
+          // ONE chip: the term (tap to pick) and — when the term has
+          // sprites — a red ✕ at its right end, INSIDE the same pill, no
+          // divider. The error color marks the ✕ as an action, not a
+          // chip of its own.
+          const remove = variants > 0
+            ? `<button class="btn" style="border:none;background:transparent;color:var(--c-error);padding:0 0.45rem;cursor:pointer;font-size:var(--font-size-sm);" onclick="PsycherosAvatar.deleteMoodSprite('${term}')" title="Remove the ${term} sprite">✕</button>`
+            : "";
+          return `<span style="display:inline-flex;align-items:center;border:1px solid var(--c-border);border-radius:999px;padding:0.1rem 0.1rem 0.1rem 0.6rem;margin:0 0.25rem 0.25rem 0;gap:0.3rem;">
+            <span style="cursor:pointer;font-size:var(--font-size-sm);" onclick="PsycherosAvatar.pickMoodTerm('${term}')">${label}</span>${remove}
+          </span>`;
+        }).join("");
+        return `<details style="margin:0.5rem 0;"><summary class="theme-section-desc">${label} — ${terms.length} specific moods</summary><div style="margin:0.5rem 0;">${chips}</div></details>`;
+      }).join("");
+      return {
+        // The look's sprite ASSET — the base image alone. The mood
+        // sprites are emote machinery and live in the Emotes section.
+        base: `
+    <section class="theme-section">
+      <div class="theme-section-title">Sprites</div>
+      <p class="theme-section-desc">One base image (jpg, png, or webp, up to 8 MB) — mood sprites (Emotes) overlay it while an emote is live.</p>
+      <div class="llm-field-group">
+        <label class="llm-label">Base image</label>
+        ${basePreview}
+        <input type="file" id="look-sprite-neutral-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosAvatar.uploadSpriteFromUI()">Upload base image</button>
+        <span id="look-sprite-status" class="settings-status"></span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-sprite-zoom">Zoom (higher = closer, crops toward the face)</label>
+        <input type="range" id="look-sprite-zoom" min="0.5" max="3" step="0.05" value="${
+          look.spriteZoom ?? 1
+        }" oninput="document.getElementById('look-sprite-zoom-value').textContent = this.value" onchange="PsycherosAvatar.setSpriteZoomFromUI()">
+        <span id="look-sprite-zoom-value">${look.spriteZoom ?? 1}</span>
+      </div>
+    </section>`,
+        mood: `<div class="llm-field-group" style="margin-top:var(--sp-4);">
+        <label class="llm-label">Mood sprites — pick a mood, then upload (jpg, png, or webp).</label>
+        <span class="llm-field-hint">A trailing number in an uploaded filename is a variant take (anger2.png = take 2 of anger).</span>
+        <div>${umbrellaButtons}</div>
+        <p class="theme-section-desc" id="look-mood-picked">No mood picked yet.</p>
+        <input type="file" id="look-mood-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosAvatar.uploadMoodSpriteFromUI()">Upload mood sprite</button>
+        <span id="look-mood-status" class="settings-status"></span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label">Specific Mood Overrides</label>
+        ${browserGroups}
+      </div>`,
+      };
+    })()
+    : null;
+  const spritesSection = spriteMood?.base ?? "";
+  const moodSpriteFields = spriteMood?.mood ?? "";
+
+  const vrmParts = look && look.source === "vrm"
+    ? (() => {
+      const modelNote = look.modelUrl
+        ? `<p class="theme-section-desc">A model is set. Uploading replaces it.</p>`
+        : `<p class="theme-section-desc">No model set yet (.vrm, up to 64 MB, stored locally).</p>`;
+      const ownEntries = (animationsManifest?.animations ?? []).filter((a) =>
+        a.own
+      );
+      const sharedCount = (animationsManifest?.animations ?? []).length -
+        ownEntries.length;
+      const animRows = renderAnimationRows(ownEntries);
+      return {
+        model: `
+    <section class="theme-section">
+      <div class="theme-section-title">3D model</div>
+      <p class="theme-section-desc">A VRM model rendered in the avatar area, with idle motion and blinking.</p>
+      ${modelNote}
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-vrm-zoom">Zoom</label>
+        <input type="range" id="look-vrm-zoom" min="0.5" max="3" step="0.05" value="${
+          look.vrmZoom ?? 1
+        }" oninput="document.getElementById('look-vrm-zoom-value').textContent = this.value" onchange="PsycherosAvatar.setVrmZoomFromUI()">
+        <span id="look-vrm-zoom-value">${look.vrmZoom ?? 1}</span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-vrm-brightness">Brightness</label>
+        <input type="range" id="look-vrm-brightness" min="0.5" max="3" step="0.05" value="${
+          look.vrmBrightness ?? 1
+        }" oninput="document.getElementById('look-vrm-brightness-value').textContent = this.value" onchange="PsycherosAvatar.setVrmBrightnessFromUI()">
+        <span id="look-vrm-brightness-value">${look.vrmBrightness ?? 1}</span>
+      </div>
+      <div class="llm-field-group">
+        <input type="file" id="look-model-file" class="settings-file-input" accept=".vrm">
+        <button class="btn" onclick="PsycherosAvatar.uploadModelFromUI()">Upload model</button>
+        <span id="look-model-status" class="settings-status"></span>
+      </div>
+    </section>`,
+        anim: `
+    <section class="theme-section" id="anim-section" data-pool="own" data-look="${look.key}">
+      <div class="theme-section-title">Animations</div>
+      <p class="theme-section-desc">This look's own clips: a file named like a shared one replaces it for this look; a new name adds to what this look performs. (.bvh or .vrma, up to 24 MB each, batches welcome.)</p>
+      <p class="theme-section-desc">Performs ${
+          sharedCount > 0
+            ? sharedCount + " clips from the shared library"
+            : "nothing shared"
+        }${
+          ownEntries.length ? " plus its own " + ownEntries.length + "." : "."
+        }</p>
+      <div class="llm-field-group">
+        <input type="file" id="anim-file" class="settings-file-input" accept=".bvh,.vrma" multiple>
+        <button class="btn" onclick="PsycherosAvatar.uploadAnimationsFromUI()">Upload animations</button>
+        <span id="anim-status" class="settings-status"></span>
+      </div>
+      <div class="llm-field-group">${
+          animRows ||
+          `<p class="theme-section-desc">No own clips yet — the shared library carries this look as-is.</p>`
+        }</div>
+      ${
+          ownEntries.length
+            ? `<div class="llm-field-group">
+        <button class="btn" onclick="PsycherosAvatar.removeAllLookAnimations()">Remove all of this look's clips</button>
+        <p class="theme-section-desc">Only this look's own files go; the shared library stands.</p>
+      </div>`
+            : ""
+        }
+    </section>`,
+      };
+    })()
+    : { model: "", anim: "" };
+  const vrmSection = vrmParts.model;
+  const animSection = vrmParts.anim;
+
+  const imageSection = look && look.source === "image"
+    ? `
+    <section class="theme-section">
+      <div class="theme-section-title">Image</div>
+      <p class="theme-section-desc">The image shown in the avatar area (jpg, png, or webp, up to 8 MB).</p>
+      ${
+      look.imageUrl
+        ? `<div class="avatar-settings-preview"><img src="${look.imageUrl}" alt="Current avatar image"></div>`
+        : `<p class="theme-section-desc">No image set — the avatar area shows an empty frame.</p>`
+    }
+      <div class="llm-field-group">
+        <input type="file" id="look-image-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosAvatar.uploadFromUI()">Upload image</button>
+        <span id="look-image-status" class="settings-status"></span>
+      </div>
+    </section>`
+    : "";
+
+  // Special emotes — the look's freely named deliberate actions (sprite
+  // looks: artwork images; 3D looks: motion clips in specials/).
+  const specialsSection = look &&
+      (look.source === "sprites" || look.source === "vrm")
+    ? `
+    <section class="theme-section">
+      <div class="theme-section-title">Special emotes</div>
+      <p class="theme-section-desc">${
+      look.source === "vrm"
+        ? "Named actions with their own motion clip (.bvh or .vrma) — free to name, per-look. The entity performs them by name (avatar tool, emote); they never fire automatically."
+        : "Named actions with their own artwork — free to name, per-look. The entity performs them by name (avatar tool, emote); they never fire automatically."
+    }</p>
+      ${
+      Object.keys(look.specialEmotes ?? {}).length
+        ? `<div>${
+          Object.entries(look.specialEmotes).map(([term, takes]) =>
+            `<span style="display:inline-flex;align-items:center;border:1px solid var(--c-border);border-radius:999px;padding:0.1rem 0.1rem 0.1rem 0.6rem;margin:0 0.25rem 0.25rem 0;gap:0.3rem;">
+            <span style="font-size:var(--font-size-sm);">${escapeHtml(term)}${
+              takes.length > 1 ? ` ✓×${takes.length}` : ""
+            }</span>
+            <button class="btn" style="border:none;background:transparent;color:var(--c-error);padding:0 0.45rem;cursor:pointer;font-size:var(--font-size-sm);" onclick="PsycherosAvatar.deleteSpecialEmote('${
+              escapeHtml(term)
+            }')" title="Remove ${escapeHtml(term)}">✕</button>
+          </span>`
+          ).join("")
+        }</div>`
+        : `<p class="theme-section-desc">None yet.</p>`
+    }
+      <div class="llm-field-group" style="margin-top:var(--sp-4);">
+        <input type="text" id="look-special-name" class="input-field llm-input" placeholder="Name (e.g. tip-hat, sit, wink)">
+        <input type="file" id="look-special-file" class="settings-file-input" accept="${
+      look.source === "vrm" ? ".bvh,.vrma" : ".jpg,.jpeg,.png,.webp"
+    }">
+        <button class="btn" onclick="PsycherosAvatar.uploadSpecialFromUI()">Upload</button>
+        <span id="look-special-status" class="settings-status"></span>
+      </div>
+    </section>`
+    : "";
+
+  const emotesSection = `${
+    isNew ? "" : `
+    <section class="theme-section">
+      <div class="theme-section-title">Emotes</div>
+      <p class="theme-section-desc">Individual emote settings, by default inherits global Avatar settings.</p>
+      <div class="llm-field-group">
+        <select id="look-emote-trigger" class="input-field llm-input" onchange="PsycherosAvatar.saveLookView()">
+          <option value=""${
+      !look.emoteTrigger ? " selected" : ""
+    }>Inherit global</option>
+          <option value="speech"${
+      look.emoteTrigger === "speech" ? " selected" : ""
+    }>While speaking (voice)</option>
+          <option value="messages"${
+      look.emoteTrigger === "messages" ? " selected" : ""
+    }>Every message</option>
+          <option value="never"${
+      look.emoteTrigger === "never" ? " selected" : ""
+    }>Never — only the entity's own emote calls</option>
+        </select>
+      </div>
+      ${
+      look.source === "vrm"
+        ? `<div class="llm-field-group">
+        <label class="llm-label">Display for</label>
+        <div style="display:flex;align-items:center;gap:var(--sp-2);">
+          <input type="number" id="look-emote-loops" class="input-field llm-input" style="max-width:90px;" min="1" max="10" value="${
+          look.emoteWindowLoops ?? ""
+        }" onchange="PsycherosAvatar.saveLookView()">
+          <span>loops</span>
+        </div>
+      </div>`
+        : look.source === "sprites"
+        ? `<div class="llm-field-group">
+        <label class="llm-label">Display for</label>
+        <div style="display:flex;align-items:center;gap:var(--sp-2);">
+          <input type="number" id="look-emote-seconds" class="input-field llm-input" style="max-width:90px;" min="1" max="60" value="${
+          look.emoteWindowSeconds ?? ""
+        }" onchange="PsycherosAvatar.saveLookView()">
+          <span>seconds</span>
+        </div>
+      </div>`
+        : ""
+    }
+      ${moodSpriteFields}
+    </section>`
+  }`;
+
+  // The snapshot reference — what generate_image's snapshot mode sends
+  // when the entity photographs this moment wearing this look. Flat-art
+  // looks already carry sendable art; model looks need this upload.
+  const anchorSection = look
+    ? `
+    <section class="theme-section">
+      <div class="theme-section-title">Snapshot reference</div>
+      <p class="theme-section-desc">${
+      look.source === "vrm" ||
+        !["image", "sprites", "vrm"].includes(look.source)
+        ? "Image generators can't be sent this look's model — upload a flat reference image of this character, and snapshot images come out as them."
+        : "Optional — by default this look's own art is what snapshots reference; an uploaded image overrides it."
+    }</p>
+      ${
+      anchorFile
+        ? `<div class="avatar-settings-preview"><img src="/avatar-assets/looks/${
+          escapeHtml(look.key)
+        }/${escapeHtml(anchorFile)}" alt="Snapshot reference"></div>`
+        : `<p class="theme-section-desc">${
+          look.source === "vrm" ||
+            !["image", "sprites", "vrm"].includes(look.source)
+            ? "No reference set — snapshots of this look won't include a reference of me."
+            : "Using this look's own art."
+        }</p>`
+    }
+      <div class="llm-field-group">
+        <input type="file" id="look-anchor-file" class="settings-file-input" accept=".jpg,.jpeg,.png,.webp">
+        <button class="btn" onclick="PsycherosAvatar.uploadAnchorFromUI()">Upload reference</button>
+        ${
+      anchorFile
+        ? `<button class="btn" style="color:var(--c-error);" onclick="PsycherosAvatar.removeAnchorFromUI()">Remove</button>`
+        : ""
+    }
+        <span id="look-anchor-status" class="settings-status"></span>
+      </div>
+    </section>`
+    : "";
+
+  // The create form's custom-pipeline options: one per source an enabled
+  // plugin declares, named for the plugin. A plugin that brings several
+  // pipelines adds the id, or its options would read the same.
+  const pipelineOptions = pluginSources
+    .filter((p) => p.enabled)
+    .map((p) =>
+      `\n          <option value="${escapeHtml(p.source)}">${
+        escapeHtml(p.pluginName)
+      }${
+        pluginSources.filter((o) => o.pluginName === p.pluginName).length > 1
+          ? ` (${escapeHtml(p.source)})`
+          : ""
+      }</option>`
+    )
+    .join("");
+
+  return `<div class="settings-view">
+  <div class="settings-header">
+    <div class="settings-header-row">
+      ${renderSettingsBackButton("/fragments/settings/avatar")}
+      <div>
+        <h1 class="settings-title">Stage</h1>
+        <p class="settings-desc">${
+    look
+      ? escapeHtml(look.name) +
+        (isDefault ? " — the everyday default look" : "")
+      : "New look"
+  }</p>
+      </div>
+    </div>
+  </div>
+  <div class="settings-content" id="settings-content" data-edit-url="/fragments/settings/avatar/looks/${
+    escapeHtml(key)
+  }">${
+    isNew
+      ? ""
+      : `<input type="hidden" id="look-key" value="${escapeHtml(key)}">`
+  }
+
+    <section class="theme-section">
+      <div class="theme-section-title">${
+    isNew ? "Create a look" : "Details"
+  }</div>
+      <p class="theme-section-desc">${
+    isNew
+      ? "Name it and pick its medium — the look is born empty; upload its assets on the next screen. Creating does not change the everyday default."
+      : "The name and description of the look is visible to the entity."
+  }</p>
+      ${
+    isNew
+      ? `<div class="llm-field-group">
+        <label class="llm-label" for="look-name">Name</label>
+        <input type="text" id="look-name" class="input-field llm-input" placeholder="Name (e.g. evening wear)">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-source">Medium</label>
+        <select id="look-source" class="input-field llm-input">
+          <optgroup label="Built in">
+            <option value="sprites">Sprite set</option>
+            <option value="vrm">3D model (VRM)</option>
+            <option value="image">Single image</option>
+          </optgroup>${
+        pipelineOptions
+          ? `\n          <optgroup label="Custom pipelines (from plugins)">${pipelineOptions}
+        </optgroup>`
+          : ""
+      }
+        </select>
+        <span class="llm-field-hint" style="display:block;">A sprite set, 3D model or single image is drawn by Psycheros itself. Anything else — Live2D, a PNGTuber app, another renderer — is a custom pipeline: a plugin adds it to this list, and disabling that plugin takes it off. <a href="${AVATAR_PIPELINE_GUIDE}" target="_blank" rel="noopener">Connecting a custom avatar pipeline</a> has a template.</span>
+      </div>
+      <div class="llm-field-group">
+        <button class="btn btn--primary" onclick="PsycherosAvatar.createLookFromUI()">Create look</button>
+        <span id="look-create-status" class="settings-status"></span>
+      </div>`
+      : `<div class="llm-field-group">
+        <label class="llm-label">Medium</label>
+        <span style="display:inline-block;border:1px solid var(--c-border);border-radius:12px;padding:0.1rem 0.6rem;">${
+        sourceLabel(look.source, pluginSources)
+      }</span>
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-name">Name</label>
+        <input type="text" id="look-name" class="input-field llm-input" value="${
+        escapeHtml(look.name)
+      }" onchange="PsycherosAvatar.saveLookView()">
+      </div>
+      <div class="llm-field-group">
+        <label class="llm-label" for="look-desc">Description</label>
+        <textarea id="look-desc" rows="3" style="width:100%;" class="input-field llm-input" placeholder="One-line description, shown to the entity with this look" onchange="PsycherosAvatar.saveLookView()">${
+        escapeHtml(look.description ?? "")
+      }</textarea>
+      </div>`
+  }
+    </section>
+
+    ${imageSection}
+    ${spritesSection}
+    ${vrmSection}
+    ${anchorSection}
+    ${emotesSection}
+    ${specialsSection}
+    ${animSection}
+    ${pluginSection}
+${
+    isNew ? "" : `
+    <div style="display:flex;gap:var(--sp-2);flex-wrap:wrap;align-items:center;">
+      <button class="btn" style="color:var(--c-error);" id="look-delete-btn" onclick="PsycherosAvatar.deleteLook('${
+      escapeHtml(key)
+    }', this)">Delete look</button>
+      <span id="look-status" class="settings-status"></span>
+    </div>`
+  }
+
+  </div>
+</div>`;
 }
 
 export function renderFluxSettings(
@@ -12192,6 +14960,18 @@ export function renderFluxSettings(
             ${profileOptions}
           </select>
           <span class="llm-field-hint">Supplies the Ego model — the profile's main model speaks for the entity in Flux. Each Subconscious job gets its model in the Hookups tab.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="theme-section">
+      <div class="theme-section-title">Custom Instructions</div>
+      <p class="theme-section-desc">Instructions for the entity while Flux is on. Added to their context inside the Flux block on each turn in the conversation hosting Flux.</p>
+      <div class="llm-fields">
+        <div class="llm-field">
+          <textarea id="flux-custom-instructions" class="input-field llm-input" rows="4" placeholder="e.g. Weigh what surfaces from Flux as a feeling, not a fact...">${
+    escapeHtml(settings.customInstructions ?? "")
+  }</textarea>
         </div>
       </div>
     </section>
@@ -12343,11 +15123,12 @@ export function renderFluxSettings(
       "0.05",
     )
   }</div>
-        <div class="llm-field"><label for="flux-th-window">Corroboration window (ms)</label>${
+        <div class="llm-field"><label for="flux-th-window">Corroboration window (minutes)</label>${
     num(
       "flux-th-window",
-      settings.promotionThresholds.corroborationWindowMs,
-      10000,
+      settings.promotionThresholds.corroborationWindowMs / 60000,
+      0.1,
+      "0.1",
     )
   }</div>
       </div>

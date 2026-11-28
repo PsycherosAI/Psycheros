@@ -2,6 +2,41 @@
 
 Detailed documentation for Psycheros web UI features.
 
+## Avatar Display
+
+A companion avatar renders as a full-bleed underlay behind the conversation (one
+glass panel; the mode only picks its geometry). Design history + traps:
+[`docs/design/avatar-surface.md`](design/avatar-surface.md).
+
+- **Modes:** off (default) / visual novel (avatar above an edge-to-edge,
+  fixed-third message panel) / side by side (≥900px: transparent conversation
+  column on one side, avatar centered in the open area; below the breakpoint it
+  stacks like visual novel with no JS). Toggled from the action drawer (cycles)
+  or Settings > Avatar Display.
+- **Sources:** image (single stand-in), sprite set (neutral/speaking/thinking,
+  swapped automatically from client signals — thinking while a reply streams,
+  speaking while voice plays), VRM model (three.js + three-vrm, vendored under
+  `web/vendor/`; blink, breathing, look-at-camera, mode-adaptive framing).
+  Out-of-tree sources register via `window.PsycherosAvatar.registerSource`; in
+  the create-look form they sit under **Custom pipelines (from plugins)**, named
+  for the plugin that declares them — the author's guide, with a template
+  plugin, is [`avatar-pipelines.md`](avatar-pipelines.md).
+- **Mood emotes:** each entity turn is scored (thinking trace if present, else
+  the message) and the avatar's expression follows it per conversation —
+  last-wins, held between messages, never bleeding across conversations. Six
+  umbrella sprites (joy/sadness/anger/fear/surprise/affection) cover the whole
+  emotion catalogue; any specific term (desire, terror, relief…) is a drop-in
+  override. Requires the mood model from Settings > Flux (Flux does not need to
+  be enabled).
+- **Per-mode knobs:** VN text size + message spacing, side conversation width,
+  VRM zoom — sliders in Settings, persisted per install, applied live.
+- **Voice calls dock** to the bottom when the surface is on (avatar stays
+  visible, messages hidden for the call): a compact one-row bar (status +
+  single-line transcript ticker + small controls; mobile-first — status and
+  transcript shrink so the controls never wrap), with a thumb-sized hold-to-talk
+  pill (a third of the screen wide) below when push-to-talk is on. The
+  fullscreen overlay is unchanged when the surface is off.
+
 ## What's New Splash
 
 After an update, a full-screen overlay shows the release notes (and the owner's
@@ -592,10 +627,10 @@ auto-caption flow), `web/css/components.css` (`.attach-btn`,
 Settings > Vision provides three tabs:
 
 **Generators** — Card grid for managing image generation provider slots
-(OpenRouter, Gemini, Venice AI, NanoGPT). Each card links to a config form for
-provider, model, API key, default params, and NSFW toggle. Includes captioning
-config section (provider, API key, model). Uses HTMX-driven tabs with OOB swaps
-for active state.
+(OpenRouter, Gemini, Venice AI, NanoGPT, self-hosted gateway, NovelAI, SD-WebUI,
+ComfyUI). Each card links to a config form for provider, model, API key, default
+params, and NSFW toggle. Includes captioning config section (provider, API key,
+model). Uses HTMX-driven tabs with OOB swaps for active state.
 
 **Anchors** — List of labeled reference images used as style/character guides by
 the `generate_image` tool. Each anchor shows a thumbnail, editable label and
@@ -665,6 +700,9 @@ profile management and embedding model configuration under one shell with tabs.
   toggle)
 - Sampling parameters: temperature, top-p, top-k, frequency penalty, presence
   penalty
+- "Use the model's default sampling" switch (off by default): when on, no
+  sampling parameters are sent and the model uses its own defaults — for models
+  that reject them, such as newer Claude models
 - Token limits: max tokens, context length
 - Thinking toggle for chain-of-thought reasoning (sent as
   `thinking: { type: "enabled" }` to the API)
@@ -823,48 +861,71 @@ settings (passed through from the Psycheros environment).
 
 ### Entity Data Export & Import
 
-Settings → System Admin → Entity Data tab. Organized into three sections:
+Settings → System Admin → Entity Data tab. Two sections:
 
-- **Export Entity Data** — full backup as a downloadable zip
-- **Psycheros Instance Transfer** — restore/transfer from another Psycheros
-  instance
-- **entity-loom Data Migration** — import data from external platforms (ChatGPT,
-  SillyTavern, etc.) processed through entity-loom
+- **Export** — one zip with the parts ticked, and a file name that says what is
+  inside
+- **Import** — bring an archive back; **Restore Conversations** beside it merges
+  a `conversations.json` without touching anything else
 
-**Export** produces a zip containing:
+**Export** offers three parts, each with its size, any combination in one
+archive:
 
-- `entity-core/` — identity files, memories (daily/weekly/monthly/yearly/
-  significant), knowledge graph (SQLite + JSON export)
-- `psycheros/` — conversations + messages, lorebooks, vault documents, generated
-  images, anchor image metadata
-- `manifest.json` — schema version, timestamp, per-part status, item counts
+- **Entity** — `entity-core/` (identity files, memories, knowledge graph) and
+  `psycheros/`: conversations + messages with each message's deleted or
+  glitch-flagged state and each conversation's kind, lorebooks, pulses, the
+  memory bookkeeping, vault documents, image thumbnails, anchor images, plugins
+  without their secrets, custom tools, skills (the generated handbook excepted)
+  and what each conversation wears (`conversation-staging.json`).
+- **Media** — the big files: full-size images (wherever the library lives), the
+  avatar's looks with the shared animation pool, scenes, sound clips.
+- **Settings** — every settings file at the top of `.psycheros/`, API keys and
+  bot tokens included, plus `plugin-secrets/`, `plugin-state/`, the theme's
+  backgrounds and the uploaded font.
+
+The archive is named
+`<entity>-export-<parts joined with +>[-without-entity-core]-<date>.zip` and
+written as a stream, so the media part has no size ceiling. The Export button
+opens it as a link in a new tab, so the browser itself saves it to disk in every
+browser — nothing holds the archive in memory. `manifest.json` records the parts
+and counts. Design and history:
+[`design/entity-export.md`](design/entity-export.md).
 
 If entity-core data is unavailable (MCP disconnected, entity-core crashed, or
 MCP disabled), the export will:
 
 1. Attempt an automatic MCP restart and retry
-2. If the retry also fails, show a warning with two options:
-   - **Export Anyway** — produces a Psycheros-only zip (no identity, memories,
-     or knowledge graph)
-   - **Cancel** — stops so you can fix the entity-core connection first
+2. If the retry also fails, the tab that opened shows a page with two options:
+   - **Download without entity-core** — the archive without identity, memories
+     or knowledge graph; the name says `-without-entity-core-`
+   - **Close this tab** — fix the entity-core connection and try again
 
 The manifest records `parts.entity_core: false` and `entity_core_error` when
 entity-core data is missing, so imported archives are always auditable.
 
-**Full Overwrite Import** accepts the same zip format. It clears existing
-Psycheros data (conversations, lorebooks, vault, images) before restoring, then
-sends entity-core data through MCP's `entity_import` tool. After a successful
-import, a sync pull runs on the existing MCP connection (the import handler
-reopens DB connections internally, so no restart is needed). MCP is restarted
-only as a fallback if the pull fails.
+**Import** restores the archive's parts in a fixed order. Settings first — they
+say where the media belongs, since the image library's folder is a setting —
+with every file they replace copied under
+`.psycheros/backups/settings-<stamp>/`; they take effect after a restart, which
+the result says. Then media, as a merge: a file with the same name is replaced,
+nothing is deleted. Then the entity part, which clears the existing Psycheros
+data (conversations, lorebooks, vault, images) before restoring, then sends
+entity-core data through MCP's `entity_import` tool. After a successful import,
+a sync pull runs on the existing MCP connection (the import handler reopens DB
+connections internally, so no restart is needed). MCP is restarted only as a
+fallback if the pull fails. An archive from an earlier version is the entity
+part alone and restores as it did.
 
-Wrapped zips — everything nested under a single top-level folder, with
-`manifest.json` at `<folder>/manifest.json` instead of the root — are
-auto-detected and flattened before import. This happens when Windows "Send to →
-Compressed folder" is invoked on an extracted folder rather than its contents,
-and from some cloud-sync re-packaging. Ambiguous layouts (multiple top-level
-folders, or a mix of root files and a wrapper) are rejected with the standard
-"missing manifest.json" error rather than guessed at.
+The import clears the search indexes that described the old data. Vault
+documents are re-indexed before it finishes, so the vault is searchable at once;
+chat-memory search is rebuilt in the background for every restored message, and
+the same pass runs at each daemon start for any message that has no embedding —
+an install imported before this existed heals itself.
+
+The upload is streamed to a file and read entry by entry, each checked against
+its recorded size and checksum. Through a proxy that caps uploads (Cloudflare:
+100 MB on its common plans) an archive larger than that cannot be imported; the
+page warns above 90 MB.
 
 **Restore Conversations** merges conversation history from a standalone
 `conversations.json` file (found inside a Psycheros export zip at
@@ -877,16 +938,14 @@ restore chats correctly.
 
 **API endpoints:**
 
-- `POST /api/admin/entity-data/export` — full export; zip filename includes the
-  entity name (e.g. `my-entity-export-2026-06-01T12-34-56.zip`). Returns zip or
-  partial error JSON
-- `POST /api/admin/entity-data/export?partial=1` — skip entity-core, export
-  Psycheros-only data
-- `POST /api/admin/entity-data/import` — full overwrite import from zip
-- `POST /api/admin/entity-data/restore-conversations` — additive merge from
+- `GET /api/admin/entity-data/export/sizes` — what each part would hold
+- `POST /api/admin/entity-data/export?parts=entity,media,settings` — one archive
+  with the asked-for parts, streamed; `?partial=1` leaves out entity-core's data
+- `POST /api/admin/entity-data/import` — restore an archive: settings, then
+  media, then the entity part
+- `POST /api/admin/entity-data/restore-conversations` — additive merge from a
   conversations.json file (multipart form: `file`, `embed`). Streaming NDJSON
-  response with phases: `db` → `embed` → `done`
-- `GET /fragments/admin/entity-data` — Entity Data tab HTML fragment
+  with real-time progress.
 
 ## Knowledge Graph Editor
 
@@ -1022,7 +1081,7 @@ navigation pattern.
   memory chunks are pulled into context automatically each turn (1–50, default
   10). Both stored in `.psycheros/memory-settings.json`. Instructions are
   written in first-person from the entity's perspective — these shape what the
-  entity remembers and how it expresses it. The RAG limit only affects the eager
+  entity remembers and how they express it. The RAG limit only affects the eager
   every-turn memory pull; the on-demand `memory_recall` tool,
   conversation-history RAG, and knowledge graph keep their own limits. Defaults:
   empty instructions, 10 chunks.
@@ -1083,7 +1142,7 @@ navigation pattern.
 ## Pulse System
 
 Autonomous prompt scheduling system accessible via Settings → Pulse in the
-sidebar. The entity can act on its own initiative by processing user-defined
+sidebar. The entity can act on their own initiative by processing user-defined
 prompts on schedules, timers, or external triggers.
 
 **Features:**
@@ -1191,8 +1250,8 @@ savePulse, updatePulseTriggerFields, pulse_complete handler),
 
 ## Situational Awareness
 
-Real-time signal feeds injected into the entity's context every turn, giving it
-awareness of the user's presence and environment. Access via Settings →
+Real-time signal feeds injected into the entity's context every turn, giving
+them awareness of the user's presence and environment. Access via Settings →
 Situational Awareness in the sidebar.
 
 **Settings UI:**
@@ -1226,12 +1285,16 @@ Situational Awareness in the sidebar.
   devices, and BLE devices are currently connected. A server-side
   `DeviceStatusCache` probes Lovense Connect and Intiface Central every 30
   seconds in the background; home devices are read from settings (static
-  config); BLE devices are read from the DeviceBridge singleton (live WebSocket
-  connections). Each Lovense toy entry also carries its supported `functions`
-  (e.g. `vibrate, thrusting`) when the Connect app reports them, so the entity
-  knows what it can drive. The entity sees connected devices without needing to
-  call a discover tool. The section is omitted from the SA block entirely when
-  no devices are connected or configured.
+  config). Bluetooth devices (`<ble>`) come from two places: bridge apps
+  connected over the wearable WebSocket, named by their device profile, and the
+  DeviceBridge singleton (the browser gateway). Each says `last_seen`, when a
+  reading last arrived from it — a bridge app reports its own connection, not
+  whether the device is still in Bluetooth range. Each Lovense toy entry also
+  carries its supported `functions` (e.g. `vibrate, thrusting`) when the Connect
+  app reports them, so the entity knows what they can drive. The entity sees
+  connected devices without needing to call a discover tool. The section is
+  omitted from the SA block entirely when no devices are connected or
+  configured.
 
 - **Device Preferences** — Custom instructions configured per integration
   (Lovense or Intiface) in External Connections → Intimacy. Each section has a
@@ -1268,6 +1331,9 @@ custom identity files and before lorebook/RAG content:
     <home>
       <device name="Coffee Maker" type="shelly-plug" />
     </home>
+    <ble>
+      <device name="Watch" type="watch" last_seen="just now" />
+    </ble>
   </connected_devices>
   <lovense_preferences>Start slow, ramp up gradually, prefer pattern mode</lovense_preferences>
   <toy_preferences>Use gentle vibration, check in before escalating</toy_preferences>

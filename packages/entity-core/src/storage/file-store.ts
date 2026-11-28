@@ -67,9 +67,13 @@ async function atomicWriteAndVerify(
 
 /**
  * Merge incoming daily memory content with existing content.
- * Deduplicates by [chat:id] tag — bullets referencing the same chat are skipped.
- * Bullets without a chat ID are always appended (cannot deduplicate).
- * Preserves the existing title line.
+ * Deduplicates by [chat:id] tag — a bullet naming a chat already in the file
+ * is skipped. Bullets without a chat ID are always appended (cannot
+ * deduplicate). Preserves the existing title line.
+ *
+ * Only the file on disk decides what is a duplicate. The incoming batch is
+ * one summarization's work and lands whole: registering its chat ids while
+ * walking it let a chat's first bullet shadow every later one.
  */
 function mergeDailyContent(existing: string, incoming: string): string {
   // Extract title from whichever source has one
@@ -98,7 +102,6 @@ function mergeDailyContent(existing: string, incoming: string): string {
     // Keep if no chat ID (can't dedup) or none of its chat IDs already exist
     if (chatIds.length === 0 || !chatIds.some((id) => seenChatIds.has(id))) {
       existingBullets.push(bullet);
-      for (const id of chatIds) seenChatIds.add(id);
     }
   }
 

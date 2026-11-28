@@ -12,9 +12,11 @@
 import type { HomeSettings } from "../llm/home-settings.ts";
 import type { LovenseSettings } from "../llm/lovense-settings.ts";
 import type { ButtplugSettings } from "../llm/buttplug-settings.ts";
+import type { BLESettings } from "../llm/ble-settings.ts";
 import { getDeviceBridge } from "./device-bridge.ts";
 import type { DeviceSensorState } from "../wearable/types.ts";
 import { getWearableDataCache } from "../wearable/cache.ts";
+import { getWearableConnectionManager } from "../wearable/connection-manager.ts";
 import {
   type LovenseToyWire,
   normalizeToyFunctions,
@@ -56,11 +58,15 @@ export interface HomeDeviceInfo {
   type: string;
 }
 
-/** A connected BLE device (from the device bridge). */
+/** A connected Bluetooth device: one a bridge app reports, or one the
+ * browser gateway holds. */
 export interface BLEDeviceInfo {
   id: string;
   name: string;
+  /** Free text from the device's profile; empty when it has none. */
   type: string;
+  /** When this device last sent something (epoch ms), when known. */
+  lastSeen?: number;
 }
 
 /** Combined snapshot for SA consumption. */
@@ -90,15 +96,19 @@ export class DeviceStatusCache {
   private readonly homeSettings: () => HomeSettings | undefined;
   private readonly lovenseSettings: () => LovenseSettings | undefined;
   private readonly buttplugSettings: () => ButtplugSettings | undefined;
+  private readonly bleSettings: () => BLESettings | undefined;
 
   constructor(opts: {
     homeSettings: () => HomeSettings | undefined;
     lovenseSettings: () => LovenseSettings | undefined;
     buttplugSettings: () => ButtplugSettings | undefined;
+    /** Names and types of the Bluetooth devices a bridge app reports. */
+    bleSettings?: () => BLESettings | undefined;
   }) {
     this.homeSettings = opts.homeSettings;
     this.lovenseSettings = opts.lovenseSettings;
     this.buttplugSettings = opts.buttplugSettings;
+    this.bleSettings = opts.bleSettings ?? (() => undefined);
   }
 
   /**
@@ -113,10 +123,6 @@ export class DeviceStatusCache {
       ?.filter((d) => d.enabled)
       .map((d) => ({ name: d.name, type: d.type })) ?? [];
 
-    // BLE devices: read from device bridge (live connections)
-    const bridge = getDeviceBridge();
-    const bleDevices: BLEDeviceInfo[] = bridge.connectedDeviceList;
-
     // Wearable devices: read from wearable data cache
     const wearableCache = getWearableDataCache();
     const wearableDevices: Record<string, DeviceSensorState> = {};
@@ -124,6 +130,28 @@ export class DeviceStatusCache {
       const state = wearableCache.getDevice(deviceId);
       if (state) wearableDevices[deviceId] = state;
     }
+
+    // Bluetooth devices, one entry each: the ones the browser gateway holds
+    // (when it last heard them) and the ones a bridge app is connected for
+    // (named by their profile). A device known to both is listed once.
+    const bridge = getDeviceBridge();
+    const roster = new Map<string, BLEDeviceInfo>();
+    for (const d of bridge.connectedDeviceList) {
+      const last = bridge.getRecentData(d.id, 1)[0];
+      roster.set(d.id, { ...d, lastSeen: last?.timestamp });
+    }
+    const profiles = this.bleSettings()?.devices ?? [];
+    for (const id of getWearableConnectionManager().connectedDeviceIds) {
+      const profile = profiles.find((p) => p.id === id);
+      const known = roster.get(id);
+      roster.set(id, {
+        id,
+        name: profile?.name || known?.name || id,
+        type: profile?.type || known?.type || "",
+        lastSeen: wearableCache.getDevice(id)?.lastSeen ?? known?.lastSeen,
+      });
+    }
+    const bleDevices = [...roster.values()];
 
     return {
       lovense: this.lovenseStatus,

@@ -12,6 +12,7 @@
 
 import type { Tool } from "../../../../src/tools/types.ts";
 import { getGoogleClient, getHookCache } from "../plugin-state.ts";
+import { dateOnlyLabel, formatDateTimeLabel } from "../date-format.ts";
 import {
   batchCompleteTasks,
   batchDeleteTasks,
@@ -399,7 +400,7 @@ function formatTask(task: Task): string {
   if (task.status) lines.push(`Status: ${task.status}`);
   if (task.due) lines.push(`Due: ${formatDueDate(task.due)}`);
   if (task.completed) {
-    lines.push(`Completed: ${new Date(task.completed).toLocaleString()}`);
+    lines.push(`Completed: ${formatDateTimeLabel(new Date(task.completed))}`);
   }
   if (task.notes) {
     lines.push("");
@@ -409,28 +410,12 @@ function formatTask(task: Task): string {
   return lines.join("\n");
 }
 
-/** Format a task due date from UTC midnight to a human-readable date. */
+/** Format a task due date: weekday + date, display timezone. Date-only
+ * strings keep their UTC components (no timezone shift — midnight UTC
+ * July 22 = July 21 5PM PDT); full timestamps render in the display tz. */
 function formatDueDate(dueIso: string): string {
-  // Task due dates are stored at midnight UTC. Use UTC date components
-  // to avoid timezone shifting (midnight UTC July 22 = July 21 5PM PDT).
-  const d = new Date(dueIso);
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  const month = months[d.getUTCMonth()] ?? "?";
-  const day = d.getUTCDate();
-  return `${month} ${day}`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dueIso)) return dateOnlyLabel(dueIso);
+  return formatDateTimeLabel(new Date(dueIso));
 }
 
 function missingField(toolCallId: string, field: string) {

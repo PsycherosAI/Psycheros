@@ -1,6 +1,6 @@
 {
   "name": "@psycheros/daemon",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "exports": "./src/main.ts",
   "imports": {
     "marked": "npm:marked@^15",
@@ -23,7 +23,8 @@
   "lint": {
     "exclude": [
       "web/lib/",
-      "web/js/"
+      "web/js/",
+      "web/vendor/"
     ],
     "rules": {
       "exclude": [
@@ -34,7 +35,8 @@
   "fmt": {
     "exclude": [
       "web/lib/",
-      "web/js/"
+      "web/js/",
+      "web/vendor/"
     ]
   }
 }

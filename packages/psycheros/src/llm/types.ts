@@ -25,6 +25,12 @@ export interface LLMConfig {
   /** Whether to enable chain-of-thought reasoning */
   thinkingEnabled: boolean;
   /**
+   * Reasoning effort level (e.g. "low" | "medium" | "high" | "max").
+   * Only sent when the model family accepts the value — see
+   * filterReasoningEffort. Takes effect only while thinkingEnabled.
+   */
+  reasoningEffort?: string;
+  /**
    * Whether I thread my reasoning_content back to the next inference call
    * within one entity turn (between tool-call iterations). Resolved from the
    * profile's `persistentReasoningIntraTurn` tri-state — `"auto"` uses the
@@ -51,6 +57,8 @@ export interface LLMConfig {
   presencePenalty?: number;
   /** Default max tokens for responses */
   maxTokens?: number;
+  /** When true I send no sampling parameters at all — the model uses its own defaults */
+  useDefaultSampling?: boolean;
   /** Timeout in ms for the initial API connection (default: 180000) */
   connectTimeout?: number;
   /** Timeout in ms waiting for the first stream chunk after connection (default: 180000) */
@@ -81,7 +89,19 @@ export interface ChatImageUrlPart {
   };
 }
 
-export type ChatContentPart = ChatTextPart | ChatImageUrlPart;
+/** Audio for a model that takes it itself — base64 with its format. */
+export interface ChatInputAudioPart {
+  type: "input_audio";
+  input_audio: {
+    data: string;
+    format: "wav" | "mp3";
+  };
+}
+
+export type ChatContentPart =
+  | ChatTextPart
+  | ChatImageUrlPart
+  | ChatInputAudioPart;
 export type ChatContent = string | ChatContentPart[];
 
 export interface ChatMessage {
@@ -126,6 +146,8 @@ export interface ChatRequest {
     max_tokens?: number;
     exclude?: boolean;
   };
+  /** OpenAI / Z.ai: reasoning effort level (low | medium | high | max) */
+  reasoning_effort?: string;
   tools?: ToolDefinition[];
   tool_choice?: "auto";
   temperature?: number;

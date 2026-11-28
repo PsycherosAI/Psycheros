@@ -1,0 +1,504 @@
+/* ==========================================================================
+   Audio clips and files
+   (docs/design/audio-clips.md)
+
+   Three parts: the Send button and the recorder it can become, the recording
+   bar, and the players in the thread. Colours come from the theme tokens only.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   The Send button, which can become the microphone
+   The chat bar's slot always holds Send — it is never a microphone by
+   default. While audio clips are enabled on the Audio settings page AND
+   something can hear a clip (`body.mic-available`, set by psycheros.js), a
+   press on Send over an empty box turns the button into the microphone under
+   the finger (`is-hold-mic`, added by audio.js), and holding it records; the
+   recording bar then takes over. The first rule only keeps a finger that
+   starts on Send from scrolling the page, so the slide-to-cancel and
+   slide-to-lock gestures stay ours. With text, an attachment waiting, the
+   Stop button or a live call, none of this applies and Send is only Send.
+   -------------------------------------------------------------------------- */
+
+body.mic-available:not(.voice-active) .input-container:has(> #message-input:placeholder-shown):not(:has(.stop-btn)):not(:has(#message-input:disabled)):not(.has-attachment) > .send-btn,
+.send-btn.is-hold-mic {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* The arrow gives way to a microphone of the same weight. The page script
+   rewrites the button's inside when it becomes the Stop button, so the
+   microphone is drawn here and not in the markup. */
+.send-btn.is-hold-mic svg {
+  display: none;
+}
+
+.send-btn.is-hold-mic::after {
+  content: "";
+  width: 18px;
+  height: 18px;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z'/%3E%3Cpath d='M19 10v2a7 7 0 0 1-14 0v-2'/%3E%3Cline x1='12' y1='19' x2='12' y2='23'/%3E%3Cline x1='8' y1='23' x2='16' y2='23'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z'/%3E%3Cpath d='M19 10v2a7 7 0 0 1-14 0v-2'/%3E%3Cline x1='12' y1='19' x2='12' y2='23'/%3E%3Cline x1='8' y1='23' x2='16' y2='23'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+/* --------------------------------------------------------------------------
+   The `+` sheet: a photo, or an audio file
+   -------------------------------------------------------------------------- */
+
+.input-area {
+  position: relative;
+}
+
+.attach-sheet {
+  position: absolute;
+  left: var(--sp-2);
+  bottom: calc(100% - var(--sp-1));
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 176px;
+  padding: var(--sp-1);
+  background-color: var(--c-bg-raised);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.attach-sheet[hidden] {
+  display: none;
+}
+
+.attach-sheet-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--c-fg);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.attach-sheet-item:hover {
+  background-color: var(--c-bg-hover);
+}
+
+.attach-sheet-item svg {
+  color: var(--c-fg-muted);
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Recording. While a finger or a mouse button holds Send the bar shows the
+   clock and the lock to slide onto; locked, it runs on its own and offers
+   discard and Done. A clip that is kept waits under the box for Send.
+   -------------------------------------------------------------------------- */
+
+.record-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--input-height);
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+  background-color: var(--c-bg-sunken);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+}
+
+.record-bar[hidden] {
+  display: none;
+}
+
+.input-area.is-recording .input-container,
+.input-area.is-recording .attachment-preview {
+  display: none;
+}
+
+.record-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background-color: var(--c-error);
+  flex-shrink: 0;
+  animation: audio-record-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes audio-record-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.record-time {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-size-sm);
+  color: var(--c-fg);
+  min-width: 2.6em;
+}
+
+.record-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--c-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record-bar.is-cancel {
+  border-color: var(--c-error);
+  background-color: var(--c-error-subtle);
+}
+
+.record-bar.is-cancel .record-hint {
+  color: var(--c-fg);
+}
+
+.record-lock,
+.record-cancel,
+.record-done {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.record-bar.is-holding .record-lock {
+  display: flex;
+  background: none;
+  color: var(--c-fg-muted);
+}
+
+.record-bar.is-holding.is-lock-armed .record-lock {
+  color: var(--c-accent);
+  background-color: var(--c-accent-subtle);
+}
+
+.record-bar.is-locked .record-cancel,
+.record-bar.is-locked .record-done {
+  display: flex;
+}
+
+.record-bar.is-busy .record-lock,
+.record-bar.is-busy .record-cancel,
+.record-bar.is-busy .record-done {
+  display: none;
+}
+
+.record-cancel {
+  background: none;
+  color: var(--c-fg-muted);
+}
+
+.record-cancel:hover {
+  color: var(--c-error);
+  background-color: var(--c-error-subtle);
+}
+
+.record-done {
+  background-color: var(--c-accent);
+  color: var(--c-on-accent);
+}
+
+.record-done:hover {
+  background-color: var(--c-accent-hover);
+}
+
+/* --------------------------------------------------------------------------
+   Players in the thread. None of them plays by itself.
+
+   The browser's own audio control cannot be recoloured, so audio.js dresses
+   every clip's <audio>: a round button, a seek bar and the time, inside a
+   capsule that takes its colours from the theme tokens. The <audio> stays as
+   the source, hidden inside; without script it keeps its own control, and
+   the rule above keeps that fallback sized.
+   -------------------------------------------------------------------------- */
+
+/* Wide enough that the player keeps its timeline inside a bubble that
+   would otherwise shrink to its label. */
+.audio-clip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  max-width: 100%;
+  min-width: min(230px, 60vw);
+  margin: var(--sp-1) 0;
+}
+
+.audio-clip-player {
+  width: min(100%, 300px);
+  max-width: 100%;
+  height: 36px;
+}
+
+.audio-player {
+  --player-button: 30px;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  max-width: 100%;
+  padding: 3px var(--sp-2) 3px 3px;
+  background-color: var(--c-wash);
+  border: 1px solid var(--c-border);
+  border-radius: 999px;
+  color: var(--c-fg);
+}
+
+/* The capsule carries the <audio>'s own class, so that sizing rule has to
+   give way to the capsule's padding. */
+.audio-clip-player.audio-player {
+  height: auto;
+}
+
+.audio-player > audio {
+  display: none;
+}
+
+.audio-player-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--player-button);
+  height: var(--player-button);
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--c-accent);
+  color: var(--c-on-accent);
+  cursor: pointer;
+  transition: background-color var(--transition);
+}
+
+/* A finger lands on more than the button draws: the target grows past the
+ * circle on every side but the right, where the seek bar begins. */
+.audio-player-btn::after {
+  content: "";
+  position: absolute;
+  inset: -7px -3px;
+}
+
+.audio-player-btn:hover {
+  background-color: var(--c-accent-hover);
+}
+
+.audio-player-btn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.audio-player-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+/* A triangle sits left of centre in the same box; nudge it onto the eye. */
+.audio-player-icon-play {
+  transform: translateX(1px);
+}
+
+.audio-player-icon-pause,
+.audio-player.is-playing .audio-player-icon-play {
+  display: none;
+}
+
+.audio-player.is-playing .audio-player-icon-pause {
+  display: block;
+}
+
+/* The bar is 4px tall inside a 28px target, so a finger lands on it. */
+.audio-player-track {
+  position: relative;
+  flex: 1;
+  min-width: 48px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.audio-player-track::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 2px;
+  background-color: var(--c-border-strong);
+}
+
+.audio-player-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 0;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 2px;
+  background-color: var(--c-accent);
+  pointer-events: none;
+}
+
+.audio-player-fill::after {
+  content: "";
+  position: absolute;
+  right: -5px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background-color: var(--c-fg-strong);
+}
+
+.audio-player-time {
+  flex-shrink: 0;
+  min-width: 2.6em;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  color: inherit;
+  opacity: 0.75;
+}
+
+.audio-player.is-broken {
+  opacity: 0.6;
+}
+
+/* The label and the answer take their colour from the bubble they sit in. */
+.audio-clip-label,
+.audio-clip-answer-label {
+  font-size: var(--font-size-xs);
+  color: inherit;
+  opacity: 0.75;
+}
+
+/* What was heard stays in view: a glance at the thread should be enough. */
+.audio-clip-answer-text {
+  margin-top: 2px;
+  font-size: var(--font-size-sm);
+  color: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.audio-clip-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  font-size: var(--font-size-xs);
+  color: var(--c-warning);
+}
+
+.audio-clip-retry {
+  padding: 2px var(--sp-2);
+  background: none;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.audio-clip-retry:hover {
+  opacity: 0.8;
+}
+
+.audio-clip-retry:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.audio-clip-pending,
+.entity-clip-text {
+  font-size: var(--font-size-xs);
+  color: inherit;
+  opacity: 0.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.entity-clip-text {
+  font-size: var(--font-size-sm);
+}
+
+/* An audio file waiting to be sent: a small player, its name, a remove. */
+
+.attachment-preview.is-audio {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.attachment-audio-player {
+  flex: 1;
+  min-width: 0;
+  max-width: 280px;
+  height: 32px;
+}
+
+/* The same player, one size down, waiting beside its file's name. */
+.attachment-audio-player.audio-player {
+  --player-button: 24px;
+  height: auto;
+  padding: 2px var(--sp-2) 2px 2px;
+}
+
+.attachment-audio-name {
+  font-size: var(--font-size-xs);
+  color: var(--c-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attachment-audio-busy {
+  font-size: var(--font-size-xs);
+  color: var(--c-fg-muted);
+}
+
+.attachment-remove-inline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background-color: var(--c-bg-hover);
+  color: var(--c-fg-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.attachment-remove-inline:hover {
+  color: var(--c-error);
+  background-color: var(--c-error-subtle);
+}

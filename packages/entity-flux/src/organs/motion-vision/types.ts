@@ -90,7 +90,7 @@ export interface MotionVisionOrganConfig extends OrganConfig {
   /**
    * Base URL of the model server. For Ollama, the root (e.g.
    * "http://localhost:11434"); for OpenAI-compatible, the `/v1` prefix (e.g.
-   * "http://192.168.5.212:8080/v1"). The provider appends the endpoint path.
+   * "http://192.168.1.100:8080/v1"). The provider appends the endpoint path.
    */
   modelUrl: string;
   /** Model identifier the server expects (e.g. "gemma4:e4b" or "gemma4-26b"). */

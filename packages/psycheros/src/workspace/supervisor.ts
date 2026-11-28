@@ -8,8 +8,10 @@
  */
 
 import type { DBClient } from "../db/client.ts";
+import type { LLMClient } from "../llm/client.ts";
 import type { CreateWorkspaceInput, WorkspaceSession } from "../types.ts";
 import { deriveSessionTitle } from "./briefing.ts";
+import { workerFrom } from "./summary.ts";
 import type {
   OpenCodeEvent,
   OpenCodeRunResult,
@@ -29,7 +31,7 @@ import {
   broadcastWorkspaceStalled,
   broadcastWorkspaceTerminal,
 } from "./transcript.ts";
-import { getApprovalQueue } from "./approval-queue.ts";
+import { APPROVAL_LIFETIME_MS, getApprovalQueue } from "./approval-queue.ts";
 import { getQueryQueue } from "./query-queue.ts";
 import { classifyPath } from "./permissions.ts";
 import type { SessionPermissionState } from "./permissions.ts";
@@ -62,6 +64,13 @@ export interface WorkspaceSupervisorConfig {
     | { baseUrl: string; apiKey: string; model: string }
     | undefined
   >;
+  /**
+   * The workspace's worker model: it distils a session's result for the
+   * entity and reflects on a write proposal. The server supplies the active
+   * profile's worker model. With nothing supplied — or when it returns null
+   * — the env-keyed worker client is tried, and without that there is none.
+   */
+  createWorker?: () => LLMClient | null;
   /**
    * Optional callback fired when an async workspace completes. The server
    * wires this to distill the run into a summary and fire a Pulse so the
@@ -140,7 +149,7 @@ export class WorkspaceSupervisor {
    * `stalled` is a runtime overlay flag, not a DB status. It transitions
    * true when no event has fired within STALL_THRESHOLD_MS and the session
    * isn't waiting on a user query or approval. SSE broadcasts fire on each
-   * transition so the FAB can render the stalled state.
+   * transition so the state sub-bar can render the stalled state.
    */
   private heartbeats = new Map<
     string,
@@ -219,11 +228,29 @@ export class WorkspaceSupervisor {
 
   /**
    * Read the stalled flag for a session. Used by /api/workspace/status to
-   * surface the indicator in the FAB dropdown (SSE is the primary channel;
+   * surface the indicator in the workspace list (SSE is the primary channel;
    * this is the polling fallback).
    */
   isStalled(sessionId: string): boolean {
     return this.heartbeats.get(sessionId)?.stalled ?? false;
+  }
+
+  /**
+   * Engaged sessions whose entity is taking its turn. OpenCode isn't running
+   * then — the heartbeat entry exists for the whole engaged run, so without
+   * this a turn longer than the threshold reads as a stall.
+   */
+  private entityTurns = new Set<string>();
+
+  /** An engaged session's entity turn started — the watchdog rests. */
+  beginEntityTurn(sessionId: string): void {
+    this.entityTurns.add(sessionId);
+  }
+
+  /** The entity turn ended — it counts as activity, and the watchdog resumes. */
+  endEntityTurn(sessionId: string): void {
+    this.entityTurns.delete(sessionId);
+    this.markSessionActivity(sessionId);
   }
 
   /**
@@ -247,6 +274,7 @@ export class WorkspaceSupervisor {
         }
         const session = this.config.db.getWorkspaceSession(sessionId);
         if (!session || session.status !== "running") continue;
+        if (this.entityTurns.has(sessionId)) continue;
         if (queryQueue.getPendingForSession(sessionId)) continue;
         if (approvalQueue.listPending(sessionId).length > 0) continue;
         hb.stalled = true;
@@ -265,6 +293,11 @@ export class WorkspaceSupervisor {
     return this.config;
   }
 
+  /** The workspace's worker model, or null when there is none. */
+  worker(): LLMClient | null {
+    return workerFrom(this.config.createWorker);
+  }
+
   /**
    * Detect local capabilities. Called by /api/workspace/status.
    */
@@ -273,16 +306,9 @@ export class WorkspaceSupervisor {
       this.config.opencodePathOverride ??
       await findOnPath("opencode");
 
-    let opencodeVersion: string | undefined;
-    if (opencodePath) {
-      try {
-        const result = await runCommand(opencodePath, ["--version"]);
-        // Output looks like "1.18.8\n" or "opencode 1.18.8\n"
-        opencodeVersion = result.stdout.trim().split(/\s+/).pop();
-      } catch {
-        // ignore — binary exists but errored on --version
-      }
-    }
+    const opencodeVersion = opencodePath
+      ? await openCodeVersion(opencodePath)
+      : undefined;
 
     const bwrapPath = await findOnPath("bwrap");
 
@@ -492,6 +518,11 @@ export class WorkspaceSupervisor {
       };
     }
 
+    // Each use of the workspace tool asks the version afresh: a session's
+    // command line depends on it, and OpenCode may have changed since.
+    const opencodeMajor =
+      (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
+
     const briefingText = input.briefing.goal +
       (input.briefing.context ? `\n\nContext: ${input.briefing.context}` : "") +
       (input.briefing.bundledSkills?.length
@@ -509,6 +540,7 @@ export class WorkspaceSupervisor {
       sandboxDir: paths.root,
       partyhard: input.partyhard ?? false,
       message: briefingText,
+      opencodeMajor,
       // If we forwarded a profile, instruct OpenCode to use it via the
       // psycheros-forwarded/<model> model specifier.
       ...(llmProfile
@@ -532,6 +564,7 @@ export class WorkspaceSupervisor {
       projectRoot: this.config.projectRoot,
       dataRoot: this.config.dataRoot,
       ...(workdirReal ? { workdir: workdirReal } : {}),
+      opencodeMajor,
       binary: opencodePath,
       args,
     });
@@ -588,6 +621,7 @@ export class WorkspaceSupervisor {
           sandboxPath: paths.root,
           briefing: briefingText,
           opencodePath,
+          opencodeMajor,
           llmProfile,
           sandboxWrap,
           opencodeEnv,
@@ -596,6 +630,9 @@ export class WorkspaceSupervisor {
           runEntityTurn,
           getExtensionIterations: () =>
             this.iterationExtensions.get(session.id) ?? 0,
+          onChildSpawn: (child) => {
+            this.activeChildren.set(sessionId, child);
+          },
         })
         : invokeOpenCode(
           opencodePath,
@@ -610,6 +647,8 @@ export class WorkspaceSupervisor {
           },
           opencodeEnv,
           sandboxWrap ?? undefined,
+          approvalHold(sessionId),
+          paths.root,
         );
 
       // Fire-and-forget — the entity's turn ends, the run continues.
@@ -624,7 +663,8 @@ export class WorkspaceSupervisor {
           // ask_user / ask_origin_conversation, it returns with
           // `suspended: true`. Mark the session `suspended`; the user's
           // answer resumes via /respond → resumeSession. No Pulse and no
-          // terminal broadcast — the FAB `!` badge is the recovery path.
+          // terminal broadcast — the sub-bar's `needs input` state is the
+          // recovery path.
           if (run.suspended) {
             db.updateWorkspaceSessionStatus(sessionId, "suspended", {
               opencodeSessionId: run.sessionId,
@@ -652,23 +692,7 @@ export class WorkspaceSupervisor {
             return;
           }
 
-          // Broadcast terminal status marker to the workspace window.
-          broadcastWorkspaceTerminal(
-            conversation.id,
-            run.ok ? "complete" : "failed",
-            run.error,
-          );
-
-          if (run.ok) {
-            db.updateWorkspaceSessionStatus(sessionId, "complete", {
-              opencodeSessionId: run.sessionId,
-            });
-          } else {
-            db.updateWorkspaceSessionStatus(sessionId, "failed", {
-              error: run.error,
-              opencodeSessionId: run.sessionId,
-            });
-          }
+          run = this.finishRun(sessionId, conversation.id, run);
 
           // Stash the full finalText as summary — no truncation at storage
           // time. Downstream (handleWorkspaceAsyncComplete) distills it via
@@ -722,12 +746,19 @@ export class WorkspaceSupervisor {
         },
         opencodeEnv,
         sandboxWrap ?? undefined,
+        approvalHold(session.id),
+        paths.root,
       );
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       run = { sessionId: session.id, ok: false, error, rawEvents: [] };
     } finally {
       this.unregisterHeartbeat(session.id);
+    }
+
+    // The stored output `output` reads back; the async paths store theirs too.
+    if (run.finalText) {
+      this.config.db.setWorkspaceSessionSummary(session.id, run.finalText);
     }
 
     // Check for pending queries (ask_origin_conversation fired during sync —
@@ -748,24 +779,7 @@ export class WorkspaceSupervisor {
       this.activeChildren.delete(session.id);
       // NOTE: don't call cleanupSessionPending — the query is still pending!
     } else {
-      // Broadcast terminal status marker to the workspace window.
-      broadcastWorkspaceTerminal(
-        conversation.id,
-        run.ok ? "complete" : "failed",
-        run.error,
-      );
-
-      // Update session with outcome.
-      if (run.ok) {
-        this.config.db.updateWorkspaceSessionStatus(session.id, "complete", {
-          opencodeSessionId: run.sessionId,
-        });
-      } else {
-        this.config.db.updateWorkspaceSessionStatus(session.id, "failed", {
-          error: run.error,
-          opencodeSessionId: run.sessionId,
-        });
-      }
+      run = this.finishRun(session.id, conversation.id, run);
 
       // Cancel any pending queries/approvals for this session — the
       // workspace has ended and won't be waiting for answers anymore.
@@ -887,6 +901,11 @@ export class WorkspaceSupervisor {
    * UNTESTED. The DB row is marked cancelled regardless.
    *
    * Also cleans up pending queries/approvals so orphaned toasts dismiss.
+   *
+   * The one cancel path: the workspace list's Cancel button and the entity's
+   * workspace `cancel` action both come through here. Marking the row alone
+   * leaves the process running — `finishRun` then overwrites the row with
+   * the run's own outcome.
    */
   killSession(sessionId: string): boolean {
     const child = this.activeChildren.get(sessionId);
@@ -904,6 +923,42 @@ export class WorkspaceSupervisor {
   }
 
   /**
+   * Record how a run ended: the terminal line, the status row, and — when the
+   * session was cancelled while the run was in flight — the `cancelled` flag.
+   * A cancelled session keeps that status instead of being overwritten as
+   * complete or failed, and its result says so: the entity is told it was
+   * cancelled, not that it failed and is worth retrying.
+   *
+   * OpenCode's session id is written only when the run reported one — a run
+   * that captured none must not blank the stored id.
+   */
+  private finishRun(
+    sessionId: string,
+    conversationId: string,
+    run: OpenCodeRunResult,
+  ): OpenCodeRunResult {
+    if (
+      this.config.db.getWorkspaceSession(sessionId)?.status === "cancelled"
+    ) {
+      broadcastWorkspaceTerminal(conversationId, "cancelled");
+      return { ...run, ok: false, cancelled: true };
+    }
+    if (run.ok) {
+      broadcastWorkspaceTerminal(conversationId, "complete", run.error);
+      this.config.db.updateWorkspaceSessionStatus(sessionId, "complete", {
+        ...(run.sessionId ? { opencodeSessionId: run.sessionId } : {}),
+      });
+      return run;
+    }
+    broadcastWorkspaceTerminal(conversationId, "failed", run.error);
+    this.config.db.updateWorkspaceSessionStatus(sessionId, "failed", {
+      error: run.error,
+      ...(run.sessionId ? { opencodeSessionId: run.sessionId } : {}),
+    });
+    return run;
+  }
+
+  /**
    * Resume an existing session with a new instruction. Used by:
    *   - The workspace `resume` action (entity manually continues a session)
    *   - The /respond endpoint (user answered a pending query; the answer
@@ -918,11 +973,29 @@ export class WorkspaceSupervisor {
    *
    * The session must have an opencodeSessionId (set when the original run
    * captured the session ID from OpenCode's event stream).
+   *
+   * `notify` (on by default) fires the completion callback, which the server
+   * turns into a Pulse in the origin conversation. A caller that hands the
+   * entity the result itself turns it off — the `resume` action does; a Pulse
+   * on top of its own tool result was how nine resumes became ten delivery
+   * turns in one thread. For /respond it must stay on: nothing else tells the
+   * entity the outcome.
+   *
+   * `oneShot` skips the engaged loop — a single OpenCode run whatever the
+   * session's mode. The `clarify` action uses it to ask a session a question.
+   * `keepOutput` leaves the session's stored output as it was: an answer to a
+   * question is not the deliverable.
    */
   async resumeSession(
     sessionId: string,
     newInstruction: string,
+    opts: {
+      notify?: boolean;
+      oneShot?: boolean;
+      keepOutput?: boolean;
+    } = {},
   ): Promise<OpenSessionResult> {
+    const notify = opts.notify !== false;
     const session = this.config.db.getWorkspaceSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
@@ -942,6 +1015,10 @@ export class WorkspaceSupervisor {
     if (!opencodePath) {
       throw new Error("opencode binary not found on PATH.");
     }
+    // Each use of the workspace tool asks the version afresh: a session's
+    // command line depends on it, and OpenCode may have changed since.
+    const opencodeMajor =
+      (await openCodeMajorVersion(opencodePath, { fresh: true })) ?? 1;
 
     // Reuse the same LLM profile the original session used (looked up fresh —
     // if the user updated the profile since, the new values take effect).
@@ -965,7 +1042,9 @@ export class WorkspaceSupervisor {
 
     // Engaged mode resume: re-invoke runEngagedSession with resumeFrom. The
     // runner picks up at iteration 1 in --continue mode using the answer.
-    if (session.mode === "engaged" && this.config.runEntityTurn) {
+    if (
+      session.mode === "engaged" && this.config.runEntityTurn && !opts.oneShot
+    ) {
       const sandboxWrap = isolation === "feral"
         ? null
         : await buildSandboxArgv({
@@ -973,6 +1052,7 @@ export class WorkspaceSupervisor {
           projectRoot: this.config.projectRoot,
           dataRoot: this.config.dataRoot,
           ...(session.workdir ? { workdir: session.workdir } : {}),
+          opencodeMajor,
           binary: opencodePath,
           args: [], // rebuilt per-iteration by engaged-runner
         });
@@ -986,6 +1066,7 @@ export class WorkspaceSupervisor {
           sandboxPath: session.sandboxPath,
           briefing: "(resuming engaged session)", // unused on resume
           opencodePath,
+          opencodeMajor,
           llmProfile,
           sandboxWrap,
           opencodeEnv,
@@ -994,6 +1075,9 @@ export class WorkspaceSupervisor {
           runEntityTurn: this.config.runEntityTurn,
           getExtensionIterations: () =>
             this.iterationExtensions.get(session.id) ?? 0,
+          onChildSpawn: (child) => {
+            this.activeChildren.set(sessionId, child);
+          },
           resumeFrom: {
             answer: newInstruction,
             opencodeSessionId: session.opencodeSessionId,
@@ -1021,18 +1105,7 @@ export class WorkspaceSupervisor {
         };
       }
 
-      broadcastWorkspaceTerminal(
-        session.conversationId,
-        run.ok ? "complete" : "failed",
-        run.error,
-      );
-      if (run.ok) {
-        this.config.db.updateWorkspaceSessionStatus(sessionId, "complete");
-      } else {
-        this.config.db.updateWorkspaceSessionStatus(sessionId, "failed", {
-          error: run.error,
-        });
-      }
+      run = this.finishRun(sessionId, session.conversationId, run);
       if (run.tokensUsed) {
         this.config.db.incrementWorkspaceSessionTokens(
           sessionId,
@@ -1050,11 +1123,13 @@ export class WorkspaceSupervisor {
       if (run.finalText) {
         this.config.db.setWorkspaceSessionSummary(sessionId, run.finalText);
       }
-      this.config.onAsyncComplete?.(
-        sessionId,
-        session.originConversationId ?? session.conversationId,
-        run,
-      );
+      if (notify) {
+        this.config.onAsyncComplete?.(
+          sessionId,
+          session.originConversationId ?? session.conversationId,
+          run,
+        );
+      }
 
       return {
         session: this.config.db.getWorkspaceSession(sessionId)!,
@@ -1064,13 +1139,11 @@ export class WorkspaceSupervisor {
 
     // Sync/async resume: one-shot invokeOpenCode with --continue.
     const args = [
-      "run",
-      "--format",
-      "json",
-      "--agent",
-      "psycheros-workspace",
-      "--dir",
-      session.sandboxPath,
+      ...openCodeRunBase({
+        agent: "psycheros-workspace",
+        sandboxDir: session.sandboxPath,
+        opencodeMajor,
+      }),
       "--session",
       session.opencodeSessionId,
       "--continue",
@@ -1085,6 +1158,7 @@ export class WorkspaceSupervisor {
       projectRoot: this.config.projectRoot,
       dataRoot: this.config.dataRoot,
       ...(session.workdir ? { workdir: session.workdir } : {}),
+      opencodeMajor,
       binary: opencodePath,
       args,
     });
@@ -1106,6 +1180,8 @@ export class WorkspaceSupervisor {
         },
         opencodeEnv,
         sandboxWrap ?? undefined,
+        approvalHold(sessionId),
+        session.sandboxPath,
       );
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
@@ -1134,27 +1210,14 @@ export class WorkspaceSupervisor {
       };
     }
 
-    // Broadcast terminal status marker to the workspace window.
-    broadcastWorkspaceTerminal(
-      session.conversationId,
-      run.ok ? "complete" : "failed",
-      run.error,
-    );
-
-    if (run.ok) {
-      this.config.db.updateWorkspaceSessionStatus(sessionId, "complete");
-    } else {
-      this.config.db.updateWorkspaceSessionStatus(sessionId, "failed", {
-        error: run.error,
-      });
-    }
+    run = this.finishRun(sessionId, session.conversationId, run);
 
     if (run.tokensUsed) {
       this.config.db.incrementWorkspaceSessionTokens(sessionId, run.tokensUsed);
     }
 
     // Stash the summary — same rationale as the initial-run path.
-    if (run.finalText) {
+    if (run.finalText && !opts.keepOutput) {
       this.config.db.setWorkspaceSessionSummary(sessionId, run.finalText);
     }
 
@@ -1165,11 +1228,13 @@ export class WorkspaceSupervisor {
     // result. Without this, a sync/async workspace that was suspended and
     // then resumed via /respond would complete silently — the entity that
     // originally dispatched it never learns the outcome.
-    this.config.onAsyncComplete?.(
-      sessionId,
-      session.originConversationId ?? session.conversationId,
-      run,
-    );
+    if (notify) {
+      this.config.onAsyncComplete?.(
+        sessionId,
+        session.originConversationId ?? session.conversationId,
+        run,
+      );
+    }
 
     return {
       session: this.config.db.getWorkspaceSession(sessionId)!,
@@ -1208,6 +1273,19 @@ export function getWorkspaceSupervisor(): WorkspaceSupervisor | null {
  */
 export function markWorkspaceActivity(sessionId: string): void {
   activeSupervisor?.markSessionActivity(sessionId);
+}
+
+/**
+ * Bracket an engaged session's entity turn, same free-function arrangement:
+ * the watchdog rests while the entity is thinking and reading, and counts
+ * the turn as activity when it ends.
+ */
+export function workspaceEntityTurnStarted(sessionId: string): void {
+  activeSupervisor?.beginEntityTurn(sessionId);
+}
+
+export function workspaceEntityTurnEnded(sessionId: string): void {
+  activeSupervisor?.endEntityTurn(sessionId);
 }
 
 /**
@@ -1268,6 +1346,91 @@ function cleanupSessionPending(sessionId: string): void {
 }
 
 /**
+ * The installed OpenCode's version as `--version` prints it ("1.18.8",
+ * "v2.4.1"), or undefined when it cannot be read.
+ *
+ * Asked at start and once per use of the workspace tool (`fresh` — a
+ * session's command line depends on the major version), and otherwise
+ * remembered per binary. The workspace status, fetched on each page swap,
+ * only reads the remembered answer: it asks again solely when the binary
+ * appeared or moved since. Callers that arrive while a probe runs share it.
+ */
+const opencodeVersions = new Map<string, string | undefined>();
+const opencodeProbes = new Map<string, Promise<string | undefined>>();
+
+export async function openCodeVersion(
+  opencodePath: string,
+  { fresh = false }: { fresh?: boolean } = {},
+): Promise<string | undefined> {
+  if (!fresh && opencodeVersions.has(opencodePath)) {
+    return opencodeVersions.get(opencodePath);
+  }
+  let probe = opencodeProbes.get(opencodePath);
+  if (!probe) {
+    probe = runCommand(opencodePath, ["--version"])
+      .then((result) => {
+        // "1.18.8", "opencode 1.18.8" or "opencode v2.4.1": the first word
+        // that starts like a number.
+        const version = result.stdout.trim().split(/\s+/).find((word) =>
+          /^v?\d/.test(word)
+        ) ||
+          undefined;
+        opencodeVersions.set(opencodePath, version);
+        return version;
+      })
+      .catch(() => {
+        // Unreadable — the run that follows reports it.
+        opencodeVersions.set(opencodePath, undefined);
+        return undefined;
+      })
+      .finally(() => opencodeProbes.delete(opencodePath));
+    opencodeProbes.set(opencodePath, probe);
+  }
+  return await probe;
+}
+
+/**
+ * The major version — its command surface changed in 2.0, so every session
+ * asks first (`fresh`). Undefined when it cannot be read.
+ */
+export async function openCodeMajorVersion(
+  opencodePath: string,
+  options: { fresh?: boolean } = {},
+): Promise<number | undefined> {
+  const version = (await openCodeVersion(opencodePath, options)) ?? "";
+  const parsed = Number(/\d+/.exec(version)?.[0]);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * What every `opencode run` starts with, before the session flags and the
+ * message. OpenCode 2 changed both ends of it:
+ *
+ * - Its `run` hands the work to a background service when one is running — a
+ *   process this daemon never spawned, outside the OS sandbox and beyond a
+ *   cancel. `--standalone` keeps a private server in this process tree.
+ * - It dropped `--dir`: the working directory is the project. Every spawn
+ *   sets it to the sandbox (`invokeOpenCode`'s `cwd`); left inherited, a
+ *   session ran in the home directory.
+ */
+export function openCodeRunBase(input: {
+  agent: string;
+  sandboxDir: string;
+  opencodeMajor: number;
+}): string[] {
+  const two = input.opencodeMajor >= 2;
+  return [
+    "run",
+    ...(two ? ["--standalone"] : []),
+    "--format",
+    "json",
+    "--agent",
+    input.agent,
+    ...(two ? [] : ["--dir", input.sandboxDir]),
+  ];
+}
+
+/**
  * Build the argv for `opencode run`. The agent file lives at
  * <sandbox>/.opencode/agents/psycheros-workspace.md and OpenCode picks it up
  * automatically because we use `--agent psycheros-workspace` (matches filename).
@@ -1278,15 +1441,10 @@ export function buildOpenCodeRunArgs(input: {
   partyhard: boolean;
   message: string;
   model?: string;
+  opencodeMajor: number;
 }): string[] {
   return [
-    "run",
-    "--format",
-    "json",
-    "--agent",
-    input.agent,
-    "--dir",
-    input.sandboxDir,
+    ...openCodeRunBase(input),
     ...(input.model ? ["--model", input.model] : []),
     // Partyhard (--auto) disabled — OpenCode's --auto doesn't reliably gate
     // in headless mode (opencode issues #13851, #16367) and bypassing the
@@ -1294,6 +1452,62 @@ export function buildOpenCodeRunArgs(input: {
     // ...(input.partyhard ? ["--auto"] : []),
     input.message,
   ];
+}
+
+/**
+ * Keeps a run's timeout from killing work that is blocked on the user. A run
+ * waiting on a decision is not a hung run — the cap exists for runs that
+ * stop doing anything.
+ */
+export interface OpenCodeRunHold {
+  /** True while the run is blocked rather than working. */
+  isWaiting: () => boolean;
+  /** A hold longer than this is a hang, and the run is killed after all. */
+  maxHoldMs: number;
+  /** The block cleared — the run's clock starts over. */
+  onReleased?: () => void;
+}
+
+/** How often a held run is re-checked. */
+const HOLD_POLL_MS = 1_000;
+
+/**
+ * Wait for the child to exit or for `ms` to pass, whichever comes first. The
+ * timer is cleared on every path — the next wait always starts clean.
+ */
+async function exitOrClock(
+  child: Deno.ChildProcess,
+  ms: number,
+): Promise<"exited" | "clock"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clock = new Promise<"clock">((resolve) => {
+    timer = setTimeout(() => resolve("clock"), ms);
+  });
+  try {
+    return await Promise.race([
+      child.status.then(() => "exited" as const),
+      clock,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Hold a run's timeout while one of its write approvals is waiting on a
+ * decision. An approval expires on its own within `APPROVAL_LIFETIME_MS`, so
+ * a hold that outlasts one means nothing is coming. Questions are not held:
+ * in sync and async they suspend through the query queue's own path, and in
+ * engaged mode OpenCode is never blocked on one.
+ */
+export function approvalHold(sessionId: string): OpenCodeRunHold {
+  return {
+    isWaiting: () => getApprovalQueue().listPending(sessionId).length > 0,
+    maxHoldMs: APPROVAL_LIFETIME_MS,
+    // A long wait leaves the heartbeat stale — count the release as activity
+    // so the stall watchdog doesn't flag the run the moment it resumes.
+    onReleased: () => markWorkspaceActivity(sessionId),
+  };
 }
 
 /**
@@ -1306,6 +1520,9 @@ export function buildOpenCodeRunArgs(input: {
  * `env`, if provided, is merged into the subprocess environment. Used to
  * pass the forwarded LLM profile's API key (PSYCHEROS_OPENCODE_KEY) without
  * writing it to disk.
+ *
+ * `hold`, if provided, keeps the run's clock from killing work that is
+ * blocked on the user — see `OpenCodeRunHold`.
  */
 export async function invokeOpenCode(
   opencodePath: string,
@@ -1318,6 +1535,13 @@ export async function invokeOpenCode(
     binary: string;
     args: string[];
   },
+  hold?: OpenCodeRunHold,
+  /**
+   * The process's working directory — the session's sandbox. OpenCode 2 takes
+   * it as the project (it has no `--dir`), and the sandbox runner keeps it:
+   * the sandbox is bound at its own path.
+   */
+  cwd?: string,
 ): Promise<OpenCodeRunResult> {
   // Sandbox wrap (bwrap on Linux, sandbox-exec on macOS) takes precedence —
   // the binary becomes the sandbox runner and the OpenCode command becomes
@@ -1331,6 +1555,7 @@ export async function invokeOpenCode(
     stdout: "piped",
     stderr: "piped",
     stdin: "null",
+    ...(cwd ? { cwd } : {}),
     ...(env ? { env: { ...Deno.env.toObject(), ...env } } : {}),
   });
 
@@ -1362,102 +1587,136 @@ export async function invokeOpenCode(
   })();
   const stdoutPromise = (async () => {
     const reader = child.stdout.getReader();
+    // Its own decoder: this loop and the stderr loop interleave reads, and
+    // a streaming decoder carries partial multi-byte state between calls.
+    const stdoutDecoder = new TextDecoder();
+    const lines = createLineBuffer();
+    const handleLines = (complete: string[]) => {
+      for (const line of complete) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) continue;
+        try {
+          const event = JSON.parse(trimmed) as OpenCodeEvent;
+          events.push(event);
+          // Live-stream each parsed event to the workspace conversation.
+          // Failures inside the callback (e.g. DB write error logged inside
+          // streamEventToConversation) don't break the stream.
+          try {
+            onEvent?.(event);
+          } catch (err) {
+            console.error("[workspace] onEvent callback failed:", err);
+          }
+          if (event.sessionID && !firstSessionId) {
+            firstSessionId = event.sessionID;
+          }
+          if (event.type === "error") {
+            const err = event.error as
+              | { data?: { message?: string } }
+              | undefined;
+            lastError = err?.data?.message ?? JSON.stringify(event.error);
+          }
+          // OpenCode JSON event schema:
+          //   { type: "text", part: { text: "...", ... } }
+          // Older schema had event.text directly; both paths covered.
+          if (
+            event.type === "text" || event.type === "assistant" ||
+            event.type === "message"
+          ) {
+            const partText = (event as { part?: { text?: string } }).part
+              ?.text;
+            const directText = (event as { text?: string }).text;
+            const text = partText ?? directText;
+            if (typeof text === "string" && text.trim()) {
+              finalText = text;
+              // Track the longest text event as a fallback — OpenCode's last
+              // text is sometimes a plan/intent rather than the actual work
+              // output. The longest text is more likely to be the deliverable.
+              if (
+                !longestText ||
+                text.length > longestText.length
+              ) {
+                longestText = text;
+              }
+            }
+          }
+          // tool_use events carry tool execution outcome — capture errors
+          // so we can surface them in the run result.
+          if (event.type === "tool_use") {
+            const part = (event as {
+              part?: { state?: { status?: string; error?: string } };
+            }).part;
+            if (part?.state?.status === "error" && part.state.error) {
+              lastError = part.state.error;
+            }
+          }
+        } catch {
+          // Not JSON — ignore. (Could be progress output, etc.)
+        }
+      }
+    };
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        const text = decoder.decode(value, { stream: true });
         // Process complete lines — events accumulate in `events` for
         // post-run summary distillation; everything else is processed
         // in-flight and not retained.
-        for (const line of text.split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("{")) continue;
-          try {
-            const event = JSON.parse(trimmed) as OpenCodeEvent;
-            events.push(event);
-            // Live-stream each parsed event to the workspace conversation.
-            // Failures inside the callback (e.g. DB write error logged inside
-            // streamEventToConversation) don't break the stream.
-            try {
-              onEvent?.(event);
-            } catch (err) {
-              console.error("[workspace] onEvent callback failed:", err);
-            }
-            if (event.sessionID && !firstSessionId) {
-              firstSessionId = event.sessionID;
-            }
-            if (event.type === "error") {
-              const err = event.error as
-                | { data?: { message?: string } }
-                | undefined;
-              lastError = err?.data?.message ?? JSON.stringify(event.error);
-            }
-            // OpenCode JSON event schema:
-            //   { type: "text", part: { text: "...", ... } }
-            // Older schema had event.text directly; both paths covered.
-            if (
-              event.type === "text" || event.type === "assistant" ||
-              event.type === "message"
-            ) {
-              const partText = (event as { part?: { text?: string } }).part
-                ?.text;
-              const directText = (event as { text?: string }).text;
-              const text = partText ?? directText;
-              if (typeof text === "string" && text.trim()) {
-                finalText = text;
-                // Track the longest text event as a fallback — OpenCode's last
-                // text is sometimes a plan/intent rather than the actual work
-                // output. The longest text is more likely to be the deliverable.
-                if (
-                  !longestText ||
-                  text.length > longestText.length
-                ) {
-                  longestText = text;
-                }
-              }
-            }
-            // tool_use events carry tool execution outcome — capture errors
-            // so we can surface them in the run result.
-            if (event.type === "tool_use") {
-              const part = (event as {
-                part?: { state?: { status?: string; error?: string } };
-              }).part;
-              if (part?.state?.status === "error" && part.state.error) {
-                lastError = part.state.error;
-              }
-            }
-          } catch {
-            // Not JSON — ignore. (Could be progress output, etc.)
-          }
-        }
+        handleLines(
+          lines.push(stdoutDecoder.decode(value, { stream: true })),
+        );
       }
+      // A stream can end mid-line or without a trailing newline.
+      handleLines(lines.push(stdoutDecoder.decode()));
+      handleLines(lines.flush());
     } finally {
       reader.releaseLock();
     }
   })();
 
-  // Race between completion and timeout.
-  const timeout = new Promise<{ timedOut: true }>((resolve) =>
-    setTimeout(() => resolve({ timedOut: true }), timeoutMs)
-  );
+  // Clock: the run has `timeoutMs` to finish, then it is killed — unless a
+  // hold says it is blocked on the user. A held run is re-checked every
+  // HOLD_POLL_MS; when the block clears its clock starts over in full.
+  let status: Awaited<typeof child.status> | undefined;
+  let heldMs = 0;
+  let held: { hold: OpenCodeRunHold; since: number } | undefined;
+  for (;;) {
+    const outcome = await exitOrClock(
+      child,
+      held ? HOLD_POLL_MS : timeoutMs,
+    );
+    if (outcome === "exited") {
+      status = await child.status;
+      break;
+    }
+    if (!held) {
+      if (!hold?.isWaiting()) break;
+      held = { hold, since: Date.now() };
+      continue;
+    }
+    const waited = Date.now() - held.since;
+    heldMs += waited;
+    if (held.hold.isWaiting()) {
+      // Outlasted its ceiling — a hang, like any other.
+      if (waited < held.hold.maxHoldMs) continue;
+      break;
+    }
+    const { onReleased } = held.hold;
+    held = undefined;
+    onReleased?.();
+  }
 
-  const status = await Promise.race([
-    child.status,
-    timeout,
-  ]);
-
-  if ("timedOut" in status) {
+  if (status === undefined) {
     try {
       child.kill("SIGTERM");
     } catch {
       // ignore — child may already be dead
     }
-    // Grace period for SIGTERM to take effect. If the child is still alive
-    // after 5s (bwrap didn't propagate, opencode is hung ignoring signals,
-    // or grandchildren are stuck), escalate to SIGKILL. Without this, the
-    // supervisor marks the session failed but the subprocess keeps running.
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    // Grace period for SIGTERM to take effect: until the child is gone, up
+    // to 5s. Still alive after that (bwrap didn't propagate, opencode is hung
+    // ignoring signals, or grandchildren are stuck) and it escalates to
+    // SIGKILL. Without this, the supervisor marks the session failed but the
+    // subprocess keeps running.
+    await exitOrClock(child, 5_000);
     try {
       child.kill("SIGKILL");
     } catch {
@@ -1472,8 +1731,8 @@ export async function invokeOpenCode(
       finalText,
       ok: false,
       error: `Timed out after ${timeoutMs}ms${
-        stderrText ? `\nstderr:\n${stderrText.slice(0, 1000)}` : ""
-      }`,
+        heldMs ? ` (after ${heldMs}ms waiting on a decision)` : ""
+      }${stderrText ? `\nstderr:\n${stderrText.slice(0, 1000)}` : ""}`,
       rawEvents: events,
     };
   }
@@ -1535,24 +1794,67 @@ export async function invokeOpenCode(
 }
 
 /**
- * Pull token usage out of the event stream: step_finish events carry
- * part.tokens.total.
+ * Line buffer for a byte stream. A read can end anywhere — including in
+ * the middle of a line — so the tail is carried into the next push and
+ * handed back by flush() at the end of the stream. Splitting each read on
+ * its own silently dropped every event that straddled two reads.
+ */
+export function createLineBuffer(): {
+  push(text: string): string[];
+  flush(): string[];
+} {
+  let pending = "";
+  return {
+    push(text: string): string[] {
+      pending += text;
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      return lines;
+    },
+    flush(): string[] {
+      const tail = pending;
+      pending = "";
+      return tail === "" ? [] : [tail];
+    },
+  };
+}
+
+/**
+ * Tokens a run used, summed over its steps. OpenCode 1 reports a `total` per
+ * step — the provider's count, cache included. 2.0 dropped it; its parts add
+ * up to the same number (input there is the uncached part, as in 1). Only the
+ * first step used to be counted, so a run with tool calls under-reported.
  */
 function extractTokenUsage(events: OpenCodeEvent[]): number | undefined {
+  let total: number | undefined;
   for (const event of events) {
-    // Verified schema: { type: "step_finish", part: { tokens: { total: N } } }
-    const partTokens = (event as { part?: { tokens?: { total?: number } } })
-      .part
-      ?.tokens?.total;
-    if (typeof partTokens === "number") return partTokens;
-
-    // Older fallback: top-level usage.total_tokens
-    const usage = (event as { usage?: { total_tokens?: number } }).usage;
-    if (usage?.total_tokens && typeof usage.total_tokens === "number") {
-      return usage.total_tokens;
-    }
+    const used = stepTokens(
+      event as Parameters<typeof stepTokens>[0],
+    );
+    if (typeof used === "number") total = (total ?? 0) + used;
   }
-  return undefined;
+  return total;
+}
+
+function stepTokens(event: {
+  part?: { tokens?: Record<string, unknown> };
+  usage?: { total_tokens?: number };
+}): number | undefined {
+  const tokens = event.part?.tokens;
+  if (typeof tokens?.total === "number") return tokens.total;
+  if (tokens) {
+    const cache = tokens.cache as Record<string, unknown> | undefined;
+    const numbers = [
+      tokens.input,
+      tokens.output,
+      tokens.reasoning,
+      cache?.read,
+      cache?.write,
+    ].filter((v): v is number => typeof v === "number");
+    if (numbers.length > 0) return numbers.reduce((a, b) => a + b, 0);
+  }
+  // Older schema: top-level usage.total_tokens.
+  return event.usage?.total_tokens;
 }
 
 /**

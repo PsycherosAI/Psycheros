@@ -593,8 +593,9 @@ function runMigrations(db: Database, dataRoot?: string): void {
         file_size INTEGER NOT NULL,
         content_hash TEXT NOT NULL,
         chunk_count INTEGER NOT NULL DEFAULT 0,
-        source TEXT NOT NULL DEFAULT 'upload' CHECK(source IN ('upload','entity')),
+        source TEXT NOT NULL DEFAULT 'upload' CHECK(source IN ('upload','entity','obsidian')),
         enabled INTEGER DEFAULT 1,
+        tags TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -633,6 +634,170 @@ function runMigrations(db: Database, dataRoot?: string): void {
   if (!hasVaultContentCol) {
     db.exec("ALTER TABLE context_snapshots ADD COLUMN vault_content TEXT");
     console.log("[DB] Added vault_content column to context_snapshots");
+  }
+
+  // Migration: Add tags column to vault_documents (JSON array text; the
+  // document files themselves stay verbatim).
+  {
+    const hasTagsCol = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('vault_documents') WHERE name = 'tags'",
+      )
+      .get();
+    if (!hasTagsCol) {
+      db.exec("ALTER TABLE vault_documents ADD COLUMN tags TEXT");
+      console.log("[DB] Added tags column to vault_documents");
+    }
+  }
+
+  // Migration: widen the vault_documents source CHECK to include 'obsidian'
+  // (adopted external notes — docs/design/vault-obsidian.md). SQLite can't
+  // ALTER a CHECK; rebuild the table.
+  {
+    const constraint = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vault_documents'",
+      )
+      .get<{ sql: string }>();
+    const leftover = constraint?.sql
+      ? db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_documents_old'",
+        )
+        .get()
+      : undefined;
+    const needsWiden = constraint?.sql?.includes(
+      "CHECK(source IN ('upload','entity'))",
+    ) ?? false;
+    if (leftover || needsWiden) {
+      const wasOn = db.prepare("PRAGMA foreign_keys").get<
+        { foreign_keys: number }
+      >()?.foreign_keys === 1;
+      // Renaming vault_documents carries vault_chunks' foreign key over
+      // to the renamed table, and with foreign keys on the DROP that ends
+      // the rebuild then cascaded through that key and deleted every
+      // chunk row. The key is re-pointed just below; here the rows only
+      // need to survive.
+      db.exec("PRAGMA foreign_keys = OFF");
+      try {
+        if (leftover) {
+          // A previous run renamed + rebuilt but died before the copy — merge
+          // the stranded rows back (id conflicts lose to the live row).
+          db.exec(
+            `INSERT OR IGNORE INTO vault_documents
+             (id, title, filename, file_type, scope, conversation_id, file_path,
+              file_size, content_hash, chunk_count, source, enabled, tags,
+              created_at, updated_at)
+             SELECT id, title, filename, file_type, scope, conversation_id,
+                    -- Files may have already been flattened out of global/
+                    REPLACE(REPLACE(file_path,
+                      '.psycheros/vault/documents/global/',
+                      '.psycheros/vault/documents/'),
+                      '/vault/documents/global/', '/vault/documents/'),
+                    file_size, content_hash, chunk_count, source,
+                    enabled, tags, created_at, updated_at
+             FROM vault_documents_old`,
+          );
+          db.exec("DROP TABLE vault_documents_old");
+          console.log("[DB] Recovered stranded vault_documents rows");
+        }
+        if (needsWiden) {
+          db.exec("ALTER TABLE vault_documents RENAME TO vault_documents_old");
+          db.exec(`CREATE TABLE vault_documents (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            file_type TEXT NOT NULL DEFAULT 'md',
+            scope TEXT NOT NULL DEFAULT 'global',
+            conversation_id TEXT,
+            file_path TEXT NOT NULL,
+            file_size INTEGER,
+            content_hash TEXT,
+            chunk_count INTEGER DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'upload' CHECK(source IN ('upload','entity','obsidian')),
+            enabled INTEGER DEFAULT 1,
+            tags TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )`);
+          // Explicit column list — the old table's order differs (tags last);
+          // a positional SELECT * shifted values and NOT NULL aborted the copy.
+          db.exec(
+            `INSERT INTO vault_documents
+             (id, title, filename, file_type, scope, conversation_id, file_path,
+              file_size, content_hash, chunk_count, source, enabled, tags,
+              created_at, updated_at)
+             SELECT id, title, filename, file_type, scope, conversation_id,
+                    file_path, file_size, content_hash, chunk_count, source,
+                    enabled, tags, created_at, updated_at
+             FROM vault_documents_old`,
+          );
+          db.exec("DROP TABLE vault_documents_old");
+          console.log("[DB] Widened vault_documents source CHECK (obsidian)");
+        }
+      } finally {
+        db.exec(`PRAGMA foreign_keys = ${wasOn ? "ON" : "OFF"}`);
+      }
+    }
+  }
+
+  // Migration: point vault_chunks back at vault_documents. The rebuild above
+  // renames vault_documents away first, and SQLite rewrites the REFERENCES
+  // clauses of other tables to follow a renamed table — so vault_chunks comes
+  // out of it pointing at the dropped vault_documents_old. Databases that met
+  // the rebuild before it ran with foreign keys off still carry that key:
+  // with foreign keys on, every chunk insert since has failed with "no such
+  // table: main.vault_documents_old" — the document row and file were stored,
+  // the chunks never were. A foreign key can't be edited in place; the child
+  // table is rebuilt against the live parent. Documents whose chunks the old
+  // rebuild deleted are indexed again by the vault's startup self-heal
+  // (VaultManager.migrateFlattenGlobal).
+  {
+    const chunks = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vault_chunks'",
+      )
+      .get<{ sql: string }>();
+    if (chunks?.sql && chunks.sql.includes("vault_documents_old")) {
+      const wasOn = db.prepare("PRAGMA foreign_keys").get<
+        { foreign_keys: number }
+      >()?.foreign_keys === 1;
+      // The pragma does nothing inside a transaction, so it brackets one.
+      db.exec("PRAGMA foreign_keys = OFF");
+      try {
+        db.exec("BEGIN");
+        db.exec(`CREATE TABLE vault_chunks_rebuilt (
+          id TEXT PRIMARY KEY,
+          document_id TEXT NOT NULL REFERENCES vault_documents(id) ON DELETE CASCADE,
+          content TEXT NOT NULL,
+          token_count INTEGER NOT NULL,
+          metadata TEXT,
+          embedding BLOB,
+          created_at TEXT NOT NULL
+        )`);
+        // Chunks whose document is already gone have been unreachable all
+        // along; they don't come along.
+        db.exec(
+          `INSERT INTO vault_chunks_rebuilt
+           (id, document_id, content, token_count, metadata, embedding, created_at)
+           SELECT id, document_id, content, token_count, metadata, embedding, created_at
+           FROM vault_chunks
+           WHERE document_id IN (SELECT id FROM vault_documents)`,
+        );
+        db.exec("DROP TABLE vault_chunks");
+        db.exec("ALTER TABLE vault_chunks_rebuilt RENAME TO vault_chunks");
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_vault_chunks_document ON vault_chunks(document_id)",
+        );
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      } finally {
+        db.exec(`PRAGMA foreign_keys = ${wasOn ? "ON" : "OFF"}`);
+      }
+      console.log("[DB] Re-pointed vault_chunks at vault_documents");
+    }
   }
 
   // Migration: Add situational_awareness_content column to context_snapshots if missing
@@ -717,6 +882,7 @@ function runMigrations(db: Database, dataRoot?: string): void {
         enabled INTEGER NOT NULL DEFAULT 1,
         trigger_type TEXT NOT NULL DEFAULT 'cron' CHECK (trigger_type IN ('cron', 'inactivity', 'webhook', 'filesystem')),
         cron_expression TEXT,
+        schedule_timezone TEXT,
         interval_seconds INTEGER,
         random_interval_min INTEGER,
         random_interval_max INTEGER,
@@ -782,6 +948,21 @@ function runMigrations(db: Database, dataRoot?: string): void {
       "ALTER TABLE pulses ADD COLUMN inactivity_threshold_seconds INTEGER",
     );
     console.log("[DB] Added inactivity_threshold_seconds column to pulses");
+  }
+
+  // Migration: Add schedule_timezone column to pulses. NULL = the stored
+  // cron_expression is UTC (legacy save-time-offset semantics); a zone
+  // means the cron is that zone's local wall-clock, evaluated DST-aware
+  // by the scheduler. Existing pulses stay on UTC until re-saved.
+  const hasPulseScheduleTzCol = db
+    .prepare(
+      "SELECT 1 FROM pragma_table_info('pulses') WHERE name = 'schedule_timezone'",
+    )
+    .get();
+
+  if (!hasPulseScheduleTzCol && hasPulseTables) {
+    db.exec("ALTER TABLE pulses ADD COLUMN schedule_timezone TEXT");
+    console.log("[DB] Added schedule_timezone column to pulses");
   }
 
   // Migration: Add pulse_id and pulse_name columns to messages if missing
@@ -1548,27 +1729,13 @@ function migrateLegacyJobRuns(db: Database): void {
     }
   }
 
-  // Migration: Add workdir column to workspace_sessions — an existing host
-  // folder the session works on in place (bound rw via the OS sandbox).
-  // NULL for plain scratch sessions. Must come AFTER the table-rebuild
-  // migrations so nothing later drops it.
-  {
-    const hasWorkdir = db
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('workspace_sessions') WHERE name = 'workdir'",
-      )
-      .get();
-    if (!hasWorkdir) {
-      db.exec("ALTER TABLE workspace_sessions ADD COLUMN workdir TEXT");
-      console.log("[DB] Added workdir column to workspace_sessions table");
-    }
-  }
-
   // Migration: Update status CHECK constraint to include 'suspended'.
   // Sessions in `suspended` status survive server restarts (orphan cleanup
-  // skips them) so the user can resume via the FAB `!` badge recovery path.
+  // skips them) so the user can still answer the question they wait on.
   // DDL-based detection — see the 'engaged' mode migration for why
   // insert-probing is wrong here.
+  // The rebuild recreates the table from the CREATE below, so a migration
+  // that adds a column to workspace_sessions must come AFTER this one.
   {
     const ddlStmt = db.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='workspace_sessions'",
@@ -1630,6 +1797,44 @@ function migrateLegacyJobRuns(db: Database): void {
     }
   }
 
+  // Migration: Add workdir column to workspace_sessions — an existing host
+  // folder the session works on in place (bound rw via the OS sandbox).
+  // NULL for plain scratch sessions. It sits after the status rebuild on
+  // purpose: that rebuild recreates the table without the column, and it
+  // used to run after this — a database old enough to need it came out of
+  // an upgrade without `workdir` at all.
+  {
+    const hasWorkdir = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('workspace_sessions') WHERE name = 'workdir'",
+      )
+      .get();
+    if (!hasWorkdir) {
+      db.exec("ALTER TABLE workspace_sessions ADD COLUMN workdir TEXT");
+      console.log("[DB] Added workdir column to workspace_sessions table");
+    }
+  }
+
+  // Migration: Add clarifications_json to workspace_sessions — follow-up
+  // questions the entity asked a finished session (`clarify`) and the
+  // answers, as a JSON array. Kept apart from summary_text, which stays the
+  // session's own output.
+  {
+    const hasClarifications = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('workspace_sessions') WHERE name = 'clarifications_json'",
+      )
+      .get();
+    if (!hasClarifications) {
+      db.exec(
+        "ALTER TABLE workspace_sessions ADD COLUMN clarifications_json TEXT",
+      );
+      console.log(
+        "[DB] Added clarifications_json column to workspace_sessions table",
+      );
+    }
+  }
+
   // Migration: Add held_skills table. Names only — content is re-resolved
   // from the skills dir at system-message build time, so edits apply next
   // turn and deleted skills drop out via lazy row cleanup in the entity loop.
@@ -1653,6 +1858,77 @@ function migrateLegacyJobRuns(db: Database): void {
           ON held_skills(conversation_id);
       `);
       console.log("[DB] Created held_skills table");
+    }
+  }
+
+  // Migration: Add conversation_looks — the per-conversation avatar look
+  // the entity dresses into via the avatar tool (null/absent row = the
+  // default look). Keyed by conversation; deleted conversations clean up
+  // in DBClient.deleteConversation alongside the other related tables.
+  {
+    const hasConversationLooks = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_looks'",
+      )
+      .get();
+
+    if (!hasConversationLooks) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS conversation_looks (
+          conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+          look_key TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_conversation_looks_conversation
+          ON conversation_looks(conversation_id);
+      `);
+      console.log("[DB] Created conversation_looks table");
+    }
+  }
+
+  // Migration: Add conversation_scenes — the per-conversation scene (and
+  // variation) the entity stages via the scene tool (null/absent row = the
+  // default scene; no default = the user's theme background). Keyed by
+  // conversation; deleted conversations clean up in
+  // DBClient.deleteConversation alongside the other related tables.
+  {
+    const hasConversationScenes = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_scenes'",
+      )
+      .get();
+
+    if (!hasConversationScenes) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS conversation_scenes (
+          conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+          scene_key TEXT NOT NULL,
+          variation TEXT,
+          lighting_override TEXT,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_conversation_scenes_conversation
+          ON conversation_scenes(conversation_id);
+      `);
+      console.log("[DB] Created conversation_scenes table");
+    }
+
+    // Migration: conversation_scenes predating lighting needs the
+    // lighting_override column (an explicit per-conversation rig).
+    {
+      const columns = db
+        .prepare("PRAGMA table_info(conversation_scenes)")
+        .all<{ name: string }>();
+      if (
+        columns.length && !columns.some((c) => c.name === "lighting_override")
+      ) {
+        db.exec(
+          "ALTER TABLE conversation_scenes ADD COLUMN lighting_override TEXT",
+        );
+        console.log("[DB] Added lighting_override to conversation_scenes");
+      }
     }
   }
 }
@@ -1747,6 +2023,33 @@ function initializeVectorTables(db: Database): void {
 }
 
 /**
+ * True when the vec table's rowids are exactly the metadata table's
+ * embedding-bearing rows. Counts alone vouch for nothing here: a
+ * metadata table rebuilt under a live vec table (a migration's
+ * drop-and-recreate) draws fresh rowids while the vec side keeps the
+ * old ones — the two sides can land on the same count with every rowid
+ * pointing somewhere else, and the divergence then surfaces as write
+ * collisions on stale slots and search joins answering with the wrong
+ * chunks. The rowid set is the honest comparison.
+ */
+function vecRowIdsMatch(
+  db: Database,
+  metaTable: string,
+  vecTable: string,
+): boolean {
+  const metaRows = db
+    .prepare(`SELECT rowid FROM ${metaTable} WHERE embedding IS NOT NULL`)
+    .all<{ rowid: number }>();
+  const vecIds = new Set(
+    db.prepare(`SELECT rowid FROM ${vecTable}`)
+      .all<{ rowid: number }>()
+      .map((r) => r.rowid),
+  );
+  if (metaRows.length !== vecIds.size) return false;
+  return metaRows.every((r) => vecIds.has(r.rowid));
+}
+
+/**
  * Verify that virtual tables are in sync with main tables.
  * If out of sync, clear the tracking tables to force a full reindex.
  */
@@ -1802,9 +2105,13 @@ function verifyVectorTableSync(db: Database): void {
     );
   }
 
-  if (memoryChunksCount !== vecMemoryCount) {
+  const memorySetMismatch = memoryChunksCount === vecMemoryCount &&
+    !vecRowIdsMatch(db, "memory_chunks", "vec_memory_chunks");
+  if (memoryChunksCount !== vecMemoryCount || memorySetMismatch) {
     console.warn(
-      `[DB] Vector table mismatch: memory_chunks=${memoryChunksCount}, vec_memory_chunks=${vecMemoryCount}. Rebuilding vec_memory_chunks.`,
+      `[DB] Vector table mismatch: memory_chunks=${memoryChunksCount}, vec_memory_chunks=${vecMemoryCount}${
+        memorySetMismatch ? " (counts match, rowid sets diverge)" : ""
+      }. Rebuilding vec_memory_chunks.`,
     );
     db.exec("DELETE FROM vec_memory_chunks");
 
@@ -1863,9 +2170,13 @@ function verifyVectorTableSync(db: Database): void {
     );
   }
 
-  if (messageEmbeddingsCount !== vecMessagesCount) {
+  const messagesSetMismatch = messageEmbeddingsCount === vecMessagesCount &&
+    !vecRowIdsMatch(db, "message_embeddings", "vec_messages");
+  if (messageEmbeddingsCount !== vecMessagesCount || messagesSetMismatch) {
     console.warn(
-      `[DB] Vector table mismatch: message_embeddings=${messageEmbeddingsCount}, vec_messages=${vecMessagesCount}. Rebuilding vec_messages from message_embeddings.`,
+      `[DB] Vector table mismatch: message_embeddings=${messageEmbeddingsCount}, vec_messages=${vecMessagesCount}${
+        messagesSetMismatch ? " (counts match, rowid sets diverge)" : ""
+      }. Rebuilding vec_messages from message_embeddings.`,
     );
     // Rebuild vec_messages from message_embeddings instead of destroying both
     db.exec("DELETE FROM vec_messages");
@@ -1925,9 +2236,13 @@ function verifyVectorTableSync(db: Database): void {
     );
   }
 
-  if (vaultChunksCount !== vecVaultCount) {
+  const vaultSetMismatch = vaultChunksCount === vecVaultCount &&
+    !vecRowIdsMatch(db, "vault_chunks", "vec_vault_chunks");
+  if (vaultChunksCount !== vecVaultCount || vaultSetMismatch) {
     console.warn(
-      `[DB] Vector table mismatch: vault_chunks=${vaultChunksCount}, vec_vault_chunks=${vecVaultCount}. Rebuilding vec_vault_chunks.`,
+      `[DB] Vector table mismatch: vault_chunks=${vaultChunksCount}, vec_vault_chunks=${vecVaultCount}${
+        vaultSetMismatch ? " (counts match, rowid sets diverge)" : ""
+      }. Rebuilding vec_vault_chunks.`,
     );
     db.exec("DELETE FROM vec_vault_chunks");
 

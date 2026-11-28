@@ -5,8 +5,10 @@
  * Useful when I need to recall details about a previously generated or shared image.
  */
 
-import { join } from "@std/path";
-import { getMediaType, uint8ToBase64 } from "./generate-image.ts";
+import { getMediaType } from "./generate-image.ts";
+import { getActiveCaptioning } from "../llm/image-gen-settings.ts";
+import { resolveEntityImageMediaPath } from "./discord-image-path.ts";
+import { uint8ToBase64 } from "./generate-image.ts";
 import { captionImage } from "./describe-image.ts";
 import type { ToolResult } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
@@ -59,7 +61,9 @@ async function executeLookCloser(
     };
   }
 
-  const captioningSettings = ctx.config.imageGenSettings?.captioning;
+  const captioningSettings = ctx.config.imageGenSettings
+    ? getActiveCaptioning(ctx.config.imageGenSettings)
+    : undefined;
   if (!captioningSettings?.provider) {
     return {
       toolCallId: ctx.toolCallId,
@@ -69,24 +73,15 @@ async function executeLookCloser(
   }
 
   try {
-    let resolvedPath = join(ctx.config.dataRoot, ".psycheros", image_path);
-
-    // If no extension, try to find the actual file by prefix
-    try {
-      await Deno.stat(resolvedPath);
-    } catch {
-      const dir = join(ctx.config.dataRoot, ".psycheros", image_path)
-        .replace(/[^/]+$/, "");
-      const prefix = image_path.split("/").pop()!;
-      try {
-        for await (const entry of Deno.readDir(dir)) {
-          if (entry.name.startsWith(prefix)) {
-            resolvedPath = join(dir, entry.name);
-            break;
-          }
-        }
-      } catch { /* dir doesn't exist */ }
-    }
+    // The sanctioned resolver: library prefixes (generated-images /
+    // chat-attachments) route through the decoupled image library with
+    // extensionless prefix matching; everything else through the
+    // .psycheros containment gate.
+    const resolved = await resolveEntityImageMediaPath(
+      ctx.config.dataRoot,
+      image_path,
+    );
+    const resolvedPath = resolved.absolutePath;
 
     const fileData = await Deno.readFile(resolvedPath);
     const base64 = uint8ToBase64(fileData);

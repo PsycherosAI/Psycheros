@@ -38,7 +38,12 @@ export type {
   SummaryResult,
 } from "./types.ts";
 
-export { getDateFormatInfo, getISOWeek, getISOWeekMonday } from "./types.ts";
+export {
+  getDateFormatInfo,
+  getDownstreamPeriod,
+  getISOWeek,
+  getISOWeekMonday,
+} from "./types.ts";
 
 // Summarization (daily only — weekly/monthly/yearly consolidation is in entity-core)
 export { summarizeDay } from "./summarizer.ts";
@@ -51,6 +56,9 @@ export {
 
 // Content utilities
 export { extractChatIds, formatMemoryContent } from "./file-writer.ts";
+
+// What a daily reroll replaces, and what it puts back
+export { bulletLines, bulletsFromElsewhere, withBullets } from "./reroll.ts";
 
 // Memory settings (custom daily instructions)
 export {

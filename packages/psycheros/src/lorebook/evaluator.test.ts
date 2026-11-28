@@ -173,3 +173,228 @@ Deno.test("legitimate recursion still works: user mention pulls in a non-sticky 
     "recursion should still pull companion entries via user-message text",
   );
 });
+
+// ---------------------------------------------------------------------------
+// User-only trigger scanning.
+//
+// Production bug pinned here: the entity's own previous reply (e.g. a meme
+// caption containing "my counselor") sat inside the scanDepth window and
+// activated an entry the user never mentioned — then sticky + re-trigger
+// reset kept it in context turn after turn. Triggers are the user's signal.
+// ---------------------------------------------------------------------------
+
+Deno.test("entity's own reply inside the scan window does not trigger an entry", () => {
+  const vesper = makeEntry({
+    id: "vesper",
+    name: "Vesper",
+    triggers: ["Vesper", "counselor"],
+    sticky: true,
+    stickyDuration: 10,
+  });
+
+  const result = evaluateLorebook(
+    [vesper],
+    {
+      // Next user message says nothing relevant…
+      userMessage: "just got to the dentist",
+      // …but the entity's own last reply (the meme caption) does.
+      history: [{
+        role: "assistant",
+        content: "me explaining to my counselor that the dream wasn't a dream",
+      }],
+      conversationId: "conv",
+    },
+    undefined,
+  );
+
+  assertEquals(
+    result.entries.length,
+    0,
+    "entity-authored history must not trigger entries",
+  );
+  assertEquals(
+    result.newState,
+    undefined,
+    "no sticky state should be seeded by an entity-authored trigger",
+  );
+});
+
+Deno.test("entity reply containing the trigger word does not reset a sticky timer", () => {
+  const vesper = makeEntry({
+    id: "vesper",
+    name: "Vesper",
+    triggers: ["Vesper"],
+    sticky: true,
+    stickyDuration: 10,
+    reTriggerResetsTimer: true,
+  });
+
+  const state: LorebookState = {
+    activeEntries: new Map([["vesper", {
+      entryId: "vesper",
+      turnsRemaining: 5,
+      triggeredAtMessage: 1,
+      triggeredAt: new Date().toISOString(),
+    }]]),
+    currentMessageIndex: 2,
+    conversationId: "conv",
+  };
+
+  const result = evaluateLorebook(
+    [vesper],
+    {
+      userMessage: "headed home now",
+      history: [{
+        role: "assistant",
+        content: "Vesper says hi. I was just chatting with Vesper about this.",
+      }],
+      conversationId: "conv",
+    },
+    state,
+  );
+
+  // Sticky still injects the entry (persistence is independent of who
+  // authored the scan window) — but the timer decremented instead of
+  // resetting, because no USER-authored text re-triggered it.
+  assertEquals(result.entries.length, 1, "sticky entry still rides along");
+  assertEquals(
+    result.newState?.activeEntries.get("vesper")?.turnsRemaining,
+    4,
+    "entity-authored trigger word must not reset the sticky timer",
+  );
+});
+
+Deno.test("user-authored history inside the scan window still triggers", () => {
+  const vesper = makeEntry({
+    id: "vesper",
+    name: "Vesper",
+    triggers: ["Vesper"],
+    scanDepth: 3,
+  });
+
+  const result = evaluateLorebook(
+    [vesper],
+    {
+      userMessage: "anyway how was your day",
+      history: [
+        { role: "assistant", content: "not much to report" },
+        // Two turns back the user said the word — still inside scanDepth 3.
+        { role: "user", content: "I dreamed about Vesper last night" },
+        { role: "assistant", content: "tell me more about that" },
+      ],
+      conversationId: "conv",
+    },
+    undefined,
+  );
+
+  assertEquals(
+    result.entries.length,
+    1,
+    "user-authored history within scanDepth must still trigger",
+  );
+});
+
+Deno.test("pulse rows (role user, fromUser false) do not trigger", () => {
+  const selfie = makeEntry({
+    id: "selfie",
+    name: "Selfie",
+    triggers: ["selfie"],
+  });
+
+  const result = evaluateLorebook(
+    [selfie],
+    {
+      userMessage: "morning",
+      history: [{
+        role: "user",
+        content:
+          "[System — Pulse] ...or you can send selfies from the gallery...",
+        fromUser: false,
+      }],
+      conversationId: "conv",
+    },
+    undefined,
+  );
+
+  assertEquals(
+    result.entries.length,
+    0,
+    "Pulse/system rows marked fromUser:false must not trigger",
+  );
+});
+
+Deno.test("automated turn input (inputFromUser false) is not scanned", () => {
+  const vesper = makeEntry({
+    id: "vesper",
+    name: "Vesper",
+    triggers: ["counselor"],
+    sticky: true,
+    stickyDuration: 10,
+  });
+
+  // A Pulse prompt whose template text happens to contain the trigger word.
+  const result = evaluateLorebook(
+    [vesper],
+    {
+      userMessage: "[System — Pulse] check in with your counselor-visit notes",
+      history: [{ role: "user", content: "good morning" }],
+      conversationId: "conv",
+      inputFromUser: false,
+    },
+    undefined,
+  );
+
+  assertEquals(
+    result.entries.length,
+    0,
+    "automated turn input must not trigger entries",
+  );
+  assertEquals(
+    result.newState,
+    undefined,
+    "automated turn input must not seed sticky state",
+  );
+});
+
+Deno.test("automated turns still decrement sticky and keep it active", () => {
+  const vesper = makeEntry({
+    id: "vesper",
+    name: "Vesper",
+    sticky: true,
+    stickyDuration: 10,
+  });
+
+  const state: LorebookState = {
+    activeEntries: new Map([["vesper", {
+      entryId: "vesper",
+      turnsRemaining: 5,
+      triggeredAtMessage: 1,
+      triggeredAt: new Date().toISOString(),
+    }]]),
+    currentMessageIndex: 2,
+    conversationId: "conv",
+  };
+
+  const result = evaluateLorebook(
+    [vesper],
+    {
+      userMessage: "[System — Pulse] inactivity check",
+      history: [{ role: "user", content: "brb" }],
+      conversationId: "conv",
+      inputFromUser: false,
+      skipStickyDecrement: true,
+    },
+    state,
+  );
+
+  assertEquals(
+    result.entries.length,
+    1,
+    "sticky entry stays active on automated turns",
+  );
+  assertEquals(
+    result.newState?.activeEntries.get("vesper")?.turnsRemaining,
+    5,
+    "skipStickyDecrement preserves the counter",
+  );
+});

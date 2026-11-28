@@ -97,7 +97,8 @@ results in 403 errors. Each link above goes directly to the enable page.
    ```
 
    Replace `YOUR-PSYCHEROS-URL` with the URL you use to access this Psycheros
-   instance (e.g. `http://192.168.1.100:3000` or `https://echo.example.com`).
+   instance (e.g. `http://192.168.1.100:3000` or
+   `https://psycheros.example.com`).
 
 6. Click **Create**.
 7. A dialog appears with your **Client ID** and **Client Secret** — copy both.
@@ -130,7 +131,7 @@ After restart, check the Plugins page — Google Suite should show:
 - Tools: 6 (one per enabled service)
 - Hooks: 1–3 (calendar schedule, pending tasks, fitness snapshot)
 
-Send a message to the entity like "What's on my calendar today?" — it should
+Send a message to the entity like "What's on my calendar today?" — they should
 respond with your actual events.
 
 ---
@@ -139,11 +140,11 @@ respond with your actual events.
 
 In the Configure page:
 
-| Setting                   | Default            | Description                                                                                           |
-| ------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------- |
-| Calendar label            | "Today's schedule" | How the entity refers to your calendar in its context. Free-form — use `{userName}` as a placeholder. |
-| Calendar lookahead (days) | 1                  | How many days of upcoming events the entity sees. Set to 7 for a week-ahead view.                     |
-| Pending tasks cap         | 5                  | Maximum pending tasks shown in ambient context.                                                       |
+| Setting                   | Default    | Description                                                                                           |
+| ------------------------- | ---------- | ----------------------------------------------------------------------------------------------------- |
+| Calendar label            | "Schedule" | How the entity refers to your calendar in its context. Free-form — use `{userName}` as a placeholder. |
+| Calendar lookahead (days) | 1          | How many days of upcoming events the entity sees. Set to 7 for a week-ahead view.                     |
+| Pending tasks cap         | 5          | Maximum pending tasks shown in ambient context.                                                       |
 
 ## Troubleshooting
 

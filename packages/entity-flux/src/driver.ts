@@ -158,7 +158,7 @@ export class FluxDriver {
         .catch((error) => {
           console.error(
             "[Flux] Driver tick failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         })
         .finally(() => {
@@ -251,7 +251,7 @@ export class FluxDriver {
         .catch((error) => {
           console.error(
             "[Flux] Driver tick failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         })
         .finally(() => {
@@ -289,7 +289,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Ego wake failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         } finally {
           this.sessionState = "ambient";
@@ -315,6 +315,9 @@ export class FluxDriver {
       }
       if (this.inFlightTurn) return;
 
+      // A stop mid-tick — later steps must not touch a closed store.
+      if (!this.running) return;
+
       // 3. Promotion batch — gated by a minimum gap.
       if (now - this.lastPromotion >= this.promotionMinGap) {
         this.lastPromotion = now;
@@ -326,10 +329,13 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Promotion batch failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
+
+      // A stop mid-tick — later steps must not touch a closed store.
+      if (!this.running) return;
 
       // 4. Musing — readiness decides (conversation quiet + material);
       //    the Subconscious's own
@@ -342,10 +348,13 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Musing failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
+
+      // A stop mid-tick — later steps must not touch a closed store.
+      if (!this.running) return;
 
       // 5. Thoughtstream — pull summaries from classic conversations.
       if (
@@ -358,7 +367,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Thoughtstream failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
@@ -386,7 +395,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Compaction failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
         try {
@@ -394,7 +403,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Reverie compaction failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
@@ -408,7 +417,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Longform compaction failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
         try {
@@ -416,7 +425,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Reverie longform compaction failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
@@ -431,7 +440,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Reverie failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }
@@ -447,7 +456,7 @@ export class FluxDriver {
         } catch (error) {
           console.error(
             "[Flux] Dream fragment failed:",
-            error instanceof Error ? error.message : String(error),
+            error,
           );
         }
       }

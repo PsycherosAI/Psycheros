@@ -986,18 +986,68 @@ function renderMoodStrip(state) {
 function renderOrganHealth(organs) {
   const el = document.getElementById('flux-organ-health');
   if (!el) return;
-  if (!organs || !organs.length) { el.innerHTML = ''; return; }
+  // Empty report = mid-restart broadcast (organs re-registering), not
+  // "no organs exist" — never wipe a populated strip on it.
+  if (!organs || !organs.length) return;
   el.innerHTML = organs.map(function (o) {
+    const off = o.enabled === false;
     const st = o.health && o.health.state ? o.health.state : 'green';
-    const title = o.health && o.health.detail
-      ? o.organId + ' — ' + o.health.detail
-      : o.organId;
-    return '<span class="organ-health-item" title="' + escapeHtml(title) + '">' +
-      '<span class="organ-health-dot ' + st + '"></span>' +
-      escapeHtml(o.organId) +
-    '</span>';
+    const title = off
+      ? o.organId + ' — disabled (tap to enable)'
+      : o.organId + (o.health && o.health.detail
+        ? ' — ' + o.health.detail + ' (tap to disable)'
+        : ' (tap to disable)');
+    var inner =
+      '<span class="organ-health-item' + (off ? ' organ-off' : '') + '"' +
+      ' data-organ="' + escapeHtml(o.organId) + '"' +
+      ' title="' + escapeHtml(title) + '" role="button" tabindex="0">' +
+      (off ? '' : '<span class="organ-health-dot ' + st + '"></span>') +
+      escapeHtml(o.organId);
+    // Motion-vision's browser source: front/back camera flip. One
+    // possible set of eyes, not "the" eyes — the organ's other sources
+    // never see this control.
+    if (o.organId === 'motion-vision' && !off && window.PsycherosFluxEyes && window.PsycherosFluxEyes.active) {
+      inner += ' <span class="organ-flip" data-flip="1" title="Switch front/back camera" role="button" tabindex="0">⇄</span>';
+    }
+    inner += '</span>';
+    return inner;
   }).join('');
 }
+
+// Chip taps toggle the organ (settings-save path server-side; the
+// response carries the fresh strip). The flip glyph swaps the browser
+// camera without touching the organ.
+document.addEventListener('click', function (e) {
+  var flip = e.target.closest && e.target.closest('[data-flip]');
+  if (flip) {
+    e.stopPropagation();
+    window.PsycherosFluxEyes && window.PsycherosFluxEyes.flipCamera();
+    return;
+  }
+  var chip = e.target.closest && e.target.closest('.organ-health-item[data-organ]');
+  if (!chip) return;
+  var organId = chip.getAttribute('data-organ');
+  chip.style.opacity = '0.4';
+  fetch('/api/flux/organs/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ organId: organId }),
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || d.ok === false) { chip.style.opacity = ''; return; }
+    // Optimistic local flip — the toggle restarts Flux when live, and a
+    // server-side organ list raced that restart (an empty list wiped the
+    // strip). The 30s health SSE reconciles truth.
+    const off = d.off === true;
+    chip.classList.toggle('organ-off', off);
+    const dot = chip.querySelector('.organ-health-dot');
+    if (off && dot) dot.remove();
+    chip.style.opacity = '';
+    chip.title = chip.getAttribute('data-organ') +
+      (off ? ' — disabled (tap to enable)' : ' (tap to disable)');
+  }).catch(function () {
+    chip.style.opacity = '';
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Message send

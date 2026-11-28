@@ -12,7 +12,7 @@ import type { ToolResult } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
 import type { DiscordSettings } from "../llm/discord-settings.ts";
 import { encodeEmojiForApi, splitMessage } from "../discord/response.ts";
-import { resolveDiscordImagePath } from "./discord-image-path.ts";
+import { resolveEntityImageMediaPath } from "./discord-image-path.ts";
 import { sendDiscordAttachments } from "../plugins/mod.ts";
 
 const DISCORD_MAX_MESSAGE_LENGTH = 2000;
@@ -151,7 +151,7 @@ export const actInDiscordTool: Tool = {
         | undefined;
       if (imagePath) {
         try {
-          const resolved = resolveDiscordImagePath(
+          const resolved = await resolveEntityImageMediaPath(
             ctx.config.dataRoot,
             imagePath,
           );

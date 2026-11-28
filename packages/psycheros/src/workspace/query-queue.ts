@@ -79,7 +79,7 @@ class WorkspaceQueryQueue {
       for (const q of queries) {
         if (q.status === "pending") {
           this.queries.set(q.id, q);
-          // Re-broadcast so the UI picks it up (FAB badge, toast recovery).
+          // Re-broadcast so the UI picks it up (sub-bar, toast recovery).
           getBroadcaster().broadcastEvent(
             "workspace_query",
             q,

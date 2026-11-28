@@ -5,6 +5,7 @@
 
 @import "reset.css";
 @import "tokens.css";
+@import "fonts.css";
 @import "base.css";
 @import "layout.css";
 @import "components.css";
@@ -14,7 +15,10 @@
 @import "user.css";
 @import "discord.css";
 @import "voice.css";
+@import "avatar.css";
+@import "stage.css";
 @import "flux.css";
 @import "embeddings.css";
 @import "workspace.css";
 @import "whats-new.css";
+@import "audio.css";

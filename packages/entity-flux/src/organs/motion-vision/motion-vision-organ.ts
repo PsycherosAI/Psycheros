@@ -121,6 +121,8 @@ export function blendAmplitude(
  * on bursts, emits scene envelopes, and publishes a caption state file.
  */
 export class MotionVisionOrgan implements SensoryOrgan {
+  /** Consecutive instant FrameStream deaths — drives restart backoff. */
+  private streamFailures = 0;
   readonly config: MotionVisionOrganConfig;
 
   private readonly sink: EnvelopeSink;
@@ -439,9 +441,19 @@ export class MotionVisionOrgan implements SensoryOrgan {
             this.frameStream.start();
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            console.error(`[motion-vision] FrameStream start failed: ${msg}`);
+            this.streamFailures++;
+            if (this.streamFailures === 1) {
+              console.error(`[motion-vision] FrameStream start failed: ${msg}`);
+            } else if (this.streamFailures === 10) {
+              console.error(
+                "[motion-vision] FrameStream keeps failing to start — backing off to 30s retries",
+              );
+            }
             this.frameStream = null;
-            await this.sleep(1000);
+            // Same backoff as the end-restart path: 1s early (a device
+            // handshake can transiently fail), 30s once it's clearly
+            // persistent (no ffmpeg, no device).
+            await this.sleep(this.streamFailures >= 10 ? 30_000 : 1_000);
             continue;
           }
         }
@@ -454,12 +466,26 @@ export class MotionVisionOrgan implements SensoryOrgan {
           continue;
         }
         // Server stream ended or timed out — drop it; the next iteration respawns.
-        console.error("[motion-vision] FrameStream ended, restarting");
+        // A capture that dies instantly and restarts at ~500ms forever is
+        // log spam with zero recovery value (unsupported platform, missing
+        // device). Back off: after 10 consecutive sub-second deaths, wait
+        // 30s between restart attempts; any stream that LIVES resets it.
+        this.streamFailures = (this.streamFailures ?? 0) + 1;
+        if (this.streamFailures === 1) {
+          console.error("[motion-vision] FrameStream ended, restarting");
+        } else if (this.streamFailures === 10) {
+          console.error(
+            "[motion-vision] FrameStream keeps dying — backing off to 30s restarts",
+          );
+        }
+        const backoff = this.streamFailures >= 10 ? 30_000 : 0;
         this.frameStream.stop();
         this.frameStream = null;
-        await this.sleep(500);
+        if (backoff > 0) await this.sleep(backoff);
         continue;
       }
+      // A frame landed — the stream is alive; reset the backoff counter.
+      this.streamFailures = 0;
       this.gate(jpeg);
     }
     // Loop exited — clean up the stream.
@@ -1091,6 +1117,9 @@ export class MotionVisionOrgan implements SensoryOrgan {
 
   /** Capture one frame and run a VLM pass to seed the caption file. */
   private async initialPass(): Promise<void> {
+    // Browser eyes own the camera in browser mode — a server-side ffmpeg
+    // pass here only ever fails (no server device) and spams the log.
+    if (this.config.source === "browser") return;
     try {
       const jpeg = await captureFrame(this.config.device, CAPTURE_TIMEOUT_MS);
       this.prevGray = jpegToGrayscale(jpeg);

@@ -27,6 +27,44 @@ import { decode as jpegDecode, encode as jpegEncode } from "jpeg-js";
 const DEFAULT_WIDTH = 640;
 const DEFAULT_HEIGHT = 480;
 
+/**
+ * ffmpeg input args per platform. Linux: v4l2 device path. macOS:
+ * avfoundation (video index only — "0:none"; a numeric index parsed from
+ * the device setting when present). Other platforms (Windows dshow needs
+ * a device NAME, not a path): unsupported — the caller decides how to
+ * surface that (browser eyes are the right source there).
+ */
+/** Audio input per platform — the audio twin of platformInputArgs.
+ * macOS: avfoundation audio-only ("none:1" is the default input device
+ * index). Linux: alsa as before. Elsewhere: unsupported, stated loudly —
+ * the old code no-oped silently on every non-Linux platform. */
+function platformAudioInputArgs(device: string): string[] {
+  if (Deno.build.os === "darwin") {
+    // Settings carry an alsa-shaped device; avfoundation wants an index.
+    const idx = device.match(/(\d+)\s*\$/)?.[1] ?? "0";
+    return ["-f", "avfoundation", "-i", `none:${idx}`];
+  }
+  if (Deno.build.os === "linux") {
+    return ["-f", "alsa", "-i", device];
+  }
+  throw new Error(
+    `server-side audio capture is not supported on ${Deno.build.os}`,
+  );
+}
+
+function platformInputArgs(device: string): string[] {
+  if (Deno.build.os === "darwin") {
+    const idx = device.match(/(\d+)\s*$/)?.[1] ?? "0";
+    return ["-f", "avfoundation", "-i", `${idx}:none`];
+  }
+  if (Deno.build.os === "linux") {
+    return ["-f", "video4linux2", "-i", device];
+  }
+  throw new Error(
+    `server-side camera capture is not supported on ${Deno.build.os} — set visionSource to "browser"`,
+  );
+}
+
 // =============================================================================
 // One-shot capture (tick / tests)
 // =============================================================================
@@ -49,10 +87,7 @@ export async function captureFrame(
     await runFfmpeg(
       [
         "-y",
-        "-f",
-        "video4linux2",
-        "-i",
-        device,
+        ...platformInputArgs(device),
         "-vf",
         `scale=${DEFAULT_WIDTH}:${DEFAULT_HEIGHT}`,
         "-frames:v",
@@ -184,10 +219,7 @@ export class FrameStream implements FrameSource {
     const cmd = new Deno.Command("ffmpeg", {
       args: [
         "-y",
-        "-f",
-        "video4linux2",
-        "-i",
-        this.device,
+        ...platformInputArgs(this.device),
         "-vf",
         `scale=${this.width}:${this.height},fps=${this.fps}`,
         "-f",
@@ -392,10 +424,7 @@ export class AudioStream {
     const cmd = new Deno.Command("ffmpeg", {
       args: [
         "-y",
-        "-f",
-        "alsa",
-        "-i",
-        this.device,
+        ...platformAudioInputArgs(this.device),
         "-ar",
         String(this.sampleRate),
         "-ac",

@@ -17,6 +17,7 @@
  */
 
 import type { ChatFn, ClassifyMoodFn } from "./runtime.ts";
+import type { MantraTarget } from "./mantra.ts";
 import type { FluxModelJob } from "./settings.ts";
 import type { FluxObservation, Perception } from "./types.ts";
 // Display timezone — the host's general-settings policy. Leaf import
@@ -269,6 +270,10 @@ export function createSmallLLMRunner(
     getRecentVoice?: () => string | null;
     /** Live standing-attention directive (pulled per call, updatable at runtime). */
     getAttentionDirective?: () => string | null;
+    /** The mantra as the given process sees it (null when nothing is
+     * held or it isn't aimed there). Rides noticing, musing and reverie
+     * passes only — never compaction, which summarizes what happened. */
+    getMantra?: (target: MantraTarget) => string | null;
     /** Brief shorthand identity — who I am, who my user is. */
     shorthandIdentity?: string;
   },
@@ -279,15 +284,18 @@ export function createSmallLLMRunner(
     ? `${opts.shorthandIdentity.trim()}\n\n---\n\n`
     : "";
 
-  // Build the per-call system prompt with eight layers:
+  // Build the per-call system prompt with nine layers:
   // identity → time → directive → longform texture → recent texture
-  // → mood → voice (musing only) → base prompt. The system parameter
-  // ("noticing", "reverie", or "musing") selects which texture getters
-  // to use — preventing cross-contamination between the systems — and
-  // gates the voice layer to musing passes.
+  // → mood → voice (musing only) → mantra → base prompt. The system
+  // parameter ("noticing", "reverie", or "musing") selects which texture
+  // getters to use — preventing cross-contamination between the systems
+  // — and gates the voice layer to musing passes. The mantra rides
+  // last before the base prompt (small windows weight what's near), on
+  // the passes of the processes it's aimed at — never compaction.
   const buildSystem = (
     base: string,
     system: "noticing" | "reverie" | "musing" = "noticing",
+    withMantra: boolean = true,
   ) => {
     // The host's display timezone (general settings) — zero drift from
     // the session's clock, so "today" means the same day everywhere.
@@ -334,8 +342,12 @@ export function createSmallLLMRunner(
     const voiceHeader = voice
       ? `Things I've said recently — my own voice, carried forward:\n${voice}\n\n---\n\n`
       : "";
+    const mantra = withMantra ? opts?.getMantra?.(system) : null;
+    const mantraHeader = mantra
+      ? `Something I'm holding in mind:\n${mantra}\n\n---\n\n`
+      : "";
     return identityHeader + timeHeader + directiveHeader + longformHeader +
-      textureHeader + moodHeader + voiceHeader + base;
+      textureHeader + moodHeader + voiceHeader + mantraHeader + base;
   };
 
   // Per-job dispatch: a job with a hookup routes through its own ChatFn;
@@ -430,7 +442,7 @@ export function createSmallLLMRunner(
         .map((o) => `[${o.timestamp}] (${o.salience.toFixed(2)}) ${o.content}`)
         .join("\n");
       const raw = await chatFor("compaction")(
-        buildSystem(COMPACTION_SYSTEM, system),
+        buildSystem(COMPACTION_SYSTEM, system, false),
         `My current mood:\n${moodRender}\n\nMy observations from this window:\n${digest}\n\nCompress into a texture note for this window.`,
       );
       const trimmed = raw.trim();
@@ -444,7 +456,7 @@ export function createSmallLLMRunner(
         .map((o) => `[${o.timestamp}] (${o.salience.toFixed(2)}) ${o.content}`)
         .join("\n");
       const raw = await chatFor("compaction")(
-        buildSystem(LONGFORM_COMPACTION_SYSTEM, system),
+        buildSystem(LONGFORM_COMPACTION_SYSTEM, system, false),
         `My current mood:\n${moodRender}\n\nMy observations from the last hour:\n${digest}\n\nCompress into an hour-scale texture note.`,
       );
       const trimmed = raw.trim();

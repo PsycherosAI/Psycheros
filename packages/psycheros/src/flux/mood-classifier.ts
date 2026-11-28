@@ -54,8 +54,7 @@ const AXIS_GAIN = [0.378, 0.387, 0.462] as const;
 /** Per-read delta cap (v1 parity). */
 const DELTA_CAP = 0.4;
 
-/** Loaded model state — populated lazily, once per process. */
-let loaded: {
+type LoadedMoodModel = {
   tokenize: (
     text: string,
     options?: { truncation?: boolean; max_length?: number },
@@ -63,73 +62,119 @@ let loaded: {
     { input_ids: unknown; attention_mask: unknown; token_type_ids?: unknown }
   >;
   run: (inputs: unknown) => Promise<{ logits: { data: ArrayLike<number> } }>;
-} | null = null;
+};
+
+/** Loaded model state — populated lazily, once per process. */
+let loaded: LoadedMoodModel | null = null;
 
 /** True once a load attempt failed — don't retry per classification. */
 let loadFailed = false;
 
+/** The in-flight load. Concurrent first calls must await ONE load, not
+ * each materialize their own model: the speech timeline classifies
+ * every sentence in parallel, and N racing loads each park an ONNX
+ * session in memory that never comes back — that leak OOM-killed the
+ * daemon at 13 GiB (93 model loads in one uptime). */
+let loadInFlight: Promise<LoadedMoodModel | null> | null = null;
+
 async function loadModel(
   dataRoot: string,
   variant: MoodModelVariant = "int8",
-) {
+): Promise<LoadedMoodModel | null> {
   if (loaded) return loaded;
   if (loadFailed) return null;
-  // deno-lint-ignore no-explicit-any
-  const transformers = await import("@xenova/transformers") as any;
-  const { AutoTokenizer, AutoModel, env } = transformers;
-  // Disk-only, never remote: the vec0 discipline applied to a model.
-  env.allowRemoteModels = false;
-  env.useBrowserCache = false;
+  if (!loadInFlight) {
+    loadInFlight = (async () => {
+      // deno-lint-ignore no-explicit-any
+      const transformers = await import("@xenova/transformers") as any;
+      const { AutoTokenizer, AutoModel, env } = transformers;
+      // Disk-only, never remote: the vec0 discipline applied to a model.
+      env.allowRemoteModels = false;
+      env.useBrowserCache = false;
 
-  // Resolution order: the DOWNLOADED
-  // per-variant directory in the data root first (the provisioning
-  // path, users pick the quant), then the source-tree lib/models
-  // bundle if present (dev trees; fresh clones have neither), then
-  // the worker-LLM fallback.
-  const candidates: Array<{ root: string; id: string; label: string }> = [
-    {
-      root: join(dataRoot, ".psycheros", "model-cache"),
-      id: `vad-bert-${variant}`,
-      label: `model-cache vad-bert-${variant}`,
-    },
-    {
-      root: join(
-        dirname(fromFileUrl(import.meta.url)),
-        "..",
-        "..",
-        "lib",
-        "models",
-      ),
-      id: "vad-bert",
-      label: "bundled lib/models/vad-bert",
-    },
-  ];
-  for (const c of candidates) {
-    try {
-      env.localModelPath = c.root;
-      const [tokenizer, model] = await Promise.all([
-        AutoTokenizer.from_pretrained(c.id),
-        AutoModel.from_pretrained(c.id),
-      ]);
-      loaded = {
-        // deno-lint-ignore no-explicit-any
-        tokenize: async (text: string) => await tokenizer(text) as any,
-        // deno-lint-ignore no-explicit-any
-        run: async (inputs: unknown) => await model(inputs) as any,
-      };
-      console.log(
-        `[Flux] Mood classifier loaded (vad-bert, ${c.label})`,
+      // Resolution order: the DOWNLOADED
+      // per-variant directory in the data root first (the provisioning
+      // path, users pick the quant), then the source-tree lib/models
+      // bundle if present (dev trees; fresh clones have neither), then
+      // the worker-LLM fallback.
+      const candidates: Array<{ root: string; id: string; label: string }> = [
+        {
+          root: join(dataRoot, ".psycheros", "model-cache"),
+          id: `vad-bert-${variant}`,
+          label: `model-cache vad-bert-${variant}`,
+        },
+        {
+          root: join(
+            dirname(fromFileUrl(import.meta.url)),
+            "..",
+            "..",
+            "lib",
+            "models",
+          ),
+          id: "vad-bert",
+          label: "bundled lib/models/vad-bert",
+        },
+      ];
+      for (const c of candidates) {
+        try {
+          env.localModelPath = c.root;
+          const [tokenizer, model] = await Promise.all([
+            AutoTokenizer.from_pretrained(c.id),
+            AutoModel.from_pretrained(c.id),
+          ]);
+          loaded = {
+            // Options must be FORWARDED to the tokenizer — a former wrapper
+            // dropped them, so truncation never applied and any text longer
+            // than BERT's 512 positions crashed the model (a silent null in
+            // the organ's ingest; every long entity reply lost its reading).
+            tokenize: async (
+              text: string,
+              options?: { truncation?: boolean; max_length?: number },
+            ) => {
+              // deno-lint-ignore no-explicit-any
+              const inputs = await tokenizer(text, options ?? {}) as any;
+              // Belt and braces: some transformers.js builds ignore
+              // truncation — slice the id tensors ourselves before the run.
+              const max = options?.max_length ?? 512;
+              for (
+                const key of ["input_ids", "attention_mask", "token_type_ids"]
+              ) {
+                const t = inputs?.[key];
+                if (
+                  t && t.data && t.dims && t.dims[1] > max
+                ) {
+                  t.data = t.data.slice(0, max);
+                  t.dims = [1, max];
+                }
+              }
+              return inputs;
+            },
+            // deno-lint-ignore no-explicit-any
+            run: async (inputs: unknown) => await model(inputs) as any,
+          };
+          console.log(
+            `[Flux] Mood classifier loaded (vad-bert, ${c.label})`,
+          );
+          return loaded;
+        } catch {
+          // This candidate is absent — try the next.
+        }
+      }
+      loadFailed = true;
+      console.warn(
+        `[Flux] Mood classifier unavailable (no model on disk; ${variant} not downloaded and no bundle) — mood classification falls back to the worker LLM`,
       );
-      return loaded;
-    } catch {
-      // This candidate is absent — try the next.
-    }
+      return null;
+    })();
+    // A REJECTED load (transient import/IO error, not a missing model)
+    // must not park the slot forever — every later classification would
+    // get the same rejection and emotes would be silently dead until a
+    // restart. Clear it so the next call retries.
+    loadInFlight.catch(() => {
+      loadInFlight = null;
+    });
   }
-  loadFailed = true;
-  console.warn(
-    `[Flux] Mood classifier unavailable (no model on disk; ${variant} not downloaded and no bundle) — mood classification falls back to the worker LLM`,
-  );
-  return null;
+  return loadInFlight;
 }
 
 /** Reset the load cache — called when the variant setting changes, so
@@ -137,6 +182,7 @@ async function loadModel(
 export function resetMoodClassifierCache(): void {
   loaded = null;
   loadFailed = false;
+  loadInFlight = null;
 }
 
 /**

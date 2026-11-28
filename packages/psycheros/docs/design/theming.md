@@ -145,8 +145,8 @@ Cluster mapping applied during migration:
   default theme visually identical; re-check under phosphor + a light preset.
 - Manual matrix: chat + settings tabs, workspace terminal, voice overlay,
   discord view, admin, graph, embeddings, gallery; stop-btn two-tap (amber),
-  success/error toasts, reindex banner, stalled workspace FAB; phone viewport;
-  browser chrome follows theme; launcher-v2 webview.
+  success/error toasts, reindex banner, stalled workspace segment; phone
+  viewport; browser chrome follows theme; launcher-v2 webview.
 
 ## Risks / gotchas
 

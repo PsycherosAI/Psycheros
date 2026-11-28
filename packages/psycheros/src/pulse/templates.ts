@@ -77,7 +77,7 @@ function formatTriggerType(pulse: PulseRow): string {
       }
       if (pulse.cronExpression) {
         // Try to humanize common cron patterns
-        return humanizeCron(pulse.cronExpression);
+        return humanizeCron(pulse.cronExpression, pulse.scheduleTimezone);
       }
       return "Scheduled";
     case "inactivity":
@@ -97,12 +97,16 @@ function formatTriggerType(pulse: PulseRow): string {
   }
 }
 
-function humanizeCron(expr: string): string {
+/** Cron display: when `scheduleTz` is set the stored cron is that zone's
+ * local wall-clock (current semantics) — read it directly. Null means a
+ * legacy UTC-shifted cron — convert for display with the current offset,
+ * imperfect across DST boundaries but matching how it was saved. */
+function humanizeCron(expr: string, scheduleTz: string | null): string {
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) return expr;
   const [min, hour, day, month, weekday] = parts;
 
-  const tz = getDisplayTimezone();
+  const tz = scheduleTz ? null : getDisplayTimezone();
 
   // Once a day at specific time
   if (
@@ -175,12 +179,18 @@ function ordinalSuffix(n: number): string {
   return "th";
 }
 
-function formatCronToTime(cronExpr: string | null): string | null {
+function formatCronToTime(
+  cronExpr: string | null,
+  scheduleTz: string | null,
+): string | null {
   if (!cronExpr) return null;
   const parts = cronExpr.trim().split(/\s+/);
   if (parts.length < 2) return null;
   const [min, hour] = parts;
   if (!/^\d+$/.test(min) || !/^\d+$/.test(hour)) return null;
+  if (scheduleTz) {
+    return `${hour.padStart(2, "0")}:${min.padStart(2, "0")}`;
+  }
   const tz = getDisplayTimezone();
   if (tz) {
     const local = utcCronToLocalTime(parseInt(hour), parseInt(min), tz);
@@ -191,12 +201,16 @@ function formatCronToTime(cronExpr: string | null): string | null {
   return `${hour.padStart(2, "0")}:${min.padStart(2, "0")}`;
 }
 
-function formatCronToMonthlyDate(cronExpr: string | null): string | null {
+function formatCronToMonthlyDate(
+  cronExpr: string | null,
+  scheduleTz: string | null,
+): string | null {
   if (!cronExpr) return null;
   const parts = cronExpr.trim().split(/\s+/);
   if (parts.length < 3) return null;
   const day = parts[2];
   if (!/^\d+$/.test(day)) return null;
+  if (scheduleTz) return day;
   const tz = getDisplayTimezone();
   if (tz) {
     const hour = parseInt(parts[1]);
@@ -207,12 +221,16 @@ function formatCronToMonthlyDate(cronExpr: string | null): string | null {
   return day;
 }
 
-function formatCronToWeeklyDay(cronExpr: string | null): string | null {
+function formatCronToWeeklyDay(
+  cronExpr: string | null,
+  scheduleTz: string | null,
+): string | null {
   if (!cronExpr) return null;
   const parts = cronExpr.trim().split(/\s+/);
   if (parts.length < 5) return null;
   const weekday = parts[4];
   if (!/^\d+$/.test(weekday)) return null;
+  if (scheduleTz) return weekday;
   const tz = getDisplayTimezone();
   if (tz) {
     const hour = parseInt(parts[1]);
@@ -366,6 +384,10 @@ function renderPulseItem(pulse: PulseRow, stats: PulseStats): string {
       ${pulse.autoDelete ? `<span>Auto-delete</span>` : ""}
     </div>
     <div class="autoprompt-actions">
+      <button class="btn ${pulse.enabled ? "" : "btn--primary"}"
+        hx-post="/api/pulses/${pulse.id}/toggle"
+        hx-target="#chat"
+        hx-swap="innerHTML">${pulse.enabled ? "Disable" : "Enable"}</button>
       <button class="btn"
         hx-get="/fragments/settings/pulse/${pulse.id}/edit"
         hx-target="#chat">Edit</button>
@@ -398,6 +420,7 @@ export function renderPulseEditor(
     enabled: true,
     triggerType: "cron" as const,
     cronExpression: "",
+    scheduleTimezone: null,
     intervalSeconds: null,
     randomIntervalMin: null,
     randomIntervalMax: null,
@@ -588,7 +611,9 @@ export function renderPulseEditor(
             <div class="form-group">
               <label for="pulse-daily-time">At time</label>
               <input type="time" id="pulse-daily-time" name="dailyTime"
-                value="${formatCronToTime(p.cronExpression) || "09:00"}">
+                value="${
+    formatCronToTime(p.cronExpression, p.scheduleTimezone) || "09:00"
+  }">
             </div>
           </div>
         </div>
@@ -605,32 +630,48 @@ export function renderPulseEditor(
               <label for="pulse-weekly-day">On</label>
               <select id="pulse-weekly-day" name="weeklyDay">
                 <option value="1" ${
-    formatCronToWeeklyDay(p.cronExpression) === "1" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "1"
+      ? "selected"
+      : ""
   }>Monday</option>
                 <option value="2" ${
-    formatCronToWeeklyDay(p.cronExpression) === "2" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "2"
+      ? "selected"
+      : ""
   }>Tuesday</option>
                 <option value="3" ${
-    formatCronToWeeklyDay(p.cronExpression) === "3" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "3"
+      ? "selected"
+      : ""
   }>Wednesday</option>
                 <option value="4" ${
-    formatCronToWeeklyDay(p.cronExpression) === "4" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "4"
+      ? "selected"
+      : ""
   }>Thursday</option>
                 <option value="5" ${
-    formatCronToWeeklyDay(p.cronExpression) === "5" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "5"
+      ? "selected"
+      : ""
   }>Friday</option>
                 <option value="6" ${
-    formatCronToWeeklyDay(p.cronExpression) === "6" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "6"
+      ? "selected"
+      : ""
   }>Saturday</option>
                 <option value="0" ${
-    formatCronToWeeklyDay(p.cronExpression) === "0" ? "selected" : ""
+    formatCronToWeeklyDay(p.cronExpression, p.scheduleTimezone) === "0"
+      ? "selected"
+      : ""
   }>Sunday</option>
               </select>
             </div>
             <div class="form-group">
               <label for="pulse-weekly-time">At time</label>
               <input type="time" id="pulse-weekly-time" name="weeklyTime"
-                value="${formatCronToTime(p.cronExpression) || "09:00"}">
+                value="${
+    formatCronToTime(p.cronExpression, p.scheduleTimezone) || "09:00"
+  }">
             </div>
           </div>
         </div>
@@ -646,13 +687,15 @@ export function renderPulseEditor(
               <label for="pulse-monthly-date">On day of month</label>
               <input type="number" id="pulse-monthly-date" name="monthlyDate"
                 value="${
-    formatCronToMonthlyDate(p.cronExpression) || "1"
+    formatCronToMonthlyDate(p.cronExpression, p.scheduleTimezone) || "1"
   }" min="1" max="31">
             </div>
             <div class="form-group">
               <label for="pulse-monthly-time">At time</label>
               <input type="time" id="pulse-monthly-time" name="monthlyTime"
-                value="${formatCronToTime(p.cronExpression) || "09:00"}">
+                value="${
+    formatCronToTime(p.cronExpression, p.scheduleTimezone) || "09:00"
+  }">
             </div>
           </div>
         </div>

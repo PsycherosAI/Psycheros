@@ -42,6 +42,8 @@ Deno.test("google_tasks parameters include action enum + per-action fields", () 
     "complete",
     "uncomplete",
     "delete",
+    "batch_complete",
+    "batch_delete",
   ]);
   assertEquals(params.properties.task_id?.type, "string");
   assertEquals(params.properties.title?.type, "string");

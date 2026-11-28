@@ -34,6 +34,12 @@ jobs:
     name: type-check / lint / fmt
     if: github.repository == 'PsycherosAI/Psycheros'
     runs-on: ubuntu-latest
+    env:
+      # onnxruntime-node's postinstall side-loads a CUDA EP tarball whose URL
+      # 404s for the locked version; Psycheros uses CPU inference, so skip it
+      # and keep fresh checkouts (cold CI caches, local gates) off that dead
+      # download.
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     steps:
       - uses: actions/checkout@v6
 

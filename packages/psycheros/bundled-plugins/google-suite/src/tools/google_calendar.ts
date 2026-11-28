@@ -16,6 +16,7 @@
 
 import type { Tool } from "../../../../src/tools/types.ts";
 import { getGoogleClient, getHookCache } from "../plugin-state.ts";
+import { dateOnlyLabel, formatDateTimeLabel } from "../date-format.ts";
 import {
   type CalendarEvent,
   type CalendarEventTime,
@@ -341,15 +342,10 @@ function formatEventTime(
   isEnd?: boolean,
 ): string {
   if (time?.dateTime) {
-    return new Date(time.dateTime).toLocaleString([], {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
+    return formatDateTimeLabel(new Date(time.dateTime));
   }
   if (time?.date) {
-    return `all day ${isEnd ? "until" : "on"} ${time.date}`;
+    return `all day ${isEnd ? "until" : "on"} ${dateOnlyLabel(time.date)}`;
   }
   return "time TBD";
 }

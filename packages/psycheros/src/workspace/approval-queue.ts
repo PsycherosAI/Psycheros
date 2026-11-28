@@ -30,6 +30,55 @@ export type EntityDataType =
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
 
 /**
+ * JSON with object keys sorted, so the same write built twice compares
+ * equal whatever order the caller listed its fields in.
+ */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort((
+      [a],
+      [b],
+    ) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${
+      entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")
+    }}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** What the queue needs to recognise a proposal as the same write. */
+export type ProposalIdentity =
+  & Pick<
+    ApprovalProposal,
+    "sessionId" | "type" | "targetId" | "changes"
+  >
+  & {
+    items?: BatchProposalItem[];
+  };
+
+/**
+ * What makes two proposals the same write: the session, the type, the
+ * target and the changes — or, for a batch, the ordered items.
+ */
+function twinKey(p: ProposalIdentity): string {
+  return stableJson([
+    p.sessionId,
+    p.type,
+    p.targetId,
+    p.changes,
+    p.items?.map((i) => [i.targetId, i.changes]) ?? null,
+  ]);
+}
+
+/**
+ * How long a proposal may wait for a decision before it expires on its own.
+ * An OpenCode run blocked on a proposal holds its timeout for no longer than
+ * this (`approvalHold` in supervisor.ts) — the two must stay one number.
+ */
+export const APPROVAL_LIFETIME_MS = 25 * 60_000;
+
+/**
  * A pending entity-data write proposal from a workspace session.
  */
 export interface ApprovalProposal {
@@ -203,14 +252,37 @@ class WorkspaceApprovalQueue {
   }
 
   /**
+   * The pending proposal for exactly this write from this session, or
+   * null. A retried call joins that proposal instead of enqueueing a twin:
+   * two approvals of one write applied it twice — harmless for a content
+   * edit, not for anything with history behind it.
+   */
+  findPendingTwin(identity: ProposalIdentity): ApprovalProposal | null {
+    const key = twinKey(identity);
+    for (const p of this.proposals.values()) {
+      if (p.status === "pending" && twinKey(p) === key) return p;
+    }
+    return null;
+  }
+
+  /**
+   * How many callers are waiting on a proposal. A retried write joins the
+   * proposal already waiting instead of enqueuing a twin, so one proposal
+   * can carry several.
+   */
+  waitingCount(id: string): number {
+    return this.waiters.get(id)?.length ?? 0;
+  }
+
+  /**
    * Block until a proposal reaches a terminal state. Used by the coordination
    * layer to wait for entity/user decision before returning to OpenCode.
-   * Times out after `timeoutMs` (default 5 min) and returns the proposal
-   * with status "expired".
+   * Times out after `timeoutMs` (default `APPROVAL_LIFETIME_MS`) and returns
+   * the proposal with status "expired".
    */
   waitForResolution(
     id: string,
-    timeoutMs = 25 * 60_000,
+    timeoutMs = APPROVAL_LIFETIME_MS,
   ): Promise<ApprovalProposal> {
     const existing = this.proposals.get(id);
     if (!existing) {

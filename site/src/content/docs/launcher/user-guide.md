@@ -1,14 +1,18 @@
 ---
-title: "Launcher — User Guide"
+title: "Launcher for Windows / Mac"
 ---
 
 The Psycheros launcher is a desktop app that installs your entity as a
-persistent background service and gives you a single window to chat with it.
-Your entity runs continuously — closing the launcher doesn't stop it.
+persistent background service and gives you a single window to chat with them.
+Your entity runs continuously — closing the launcher doesn't stop them.
 
 If you've never run Psycheros before, start here.
 
 ## Installing
+
+The launcher ships for macOS and Windows. On Linux,
+[install from source](/Psycheros/psycheros/install-from-source/) instead — the
+launcher's Linux service setup is not built yet.
 
 ### macOS
 
@@ -54,7 +58,7 @@ The launcher walks you through setup:
 Once configured, click **Install autostart**. The launcher writes an OS service
 definition (launchd on macOS, Scheduled Task on Windows) and starts the daemon.
 From then on, your entity runs at every login and is auto-restarted by the OS if
-it crashes.
+they crash.
 
 ## The launcher window
 
@@ -67,7 +71,7 @@ The launcher has two surfaces:
   and recovery tools.
 
 You don't need to keep the launcher open. The entity runs as a background
-service regardless. The launcher is just a window onto it.
+service regardless. The launcher is just a window onto them.
 
 ## Coming from the v1 launcher
 

@@ -30,6 +30,7 @@ import { getEmbedder } from "./embeddings/mod.ts";
 import { releaseRebuild, tryAcquireRebuild } from "./embeddings/mod.ts";
 import { ConsolidationRunner } from "./consolidation/mod.ts";
 import { consolidateGraph } from "./graph/mod.ts";
+import { installLogTimestamps } from "./log-timestamp.ts";
 
 // Re-export public API
 export { createServer, startServer } from "./server.ts";
@@ -44,6 +45,9 @@ export { VERSION as ENTITY_CORE_VERSION } from "./version.ts";
 
 // Main entry point
 if (import.meta.main) {
+  // Before anything prints: my stderr joins my harness's log.
+  installLogTimestamps();
+
   const dataDir = Deno.env.get("ENTITY_CORE_DATA_DIR") ?? "./data";
 
   await ensureDir(dataDir);

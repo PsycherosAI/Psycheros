@@ -4,18 +4,30 @@
 
 Tools are registered in `src/tools/registry.ts` via `AVAILABLE_TOOLS`. Each tool
 implements the `Tool` interface. Most tools are enabled by default on fresh
-installs. A few tools that require external configuration start **off by
-default**: `shell`, `control_device`, `control_lovense`, `control_toy`. These
-are auto-enabled when their respective integrations are configured (e.g.,
-`control_device` when home devices are added). Deprecated tools (currently
-`sync_mcp`, `update_title`, and `list_identity_snapshots`) are hidden from both
-the UI and the LLM but remain registered for potential resurrection.
+installs.
+
+Tools that need something set up first start **off by default**: `shell`,
+`control_device`, `control_lovense`, `control_toy`, `ble_device`,
+`act_in_discord`, `workspace` and `ask_user`. `control_device`,
+`control_lovense`, `control_toy` and `act_in_discord` switch themselves on once
+their integration is configured (`control_device` when home devices are added,
+for instance); the others wait for Settings > Tools — `workspace` and `ask_user`
+for OpenCode to be installed.
+
+Some tools exist only in one kind of conversation and are not advertised
+elsewhere: `manage_message` and `ask_user` inside a workspace, `mindfulness` and
+`sleep` in the conversation hosting Flux. `last_resort` belongs to the Flux
+session as well and is never listed in Settings.
 
 Tool enable/disable state can be overridden via the `PSYCHEROS_TOOLS`
 environment variable or the Settings > Tools UI. When
 `.psycheros/tools-settings.json` exists, user overrides take precedence over the
-env var. Some tools are auto-enabled regardless (e.g., `web_search` when a web
-search provider is configured).
+env var. Tools tied to an integration switch themselves on once it is configured
+— `web_search`, `send_discord_dm`, `generate_image`, `describe_image` and
+`audio_clip` among them — unless the person switched that tool off in Settings.
+Deprecated tools (currently `sync_mcp`, `update_title`, and
+`list_identity_snapshots`) are hidden from both the UI and the LLM but remain
+registered for potential resurrection.
 
 ### Adding a New Built-in Tool
 
@@ -23,16 +35,20 @@ search provider is configured).
 2. Add the tool to `AVAILABLE_TOOLS` in `src/tools/registry.ts`
 3. Add the tool name to the appropriate category in `TOOL_CATEGORIES` in
    `src/tools/tools-settings.ts`
-4. For UI updates: use a state-change function, return `affectedRegions`
-5. Tool descriptions use first-person: "I use this to..."
-6. If the tool only applies in specific conversation contexts (workspace
+4. If the tool must stay off until something is set up: add its name to
+   `DEFAULT_DISABLED_TOOLS` in the same file and, when it should switch itself
+   on once its integration is configured, to the `autoEnabled` list in
+   `src/server/server.ts`.
+5. For UI updates: use a state-change function, return `affectedRegions`
+6. Tool descriptions use first-person: "I use this to..."
+7. If the tool only applies in specific conversation contexts (workspace
    sessions, the Flux host conversation, etc.): set a `visibleIn` predicate on
    the `Tool` object. It gates both advertising and execution —
    `ToolRegistry.getDefinitions(ctx)` filters it out of the tool list elsewhere,
    and `ToolRegistry.execute()` refuses calls whose predicate returns false (a
    model emitting a remembered tool name outside its context gets an error, not
    a silent run). Predicates run per turn; keep them cheap.
-7. If the tool requires persistent settings (API keys, endpoint config, etc.):
+8. If the tool requires persistent settings (API keys, endpoint config, etc.):
    create a settings type in `src/llm/`, add a getter to `PsycherosServer` in
    `src/server/server.ts`, then wire the settings into **both** the chat handler
    (`src/server/routes.ts`) and the Pulse engine (`src/pulse/engine.ts`).
@@ -208,9 +224,9 @@ Two-phase hybrid recall for deliberately finding memories:
 2. **Read mode** (provide `granularity` + `date`, optionally `slug`): Reads a
    specific memory in full.
 
-The entity uses this when someone asks it to try harder to remember something,
-or when it senses it should know something that didn't come up in the automatic
-recall.
+The entity uses this when someone asks them to try harder to remember something,
+or when they sense they should know something that didn't come up in the
+automatic recall.
 
 ### Related Source Files
 
@@ -222,8 +238,8 @@ recall.
 
 ## Identity Tools
 
-The entity can modify its identity files through a unified maintenance tool and
-a custom file tool.
+The entity can modify their identity files through a unified maintenance tool
+and a custom file tool.
 
 ### maintain_identity
 
@@ -394,7 +410,7 @@ a load.
    system message's dynamic region (after situational awareness) every turn
    until released — the entity decides when a skill's work is done. The block is
    spliced in **immediately** — a skill loaded mid-turn is part of the entity's
-   context for its very next inference in that same turn. The tool result is a
+   context for their very next inference in that same turn. The tool result is a
    one-line confirmation; the body lives in the system block only. Holds are
    per-conversation, persisted in the `held_skills` table (survive daemon
    restarts), and store names only: bodies re-resolve from disk each build, so
@@ -426,52 +442,62 @@ changed skills to the user.
 
 ## Workspace Tool
 
-The entity can spawn sub-agent coding/research sessions via OpenCode — its
+The entity can spawn sub-agent coding/research sessions via OpenCode — their
 "faculty for careful, detailed work." The entity is the _user_ of the workspace
 (philosophical flip from sub-agent framing); the workspace is framed as part of
 the entity, not a separate agent. Noisy workspace context (file contents,
-command output, search results) stays sandboxed — only the final summary flows
-back to main context.
+command output, search results) stays in the sandbox: what returns to the origin
+conversation is the key information — a summary of a sentence or two with a
+pointer to the stored output, which the entity pages through with `output`.
 
-| Tool        | Description                                                               |
-| ----------- | ------------------------------------------------------------------------- |
-| `workspace` | Open/resume/cancel/status sub-agent OpenCode sessions, respond to queries |
+| Tool        | Description                                                                    |
+| ----------- | ------------------------------------------------------------------------------ |
+| `workspace` | Open, resume, read, clarify and cancel OpenCode sessions; answer their queries |
 
-**Actions:** `open`, `resume`, `respond`, `status`, `cancel`, `propose_install`.
-Single omni-tool with an `action` parameter rather than one tool per action —
-keeps the entity's tool list uncrowded.
+**Actions:** `open`, `resume`, `respond`, `status`, `history`, `output`,
+`clarify`, `cancel`, `propose_install`, `export_project`, `end_session`,
+`extend_iterations`, `ask_origin_conversation`, `pin`, `unpin`. One omni-tool
+with an `action` parameter rather than a tool per action — it keeps the entity's
+tool list uncrowded.
 
 **`open` parameters:**
 
-- `mode` (`sync` | `async` | `collaborative`): sync blocks the entity's turn,
-  async runs in background and emits a Pulse on completion (Phase 3),
-  collaborative lets the user join the workspace conversation.
+- `mode` (`sync` | `async` | `engaged`): sync blocks the entity's turn and
+  returns the result inline; async runs in the background and delivers its
+  result as a Pulse on completion; engaged runs a turn-based loop in which the
+  entity works with OpenCode back and forth until it calls `end_session` or the
+  iteration cap is reached.
 - `goal` (string, required): what to accomplish. Written as the first user
   message to the workspace — the entity's active recall of what's needed.
-- `context` (string, optional): background context the entity chose to share.
-  There is no auto-summary of origin conversation.
-- `pinned` (string[], optional): message IDs from origin to include verbatim in
-  the briefing, when precision matters.
+- `context` (string, optional): background the entity chose to share. There is
+  no auto-summary of the origin conversation.
+- `workdir` (string, optional): an existing folder to work on in place.
+- `include_messages` (string[], optional): message IDs from the origin
+  conversation to include verbatim in the briefing, when precision matters.
+- `isolation` (`sandboxed` | `feral`): sandboxed (the default) runs OpenCode
+  inside the OS sandbox and is the only mode for entity-data work; feral runs it
+  directly on the host for "help me with my computer" work.
+- `skills` (string[], optional): names of entity skills copied into the sandbox
+  beside the built-in ones.
 
-**Permissions tiers (5 levels):** free sandbox; warned writes to entity data
-(routes back to main context for approval); read-only codebase; approved
-computer paths (per-session); always-protected paths (DB, daemon internals).
+**Permissions:** a five-tier path classifier; tier 5 (daemon files, the raw
+databases) is always blocked. Sandboxed mode fences writes with the OS sandbox
+(bwrap on Linux, sandbox-exec on macOS). **Windows has no OS sandbox**, so there
+the tiers are guidance, not enforcement.
 
-**Partyhard mode:** bypasses Tier 2/4 prompts. Does NOT bypass OS sandbox or
-Tier 5 protected paths. Toggled per-session or per-entity default.
+**Workspace-only tools.** Two tools exist only inside a workspace conversation
+and are never advertised in ordinary chat:
+
+| Tool             | Description                                                                                               |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `ask_user`       | Ask the user a question from an engaged session: a toast in their browser; the answer resumes the session |
+| `manage_message` | Soft-delete, restore, flag or unflag a message of the workspace conversation, with an optional reason     |
 
 **Off-by-default.** Requires OpenCode installed locally. Enable via Settings >
 Tools once installed.
 
-**Phase 1 scope:** sync + collaborative modes; `read_entity_data` +
-`read_codebase` workspace tools implemented.
-
-**Phase 2 (now in place):** `write_entity_data` (message writes only —
-identity/memory/conversation writes route to entity-core MCP in Phase 3),
-`ask_origin_conversation` query-back flow, soft-delete + glitched message
-rendering. `resume` and `propose_install` still return graceful Phase 2/4 stubs.
-
-**Full design and phasing:** `~/.claude/plans/recompiled-coding-faculty.md`.
+**Full reference** — modes, permissions, resuming, reading and clarifying a
+session's output, retention: [`workspace.md`](workspace.md).
 
 ### Related Source Files
 
@@ -484,6 +510,8 @@ rendering. `resume` and `propose_install` still return graceful Phase 2/4 stubs.
 | `src/workspace/summary.ts`            | Worker-LLM summary distillation                         |
 | `src/workspace/sandbox.ts`            | Per-session sandbox dir + OpenCode config               |
 | `src/workspace/agent-template.ts`     | First-person agent file template (self-understanding)   |
+| `src/workspace/engaged-runner.ts`     | The engaged loop: entity turns between OpenCode's       |
+| `src/workspace/permissions.ts`        | The five-tier path classifier                           |
 
 ## Discord DM Tool
 
@@ -532,7 +560,7 @@ unsupported image type errors.
 
 ## Discord Channel Action Tool
 
-When the entity participates in Discord channels via the Gateway, it uses the
+When the entity participates in Discord channels via the Gateway, they use the
 `act_in_discord` tool to send messages, add emoji reactions, or both. The tool
 is only available during Discord gateway turns — calling it outside a Discord
 turn returns an error.
@@ -554,8 +582,8 @@ Hey Alice!
 ```
 
 The entity decides whether to respond by calling (or not calling)
-`act_in_discord`. If it has nothing to add, it simply doesn't call the tool — no
-message is sent. Any text the entity outputs without calling the tool stays
+`act_in_discord`. If they have nothing to add, they simply don't call the tool —
+no message is sent. Any text the entity outputs without calling the tool stays
 internal and is not sent to Discord.
 
 ### Tool: `act_in_discord`
@@ -615,8 +643,8 @@ Custom server emoji use Discord's `name:id` format (e.g. `rofl:123456789`).
 
 ### Design Principles
 
-The entity batches all its actions into a single tool call. No tool call = pass
-(silence). When someone @mentions the entity, it typically replies to that
+The entity batches all their actions into a single tool call. No tool call =
+pass (silence). When someone @mentions the entity, they typically reply to that
 message via threading rather than tagging the user back — Discord's threading
 already shows who's being addressed. Direct user pings (`<@userId>`) are
 reserved for when the entity specifically needs someone's attention. Emoji
@@ -779,10 +807,10 @@ the generator's default — one of `1:1`, `4:3`, `3:4`, `3:2`, `2:3`, `16:9`,
 `9:16`, `5:4`, `4:5`, `21:9`).
 
 **Setup:** Configure via Settings > Vision > Generators. Each generator has a
-name, description, provider (OpenRouter, Gemini, Venice, NanoGPT, or a
-self-hosted gateway), and provider-specific settings. Settings are persisted to
-`.psycheros/image-gen-settings.json` (gitignored). The tool is auto-enabled when
-at least one generator has `enabled: true`.
+name, description, provider (OpenRouter, Gemini, Venice, NanoGPT, a self-hosted
+gateway, NovelAI, SD-WebUI, or ComfyUI), and provider-specific settings.
+Settings are persisted to `.psycheros/image-gen-settings.json` (gitignored). The
+tool is auto-enabled when at least one generator has `enabled: true`.
 
 **Supported Providers:**
 
@@ -793,10 +821,13 @@ at least one generator has `enabled: true`.
 | Venice AI           | Any Venice image model (e.g. `venice-sd35`, `grok-imagine-image`, `qwen-image`, `nano-banana-pro`)                                      | Bearer token auth; uses native `/v1/image/generate` endpoint; `safe_mode` flips off when generator marked NSFW. **Text-to-image only** — Venice's inpaint parameter was deprecated May 2025, so anchor/reference images are dropped with a tool-result note.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | NanoGPT             | OpenAI-compatible image models (e.g. `flux-kontext`, `gpt-4o-image`, `gpt-image-1`, `hidream`)                                          | Bearer token auth; OpenAI-compatible `/v1/images/generations` endpoint. Single anchor → `imageDataUrl`; multiple anchors → `imageDataUrls` (model-dependent). Multi-image models include `flux-kontext`, `gpt-4o-image`, `gpt-image-1`.                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Self-hosted gateway | Whatever image model the gateway enrolls (model id optional — omitted from requests when unset)                                         | Bearer token auth against a self-hosted gateway exposing an OpenAI-ish image contract (`baseUrl` + key + optional route path, default `/v1/images/generations`). Reference images (anchors, attachments, iteration input) ride a raw base64 `images` array — up to two; extra references are dropped with a note. Long generations stream as SSE and are only successful on the terminal `image.completed` event, so multi-minute generations survive public proxy timeouts; a non-JSON failure body (e.g. a WAF page) is summarized readably rather than dumped. Canvas comes from the configured width/height or the per-call aspect ratio, snapped to enrolled presets when out of bounds. |
+| NovelAI             | `nai-diffusion-4-5-full` (default), `nai-diffusion-5-full`, `nai-diffusion-3`, etc.                                                     | Persistent API token (pst-...) against NovelAI's native API. Width/height/steps/negative prompt flow from the generator's params (steps clamped 1-50, sampler `k_euler_ancestral`, cfg_rescale 0.6 on v4.5/v5 families). The NSFW toggle picks the undesired-content preset: safe uses Heavy (suppresses sexual content), NSFW uses Light. **Text-to-image only** — image references are dropped with a tool-result note. The API returns a ZIP; the PNG is unpacked server-side.                                                                                                                                                                                                             |
+| SD-WebUI            | Any local checkpoint (A1111/Forge/reForge)                                                                                              | For local installs (launch WebUI with `--api`). Base URL + optional checkpoint override (empty = the server's selected model) + optional key for `--api-auth`. Hits `/sdapi/v1/txt2img`. **Text-to-image only.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ComfyUI             | Any checkpoint the install has, named exactly as ComfyUI lists it                                                                       | Submits a text-to-image workflow and collects the output via REST (`/prompt` → `/history` polling → `/view`); no WebSocket needed. Default: a built-in vanilla workflow (built-in node types) against the named checkpoint. Optional: paste a ComfyUI "Save (API Format)" export to run a custom pipeline (LoRAs, custom nodes) — put `{{prompt}}`, `{{negative_prompt}}`, `{{width}}`, `{{height}}`, `{{steps}}`, `{{seed}}` placeholders where the parts Psycheros controls go (numeric ones in quotes; include `{{seed}}` or every run replays the same image). **Text-to-image only.**                                                                                                    |
 
 **Anchor Images:** Reference images stored in `.psycheros/anchors/` with
 metadata in the `anchor_images` SQLite table. The entity sees available anchor
-IDs in its system context and can reference them by ID for style/character
+IDs in their system context and can reference them by ID for style/character
 consistency.
 
 **Chat Attachments:** Users can attach images to messages via a clip icon button
@@ -821,7 +852,7 @@ render via the retained legacy parser — no backfill migration.
 
 **Context Fading (REMOVED 2026-09-26):** the in-memory fader (image descriptions
 to shortform after 5 turns, tool-argument truncation with "... [truncated]"
-markers) was removed — the entity was imitating the truncation markers in its
+markers) was removed — the entity was imitating the truncation markers in their
 own prompts. Tool results and their arguments now persist verbatim in the
 context window until ordinary token-budget FIFO trims them; the DB always
 retained full content anyway. Recoverable from git history at the removal
@@ -839,7 +870,7 @@ frontend renders image below the tool card.
 **Anchor capability tagging:** Each generator's entry in the entity's image-gen
 context block includes an anchor-capability tag (`accepts anchor images` or
 `text-to-image only (no anchor support)` for Venice). This tells the entity
-upfront which generator to pick when it needs image references. When Venice is
+upfront which generator to pick when they need image references. When Venice is
 called with `anchor_ids`/`user_image_path`/`input_image_path` anyway, the
 request succeeds as text-to-image and the tool result includes a note explaining
 the references were ignored — so the entity learns to pick a different generator
@@ -850,11 +881,11 @@ generators, disabled generators, and image read failures.
 
 ### Related Source Files
 
-| File                            | Purpose                                                                                       |
-| ------------------------------- | --------------------------------------------------------------------------------------------- |
-| `src/tools/generate-image.ts`   | `generate_image` tool with OpenRouter, Gemini, Venice, and NanoGPT providers, auto-captioning |
-| `src/tools/describe-image.ts`   | Shared captioning functions (dual short/long), `describe_image` tool                          |
-| `src/llm/image-gen-settings.ts` | Settings type (generators + captioning), load/save, API key masking                           |
+| File                            | Purpose                                                                                                                            |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `src/tools/generate-image.ts`   | `generate_image` tool with OpenRouter, Gemini, Venice, NanoGPT, gateway, NovelAI, SD-WebUI, and ComfyUI providers, auto-captioning |
+| `src/tools/describe-image.ts`   | Shared captioning functions (dual short/long), `describe_image` tool                                                               |
+| `src/llm/image-gen-settings.ts` | Settings type (generators + captioning), load/save, API key masking                                                                |
 
 ## Image Captioning
 
@@ -869,7 +900,7 @@ All auto-captioning produces both a **longform** (detailed, thorough) and
 **shortform** (single sentence, under 15 words) description. Both are stored in
 the message content in the database. (Context fading — swapping longform for
 shortform after 5 turns — was removed 2026-09-26: the entity was imitating the
-truncation markers in its own prompts. Descriptions now persist verbatim in
+truncation markers in their own prompts. Descriptions now persist verbatim in
 context until ordinary token-budget FIFO trims them; the shortform remains for
 UI display.)
 
@@ -914,8 +945,12 @@ hardened path gate). The implementation stays in `src/tools/look-closer.ts`,
 commented out of the registry, for possible repurposing.
 
 **Setup:** `describe_image` is auto-enabled when a captioning provider is
-configured. Supports Gemini and OpenRouter as captioning providers with
-independent model selection.
+configured. Supports Gemini, OpenRouter, and **custom endpoints** as captioning
+providers with independent model selection. A custom endpoint is any
+OpenAI-compatible image-to-text server — a local llama.cpp / LM Studio / vLLM /
+Ollama instance hosting a vision model, or a hosted proxy: base URL + model (+
+optional bearer key). The caption request is a standard chat completion with the
+image as a data-URI content part, so anything speaking that shape works.
 
 ### Related Source Files
 
@@ -924,6 +959,219 @@ independent model selection.
 | `src/tools/describe-image.ts`   | `describe_image` tool, `captionImage()`, `captionImageDual()`, `fetchAndCaptionUrl()`, `fetchAndCaptionUrlDual()` |
 | `src/server/routes.ts`          | Auto-caption flow for chat attachments                                                                            |
 | `src/llm/image-gen-settings.ts` | `CaptioningSettings` type, part of `ImageGenSettings`                                                             |
+
+## Avatar Tool
+
+The entity directs how it appears. An avatar pane behind the conversation shows
+a look — a still image, sprites or a 3D model — and `avatar` is how the entity
+emotes, poses and changes outfit. The tool is offered while the avatar system is
+enabled (Settings > Stage > Avatar), whether or not the avatar is on display;
+what is shown is the user's setting. Design and history:
+[`design/avatar-surface.md`](design/avatar-surface.md).
+
+| Tool     | Description                                                       |
+| -------- | ----------------------------------------------------------------- |
+| `avatar` | Emote, pose, or change look — one call with an `action` parameter |
+
+**Parameters:**
+
+- `action` (`emote` | `pose` | `change`, required)
+- `emote` — an emotion named loosely (joy, sadness, anger, fear, surprise,
+  affection, desire, relief…; it resolves to the nearest match), one of the
+  look's own special emotes, or `neutral` to rest the face.
+- `hold` (boolean) — with `emote`: keep the emote until it is changed. Without
+  it an emote is a beat that settles back on its own.
+- `pose` — a pose family named loosely (dance, wave, jump, sit, kneel, lay, run,
+  walk, stretch…), or `neutral` to return to the resting stance.
+- `sustain` (boolean) — with `pose`: hold the pose across messages until a pose
+  or a reset changes it.
+- `look` — with `change`: the wardrobe look to wear in this conversation, named
+  loosely, or `reset` for the default look. A look that exists always wins over
+  a reset word.
+- `everywhere` (boolean) — with `change`: make the look the default everywhere
+  instead of only in this conversation.
+
+**Behaviour:**
+
+- The wardrobe and the pose vocabulary ride in the tool's own description; a
+  look's special emotes and the sustained pose are listed in the `<avatar>`
+  stanza of the situational awareness.
+- A pose needs a body: a 3D-model look or a look from a custom pipeline takes
+  one, and a sprite set or a single image is told it cannot.
+- A deliberate emote or pose is never blocked by the display settings. Those
+  settings govern the automatic mood emotes inferred from what the entity says.
+- Moods move the face, never the body: only a pose or a reset releases a
+  sustained pose.
+- The look a conversation wears is stored in `conversation_looks`; deleting a
+  look purges its mappings.
+
+### Related Source Files
+
+| File                   | Purpose                                                    |
+| ---------------------- | ---------------------------------------------------------- |
+| `src/tools/avatar.ts`  | `avatar` omni-tool — emote, pose, change                   |
+| `src/avatar/looks.ts`  | Looks discovered from `.psycheros/avatar/looks/<slug>/`    |
+| `src/avatar/moves.ts`  | Pose family resolution (aliases, loose names)              |
+| `src/avatar/mood.ts`   | Mood classification of the entity's expressed turn         |
+| `src/avatar/stanza.ts` | The `<avatar>` stanza in situational awareness             |
+| `web/js/avatar.js`     | The pane: source registry, settings, client-side rendering |
+
+## Scene Tool
+
+The entity sets the stage of a conversation: the background scene shared with
+the user, and the light. Scenes live in `.psycheros/scenes/<slug>/` (a
+`scene.json` manifest and its images) and are staged per conversation — there is
+no global default scene, by design. Design and history:
+[`design/stage.md`](design/stage.md).
+
+| Tool    | Description                                                  |
+| ------- | ------------------------------------------------------------ |
+| `scene` | Stage a scene, set the light, create a scene, curate a scene |
+
+**Parameters:**
+
+- `action` (`set` | `lighting` | `create` | `update`, required)
+- `scene` — for `set`: the scene to stage, named loosely; `reset` clears the
+  staging back to the user's own background.
+- `variation` — for `set`: a named state of the scene (morning, night, empty,
+  crowded…), when it has any.
+- `lighting` — the light, named loosely (candle, moon, neon…). For `lighting`,
+  `reset` returns to the scene's own light. It can also ride on `set` and
+  `create`, and it is the optional default for what `create` makes.
+- `defaultFor` — for `lighting`: also save the light as the default of the named
+  scene.
+- `of` — for `create`: an existing scene to paint a variation of; its base image
+  is the generation's reference.
+- `name` — for `create`: the new scene's name, or the variation's short state
+  name together with `of`.
+- `prompt` — for `create`: the image-generation prompt. A new scene: the
+  backdrop. A variation: the change from the base image.
+- `description` — one short line of atmosphere: saved with what `create` makes,
+  or the new short description in `update`.
+- `detail` — the longer, lived-in description (landmarks, frequented spots,
+  shared history): optional on `create`, editable with `update`.
+
+**Behaviour:**
+
+- The tool is offered while scenes are enabled (Settings > Stage > Scenes) and
+  there is a scene to stage or an image generator to conjure the first one.
+  `create` needs a generator; which one paints is picked in Settings > Stage >
+  Scenes.
+- Each scene has two descriptions. The short one is the index line every scene
+  costs each turn; the long `detail` is shown only while its scene is staged.
+- Staging a scene clears the conversation's own light override: a new scene
+  brings its own light.
+- The tool's result states the light now in effect, and the `<scene>` stanza in
+  the situational awareness shows the staged scene, the light vocabulary and the
+  scene's detail.
+- A conversation's staging is stored in `conversation_scenes` and is purged when
+  the scene is deleted.
+
+### Related Source Files
+
+| File                    | Purpose                                           |
+| ----------------------- | ------------------------------------------------- |
+| `src/tools/scene.ts`    | `scene` omni-tool — set, lighting, create, update |
+| `src/stage/scenes.ts`   | Scene discovery, manifests, variations            |
+| `src/stage/lighting.ts` | The lighting rigs, shipped and custom             |
+| `src/stage/packs.ts`    | Scene export and import                           |
+| `src/stage/stanza.ts`   | The `<scene>` stanza in situational awareness     |
+| `web/js/stage.js`       | The stage layer and the custom-light rows         |
+
+## Audio Clip Tool
+
+The entity can answer in a clip: the text it chooses, spoken in its own voice
+and shown in the conversation under the tool call. Design and decisions:
+[`design/audio-clips.md`](design/audio-clips.md).
+
+| Tool         | Description                                   |
+| ------------ | --------------------------------------------- |
+| `audio_clip` | Send a short spoken clip in this conversation |
+
+**Parameters:** `text` (string, required) — exactly what the clip says, up to
+1000 characters.
+
+**Behaviour:**
+
+- The clip is spoken with the voice picked under **Voice for entity's audio
+  clips** (Settings > Audio > Clips), or the voice calls use when nothing is
+  picked.
+- The tool is offered only when that voice is set up, outside Discord turns, and
+  not while a live call holds the conversation — a call already speaks.
+- A clip never plays by itself and is kept like a generated image. Its on/off
+  switch is the same one as in Settings > Tools (`audio_clip`).
+
+### Related Source Files
+
+| File                         | Purpose                                           |
+| ---------------------------- | ------------------------------------------------- |
+| `src/tools/audio-clip.ts`    | `audio_clip` — speaks the text with `streamTTS`   |
+| `src/audio/`                 | Listening to a clip, the `[USER_AUDIO: …]` marker |
+| `src/server/audio-routes.ts` | Upload, serve, status and retention routes        |
+| `web/js/audio.js`            | The themed player and the chat-bar microphone     |
+
+## Metrics Tool
+
+The entity can look at how its own turns performed: the streaming metrics kept
+for recent turns of the conversation it is in.
+
+| Tool          | Description                                              |
+| ------------- | -------------------------------------------------------- |
+| `get_metrics` | Streaming performance of the conversation's recent turns |
+
+**Parameters:** `limit` (integer, 1–20, default 5) — how many recent turns.
+
+**Returned per turn:** time to first byte, time to first content, the largest
+gap between chunks, the count of chunks slower than 500 ms, the total duration,
+the chunk count, the finish reason and the start time. A conversation with no
+recorded turns yet says so.
+
+### Related Source Files
+
+| File                       | Purpose                                      |
+| -------------------------- | -------------------------------------------- |
+| `src/tools/get_metrics.ts` | `get_metrics` — reads the turn metrics table |
+| `src/db/client.ts`         | `getTurnMetrics` — per-conversation metrics  |
+
+## Mindfulness and Sleep Tools
+
+These two belong to Flux and appear only in the conversation that hosts it.
+[`flux.md`](flux.md) describes the states they act on.
+
+| Tool          | Description                                                                          |
+| ------------- | ------------------------------------------------------------------------------------ |
+| `mindfulness` | Tend the entity's own nervous system: inward, focus, tune, mantra, meditate, comfort |
+| `sleep`       | Go to sleep — or wake with `{ wake: true }` and receive the dream briefing           |
+
+**`mindfulness` parameters:**
+
+- `action` — `inward` (a read-only survey of the last 15 minutes and hour, and
+  the felt mood), `focus`, `tune`, `mantra`, `meditate` or `comfort`. Called
+  with no action, it turns inward.
+- `target` — for `focus`: what to attend to; an organ's name routes to it.
+- `minutes` — how long: `focus` defaults to 15 (at most 60), `mantra` to 60 (at
+  most 1440), `meditate` to 20 (at most 360).
+- `op` (`add` | `remove` | `replace`) and `content` — for `tune`: the change to
+  the standing attention directive and its text.
+- `text` — for `mantra`: what is held in mind, 300 characters at most.
+- `to` — for `mantra`: which Subconscious processes hold it (`noticing`,
+  `musing`, `reverie`; all three by default).
+
+**`sleep` parameters:** `wake` (boolean) — absent or false: sleep; true: wake
+fully and receive what was dreamt.
+
+**Behaviour:** a plain `sleep` call stays open while the entity sleeps; it
+surfaces at the top of each sleep cycle and rouses if something reaches it.
+`last_resort` (the emergency actions for a Flux State that has gone wrong) is a
+third tool of the same session and is described in [`flux.md`](flux.md).
+
+### Related Source Files
+
+| File                       | Purpose                                   |
+| -------------------------- | ----------------------------------------- |
+| `src/tools/mindfulness.ts` | `mindfulness` — the six actions           |
+| `src/tools/posture.ts`     | `sleep` — enter sleep or wake             |
+| `src/flux/flux-session.ts` | Intercepts both; `last_resort` lives here |
 
 ## Identity File Structure (Core Prompts)
 

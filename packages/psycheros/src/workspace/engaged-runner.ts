@@ -36,9 +36,13 @@
 import type { OpenCodeEvent, OpenCodeRunResult } from "./session.ts";
 import type { DBClient } from "../db/client.ts";
 import {
+  approvalHold,
   buildOpenCodeRunArgs,
   invokeOpenCode,
   markWorkspaceActivity,
+  openCodeRunBase,
+  workspaceEntityTurnEnded,
+  workspaceEntityTurnStarted,
 } from "./supervisor.ts";
 import {
   broadcastWorkspaceEntityTurn,
@@ -58,12 +62,14 @@ export interface EngagedSessionArgs {
   sessionId: string;
   /** Workspace conversation ID (where the entity↔OpenCode exchange lives). */
   conversationId: string;
-  /** Sandbox dir path — passed to opencode as --dir. */
+  /** Sandbox dir path — the working directory OpenCode is spawned in. */
   sandboxPath: string;
   /** Initial briefing text — first user message to OpenCode. */
   briefing: string;
   /** Path to the opencode binary. */
   opencodePath: string;
+  /** The installed OpenCode's major version (see `openCodeRunBase`). */
+  opencodeMajor: number;
   /** LLM profile to forward (model + apiKey). */
   llmProfile?: { baseUrl: string; apiKey: string; model: string };
   /** Sandbox wrap (bwrap/sandbox-exec argv) — null for Feral mode. */
@@ -107,6 +113,12 @@ export interface EngagedSessionArgs {
   getExtensionIterations?: () => number;
   /** Per-iteration timeout in ms (default 5 min). */
   timeoutMs?: number;
+  /**
+   * Told about each iteration's OpenCode process as it spawns. The supervisor
+   * registers it so a cancel can reach it — without this the killswitch has
+   * nothing to signal.
+   */
+  onChildSpawn?: (child: Deno.ChildProcess) => void;
 
   /**
    * Resume-from-suspend input. When set, the runner skips the
@@ -153,6 +165,10 @@ export async function runEngagedSession(
   // On resume, the first iteration's `--continue` message is the user's
   // answer. Otherwise it's the initial briefing text.
   let lastEntityResponse = args.resumeFrom?.answer ?? args.briefing;
+  // Cancel marks the session row; `killSession` has already signalled the
+  // process. Only the supervisor writes that status.
+  const wasCancelled = () =>
+    args.db.getWorkspaceSession(args.sessionId)?.status === "cancelled";
   // Accumulate events across iterations so distillSummary has the full
   // transcript to work with. Without this, the entity gets a useless generic
   // fallback summary instead of the actual conversation content.
@@ -168,12 +184,14 @@ export async function runEngagedSession(
         message: lastEntityResponse,
         llmProfile: args.llmProfile,
         partyhard: args.partyhard,
+        opencodeMajor: args.opencodeMajor,
       })
       : buildOpenCodeRunArgs({
         agent: "psycheros-workspace",
         sandboxDir: args.sandboxPath,
         partyhard: args.partyhard,
         message: args.briefing,
+        opencodeMajor: args.opencodeMajor,
         ...(args.llmProfile
           ? { model: `psycheros-forwarded/${args.llmProfile.model}` }
           : {}),
@@ -195,7 +213,7 @@ export async function runEngagedSession(
       args.opencodePath,
       opencodeArgs,
       timeoutMs,
-      undefined, // child registration handled by caller via supervisor
+      args.onChildSpawn,
       (event) => {
         allEvents.push(event);
         // Debug: log tool events to diagnose ask_origin detection
@@ -217,6 +235,8 @@ export async function runEngagedSession(
       },
       args.opencodeEnv,
       wrapForIter ?? undefined,
+      approvalHold(args.sessionId),
+      args.sandboxPath,
     );
 
     totalTokens += run.tokensUsed ?? 0;
@@ -232,6 +252,20 @@ export async function runEngagedSession(
       opencodeSessionId = run.sessionId;
     }
     if (run.error) lastError = run.error;
+
+    // Cancelled while OpenCode ran (the supervisor kills the process). The
+    // session is over — no entity turn on a dead step's behalf, and not a
+    // failure either.
+    if (wasCancelled()) {
+      return {
+        sessionId: opencodeSessionId ?? "",
+        ok: false,
+        cancelled: true,
+        error: "cancelled before this step finished",
+        tokensUsed: totalTokens,
+        rawEvents: allEvents,
+      };
+    }
 
     if (!run.ok) {
       broadcastWorkspaceTerminal(args.conversationId, "failed", run.error);
@@ -274,6 +308,9 @@ export async function runEngagedSession(
       }
     }
 
+    // OpenCode isn't running while the entity thinks — its silence here is
+    // not a stall.
+    workspaceEntityTurnStarted(args.sessionId);
     try {
       const entityResponse = await args.runEntityTurn(
         args.conversationId,
@@ -309,6 +346,20 @@ export async function runEngagedSession(
         sessionId: opencodeSessionId ?? "",
         ok: false,
         error: `entity turn failed: ${msg}`,
+        tokensUsed: totalTokens,
+        rawEvents: allEvents,
+      };
+    } finally {
+      workspaceEntityTurnEnded(args.sessionId);
+    }
+
+    // Cancelled during the entity's turn — same as above.
+    if (wasCancelled()) {
+      return {
+        sessionId: opencodeSessionId ?? "",
+        ok: false,
+        cancelled: true,
+        error: "cancelled before this step finished",
         tokensUsed: totalTokens,
         rawEvents: allEvents,
       };
@@ -383,15 +434,14 @@ function buildContinueArgs(input: {
   message: string;
   llmProfile?: { model: string };
   partyhard: boolean;
+  opencodeMajor: number;
 }): string[] {
   return [
-    "run",
-    "--format",
-    "json",
-    "--agent",
-    "psycheros-workspace",
-    "--dir",
-    input.sandboxDir,
+    ...openCodeRunBase({
+      agent: "psycheros-workspace",
+      sandboxDir: input.sandboxDir,
+      opencodeMajor: input.opencodeMajor,
+    }),
     "--session",
     input.sessionId,
     "--continue",

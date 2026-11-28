@@ -14,6 +14,7 @@
 
 import type { PluginPromptHook } from "../../../../src/plugins/plugin-manager.ts";
 import { getConfig, getGoogleClient, getHookCache } from "../plugin-state.ts";
+import { formatDateLabel } from "../date-format.ts";
 import {
   getActivities,
   getHeartRate,
@@ -91,7 +92,7 @@ export const fitnessTodayHook: PluginPromptHook = {
     }
 
     if (lines.length === 0) return undefined; // all enabled metrics have no data
-    return `Today's health snapshot:\n${lines.join("\n")}`;
+    return `Health — ${formatDateLabel(new Date())}:\n${lines.join("\n")}`;
   },
 };
 

@@ -33,6 +33,12 @@ let persistentSSE = null;
 
 // General settings (display names)
 globalThis.PsycherosSettings = { entityName: 'Assistant', userName: 'You', timezone: '' };
+// Chat scroll control for other modules (voice.js): the call bar shifts
+// the messages viewport — jump on call start, follow when it grows.
+globalThis.PsycherosChatScroll = {
+  jump: () => AutoScroll.jumpToBottom(),
+  follow: () => AutoScroll.followIfLatched(),
+};
 
 // Selection mode state
 let selectionMode = false;
@@ -200,6 +206,39 @@ function initPersistentSSE() {
     AutoScroll.streamTick();
   }
 
+  persistentSSE.addEventListener('avatar_mood', function(event) {
+    try {
+      var d = JSON.parse(event.data);
+      window.PsycherosAvatar?.setMood(d, d.conversationId);
+    } catch (_) {}
+  });
+
+  // The entity changed its look (avatar tool) or settings changed in
+  // another tab — re-apply. This is the multi-tab settings sync.
+  persistentSSE.addEventListener('avatar_settings_changed', function() {
+    window.PsycherosAvatar?.refresh();
+  });
+
+  // The stage changed (the scene tool staged a place, or the library
+  // mutated) — refetch this conversation's stage truth server-side, the
+  // same compose-locally contract as the avatar's.
+  persistentSSE.addEventListener('scene_changed', function() {
+    window.PsycherosStage?.refresh();
+  });
+
+  // The entity took a pose — forward to the active source (the VRM
+  // renderer plays it by file name; a custom pipeline's renderer gets the
+  // clip's address in `url`; flat sources ignore it). `sustained` pins the
+  // body against mood-beat displacement until the next pose or reset.
+  persistentSSE.addEventListener('avatar_pose', function(event) {
+    try {
+      var d = JSON.parse(event.data);
+      window.PsycherosAvatar?.setState({
+        pose: { file: d.file, url: d.url ?? null, sustained: !!d.sustained },
+      });
+    } catch (_) {}
+  });
+
   persistentSSE.addEventListener('flux_ego_thinking', function(event) {
     try { fluxWakeFeed('thinking', JSON.parse(event.data).fragment || ''); } catch (_) {}
   });
@@ -279,6 +318,33 @@ function initPersistentSSE() {
       }
     } catch (e) {
       console.error('Failed to handle dom_update:', e);
+    }
+  });
+
+  // Desktop notifications — the entity messaged and this window isn't the
+  // active one. The server already gated on the toggle and the privacy
+  // preview setting; here we only check that the user isn't looking at
+  // Psycheros right now (window unfocused covers both a backgrounded tab
+  // and a visible window behind another app).
+  persistentSSE.addEventListener('entity_message', function(event) {
+    try {
+      if (document.hasFocus()) return;
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      var data = JSON.parse(event.data);
+      var n = new Notification(data.entityName || 'Psycheros', {
+        body: data.body || 'New message',
+        icon: '/icons/icon-192.svg',
+        tag: 'psycheros-' + (data.conversationId || ''),
+      });
+      n.onclick = function() {
+        window.focus();
+        n.close();
+        if (data.conversationId && currentConversationId !== data.conversationId) {
+          loadConversationFromUrl(data.conversationId);
+        }
+      };
+    } catch (e) {
+      console.warn('[Notifications] Failed to display:', e);
     }
   });
 
@@ -504,6 +570,115 @@ async function checkEmbeddingSync() {
 }
 
 // =============================================================================
+// Audio settings — the Clips tab (what listens, how long recordings stay)
+// =============================================================================
+
+/** Fetch one tab's panel into the content area (what a tab click does). */
+function reloadAudioTab(tab) {
+  htmx.ajax('GET', '/fragments/settings/voice/' + tab, { target: '#settings-content', swap: 'innerHTML' });
+}
+
+/** The Audio settings page, on its first tab. */
+function reloadAudioPage() {
+  htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
+}
+
+/** POST JSON and give back the server's answer, or throw its reason. */
+async function postSettings(url, body) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.error) {
+    throw new Error(data.error || 'The server did not accept that.');
+  }
+  return data;
+}
+
+/** The Clips tab's pick: the listening service that hears clips. */
+async function setClipListener(value) {
+  try {
+    await postSettings('/api/audio/settings', { listener: value || 'none' });
+    refreshMicAvailability(true);
+    // Whether the microphone can appear depends on the pick; the tab says so.
+    reloadAudioTab('clips');
+  } catch (error) {
+    showToast(error.message, 'error');
+    reloadAudioTab('clips');
+  }
+}
+
+/** The Clips tab's switch: whether the chat bar offers a microphone. Off,
+ * the Send button is always the Send button. */
+async function toggleAudioClips() {
+  var enabled = document.getElementById('audio-clips-enabled').checked;
+  try {
+    await postSettings('/api/audio/settings', { enabled: enabled });
+    showToast(enabled ? 'Audio clips enabled' : 'Audio clips disabled');
+    refreshMicAvailability(true);
+    reloadAudioTab('clips');
+  } catch (error) {
+    showToast(error.message, 'error');
+    reloadAudioTab('clips');
+  }
+}
+
+/** The Clips tab's voice pick: the voice the entity's clips are spoken in. */
+async function setClipVoice(id) {
+  try {
+    await postSettings('/api/voice/settings', { clipVoiceId: id });
+  } catch (error) {
+    showToast(error.message, 'error');
+    reloadAudioTab('clips');
+  }
+}
+
+/** The Clips tab's switch for the audio_clip tool — the same switch
+ * Settings > Tools holds. */
+async function toggleClipTool() {
+  var enabled = document.getElementById('clip-tool-enabled').checked;
+  try {
+    const resp = await fetch('/api/tools-settings/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'audio_clip', enabled: enabled }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.error) throw new Error(data.error || 'The server did not accept that.');
+    showToast(enabled ? 'The entity can send audio clips' : 'The entity cannot send audio clips');
+  } catch (error) {
+    showToast(error.message, 'error');
+    reloadAudioTab('clips');
+  }
+}
+
+async function saveAudioRetention(value) {
+  try {
+    await postSettings('/api/audio/settings', { retentionDays: Number(value) });
+    showToast(value === '0'
+      ? 'Recordings are kept until deleted by hand'
+      : `Recordings are kept for ${value} days`);
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+async function purgeAudio() {
+  if (!confirm('Delete every audio clip and audio file now? What was heard stays in the conversations. The entity\'s own clips are kept.')) return;
+  try {
+    const data = await postSettings('/api/audio/purge', {});
+    showToast(data.purged
+      ? `Deleted ${data.purged} recording${data.purged === 1 ? '' : 's'}`
+      : 'There were no recordings to delete');
+    reloadAudioTab('clips');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+// =============================================================================
 // Initialization
 // =============================================================================
 
@@ -515,11 +690,16 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Push notification subscription
-  // Automatically subscribes if permission is already granted
+  // Push notification subscription — only when the notification toggle is
+  // ON. Subscribing every browser that happens to hold an old permission
+  // (granted in a previous era or another device) created ghost
+  // subscriptions that received pushes their user never opted into.
   if ('serviceWorker' in navigator && 'PushManager' in window) {
     if (Notification.permission === 'granted') {
-      subscribeToPushNotifications();
+      fetch('/api/notifications/settings')
+        .then((r) => r.json())
+        .then((s) => { if (s.enabled) subscribeToPushNotifications(); })
+        .catch(() => {});
     }
   }
 
@@ -533,6 +713,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Initialize persistent SSE connection for background updates
   initPersistentSSE();
+
+  // Whether the message box shows a microphone (a source can hear a clip)
+  refreshMicAvailability();
 
   // Surface embedding settings-vs-index dimension drift (e.g. a model
   // switch whose re-embed never completed) via the re-index banner.
@@ -619,7 +802,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 1500);
   });
 
-  // Load general settings (display names)
+  // Load general settings (display names + accessibility text scales)
   fetch('/api/general-settings')
     .then(r => r.json())
     .then(data => {
@@ -627,6 +810,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.PsycherosSettings.entityName = data.entityName || 'Assistant';
         window.PsycherosSettings.userName = data.userName || 'You';
         window.PsycherosSettings.timezone = data.timezone || '';
+        applyUiTextScales(data.textScale, data.lineHeight);
       }
     })
     .catch(() => {});
@@ -714,6 +898,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Scroll to bottom when chat content is swapped via HTMX (sidebar clicks)
   document.body.addEventListener('htmx:afterSwap', (e) => {
+    // htmx fires afterSwap once per element a response touched — the main
+    // target and every out-of-band one (tab buttons, the header title), each
+    // carrying the main target. React to the main swap alone.
+    if (e.target !== e.detail.target) return;
     const targetId = e.detail.target?.id;
     if (targetId === 'chat') {
       AutoScroll.reinit();
@@ -728,6 +916,10 @@ document.addEventListener('DOMContentLoaded', () => {
       // saved draft would be lost. saveDraft on every keystroke keeps
       // localStorage current; we don't need a matching beforeSwap save.
       restoreDraft();
+      // The swap rebuilt the message box: an attachment still waiting to
+      // be sent goes back on show, and the microphone slot is re-asked for.
+      renderPendingAttachment();
+      refreshMicAvailability();
     }
 
     // Initialize graph view if present in chat or settings-content
@@ -826,6 +1018,88 @@ window.requestNotificationPermission = async function() {
   }
   return permission;
 };
+
+// =============================================================================
+// Desktop Notifications settings (General Settings > Notifications tab)
+// =============================================================================
+const PsycherosNotifications = {
+  /** Load toggle state + show the browser permission line. */
+  async refresh() {
+    try {
+      const res = await fetch('/api/notifications/settings');
+      const s = await res.json();
+      const en = document.getElementById('notif-enabled');
+      const pv = document.getElementById('notif-preview');
+      if (en) en.checked = !!s.enabled;
+      if (pv) pv.checked = !!s.showPreview;
+    } catch (_) { /* leave checkboxes as-is */ }
+    const perm = document.getElementById('notif-permission');
+    if (perm) {
+      perm.textContent = !('Notification' in window)
+        ? 'This browser does not support notifications.'
+        : 'Browser permission: ' + Notification.permission;
+    }
+  },
+
+  async toggle(on) {
+    if (on && 'Notification' in window && Notification.permission !== 'granted') {
+      const perm = await window.requestNotificationPermission();
+      if (perm !== 'granted') {
+        this.status(
+          "Browser permission wasn't granted — the toggle is saved and takes effect once this site is allowed to notify.",
+          false
+        );
+      }
+    }
+    await this._save({ enabled: on });
+    if (on && 'Notification' in window && Notification.permission === 'granted') {
+      this.status('Notifications on.', true);
+    } else if (on) {
+      // already warned above; don't stack messages
+    } else {
+      this.status('Notifications off.', true);
+    }
+  },
+
+  async preview(on) {
+    await this._save({ showPreview: on });
+    this.status(on ? 'Previews on.' : 'Notifications will say "New message" only.', true);
+  },
+
+  async test() {
+    try {
+      const res = await fetch('/api/notifications/test', { method: 'POST' });
+      const data = await res.json();
+      this.status(data.message || 'Test finished.', !!data.ok);
+    } catch (e) {
+      this.status('Test failed: ' + e.message, false);
+    }
+  },
+
+  async _save(patch) {
+    try {
+      await fetch('/api/notifications/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+    } catch (e) {
+      this.status('Could not save: ' + e.message, false);
+    }
+  },
+
+  status(msg, ok) {
+    const el = document.getElementById('notif-status');
+    if (!el) return;
+    el.className = 'settings-status visible ' + (ok ? 'success' : 'error');
+    el.textContent = msg;
+    clearTimeout(this._statusTimer);
+    this._statusTimer = setTimeout(() => {
+      el.className = 'settings-status';
+    }, 6000);
+  },
+};
+globalThis.PsycherosNotifications = PsycherosNotifications;
 
 function toggleSidebar() {
   const sidebar = document.getElementById('sidebar');
@@ -932,6 +1206,24 @@ async function loadConversationFromUrl(conversationId, { silent = false } = {}) 
   }
 }
 
+/** The conversation view of a brand-new conversation: an empty thread and
+ * the message box. The home view cannot stand in for it — its list carries
+ * no id on purpose (see `renderEmptyState`), and the turn's bubbles are
+ * appended to that id. */
+function showNewConversationView() {
+  const chat = document.getElementById('chat');
+  if (!chat) return;
+  chat.innerHTML = `
+    <div class="messages" id="messages">
+      <div class="empty-state" id="empty-state">
+        <div class="empty-title">Psycheros</div>
+        <p class="empty-text">What's on your mind?</p>
+      </div>
+    </div>
+    ${composerHtml()}
+  `;
+}
+
 async function newConversation() {
   try {
     const response = await fetch('/api/conversations', {
@@ -966,41 +1258,7 @@ async function newConversation() {
     }
 
     // Clear chat and show empty state with input area
-    const chat = document.getElementById('chat');
-    if (chat) {
-      chat.innerHTML = `
-        <div class="messages" id="messages">
-          <div class="empty-state" id="empty-state">
-            <div class="empty-title">Psycheros</div>
-            <p class="empty-text">What's on your mind?</p>
-          </div>
-        </div>
-        <div class="input-area">
-          <div class="input-container">
-            <button class="attach-btn" onclick="document.getElementById('attach-input').click()" title="Attach image">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-                <circle cx="8.5" cy="8.5" r="1.5"/>
-                <polyline points="21 15 16 10 5 21"/>
-              </svg>
-            </button>
-            <input type="file" id="attach-input" accept="image/*" style="display:none" onchange="Psycheros.handleAttachment(this)">
-            <textarea
-              class="input-field"
-              id="message-input"
-              placeholder="Type your message..."
-              rows="1"
-              onkeydown="Psycheros.handleKeyDown(event)"
-              oninput="Psycheros.autoResize(this)"
-            ></textarea>
-            <button class="send-btn" id="send-btn" onclick="Psycheros.sendMessage()">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-            </button>
-          </div>
-          <div id="attachment-preview" class="attachment-preview" style="display:none;"></div>
-        </div>
-      `;
-    }
+    showNewConversationView();
 
     // Clean up lazy loader — new conversation has no older messages
     LazyLoader.cleanup();
@@ -1323,10 +1581,135 @@ async function stopPulseGeneration() {
 // Messaging
 // =============================================================================
 
+// =============================================================================
+// The message box
+// =============================================================================
+
+/** The message box's markup, from the one copy the app shell carries
+ * (`<template id="composer-template">`, `composerMarkup()` in templates.ts). */
+function composerHtml() {
+  const template = document.getElementById('composer-template');
+  return template ? template.innerHTML : '';
+}
+
+function closeAttachSheet() {
+  const sheet = document.getElementById('attach-sheet');
+  if (sheet) sheet.hidden = true;
+  document.getElementById('attach-btn')?.setAttribute('aria-expanded', 'false');
+  document.removeEventListener('pointerdown', outsideAttachSheet, true);
+}
+
+function outsideAttachSheet(event) {
+  const target = event.target;
+  if (
+    target instanceof Element &&
+    (target.closest('#attach-sheet') || target.closest('#attach-btn'))
+  ) return;
+  closeAttachSheet();
+}
+
+/** The `+` button: a small sheet with Photo and Audio file. */
+function toggleAttachSheet(button) {
+  const sheet = document.getElementById('attach-sheet');
+  if (!sheet || !button) return;
+  const opening = sheet.hidden;
+  closeAttachSheet();
+  if (!opening) return;
+  sheet.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  document.addEventListener('pointerdown', outsideAttachSheet, true);
+}
+
+/** A row of the sheet: open the file picker for that kind only. */
+function pickAttachment(kind) {
+  const input = document.getElementById('attach-input');
+  closeAttachSheet();
+  if (!input) return;
+  input.accept = kind === 'audio' ? 'audio/*' : 'image/*';
+  input.value = '';
+  input.click();
+}
+
+// =============================================================================
+// Attachments
+// =============================================================================
+
+/** 'image' or 'audio' — which understanding the server runs at send time. */
+let pendingAttachmentKind = 'image';
+/** What the waiting chip says (an audio file's name and length). */
+let pendingAttachmentLabel = '';
+
+const AUDIO_FILE_NAME = /\.(mp3|wav|ogg|oga|m4a|aac|flac|opus|weba|wma|aiff?|amr)$/i;
+
+/** Show what is waiting to be sent, or nothing. The `has-attachment`
+ * class is what the stylesheet reads to swap the microphone for Send. */
+function renderPendingAttachment(html) {
+  const preview = document.getElementById('attachment-preview');
+  const container = document.querySelector('.input-container');
+  const waiting = pendingAttachmentId !== null || html !== undefined;
+  container?.classList.toggle('has-attachment', waiting);
+  if (!preview) return;
+  if (!waiting) {
+    preview.style.display = 'none';
+    preview.innerHTML = '';
+    preview.classList.remove('is-audio');
+    return;
+  }
+  preview.classList.toggle('is-audio', pendingAttachmentKind === 'audio');
+  preview.style.display = 'flex';
+  if (html !== undefined) {
+    preview.innerHTML = html;
+    return;
+  }
+  if (pendingAttachmentKind === 'audio') {
+    preview.innerHTML = `
+      <audio controls preload="metadata" src="${escapeHtml(pendingAttachmentUrl)}" class="attachment-audio-player"></audio>
+      <span class="attachment-audio-name">${escapeHtml(pendingAttachmentLabel)}</span>
+      <button type="button" class="attachment-remove-inline" title="Remove" aria-label="Remove the audio" onclick="Psycheros.removeAttachment()">&times;</button>
+    `;
+  } else {
+    preview.innerHTML = `
+      <img src="${escapeHtml(pendingAttachmentUrl)}" class="attachment-thumb" alt="Attachment"/>
+      <button class="attachment-remove" onclick="Psycheros.removeAttachment()">&times;</button>
+    `;
+  }
+}
+
 async function handleAttachment(input) {
   const file = input.files?.[0];
   if (!file) return;
 
+  const isAudio = file.type.startsWith('audio/') || AUDIO_FILE_NAME.test(file.name);
+  if (isAudio) {
+    pendingAttachmentKind = 'audio';
+    if (!window.PsycherosAudio) {
+      showToast('This browser cannot read audio files', 'error');
+      input.value = '';
+      return;
+    }
+    renderPendingAttachment(
+      `<span class="attachment-audio-busy">Reading ${escapeHtml(file.name)}…</span>`,
+    );
+    try {
+      // The browser reads the file and writes the WAV the sources take.
+      const data = await window.PsycherosAudio.uploadFile(file);
+      pendingAttachmentId = data.id;
+      pendingAttachmentUrl = data.url;
+      pendingAttachmentLabel = data.audioKind === 'upload'
+        ? `${data.name}, ${data.duration}`
+        : `audio clip, ${data.duration}`;
+      renderPendingAttachment();
+    } catch (error) {
+      pendingAttachmentId = null;
+      pendingAttachmentUrl = null;
+      renderPendingAttachment();
+      showToast(error.message || 'That audio file could not be read', 'error');
+    }
+    input.value = '';
+    return;
+  }
+
+  pendingAttachmentKind = 'image';
   try {
     const formData = new FormData();
     formData.append('file', file);
@@ -1339,15 +1722,7 @@ async function handleAttachment(input) {
     const data = await resp.json();
     pendingAttachmentId = data.id;
     pendingAttachmentUrl = data.url;
-
-    const preview = document.getElementById('attachment-preview');
-    if (preview) {
-      preview.style.display = 'flex';
-      preview.innerHTML = `
-        <img src="${escapeHtml(data.url)}" class="attachment-thumb" alt="Attachment"/>
-        <button class="attachment-remove" onclick="Psycheros.removeAttachment()">&times;</button>
-      `;
-    }
+    renderPendingAttachment();
   } catch (error) {
     showToast('Failed to upload attachment');
   }
@@ -1357,13 +1732,89 @@ async function handleAttachment(input) {
 function removeAttachment() {
   pendingAttachmentId = null;
   pendingAttachmentUrl = null;
-  const preview = document.getElementById('attachment-preview');
-  if (preview) { preview.style.display = 'none'; preview.innerHTML = ''; }
+  pendingAttachmentLabel = '';
+  renderPendingAttachment();
+}
+
+/** The record bar's buttons, for a recording that runs on its own. */
+function cancelRecording() {
+  window.PsycherosAudio?.cancelRecording();
+}
+
+function finishRecording() {
+  window.PsycherosAudio?.finishRecording();
+}
+
+/** A recorded clip arrives ready: it waits under the box, the way an
+ * attached file does, until the person presses Send — alone or with a
+ * message typed beside it — or removes it. */
+function onClipReady(uploaded) {
+  pendingAttachmentId = uploaded.id;
+  pendingAttachmentUrl = uploaded.url;
+  pendingAttachmentKind = 'audio';
+  pendingAttachmentLabel = `audio clip, ${uploaded.duration}`;
+  renderPendingAttachment();
+  refreshMicAvailability(true);
+}
+
+/** Run the listening again for a clip that went unheard, and swap in the
+ * message as the server now renders it. */
+async function retryAudioUnderstanding(messageId) {
+  const selector = `.msg[data-message-id="${messageId}"]`;
+  const button = document.querySelector(`${selector} .audio-clip-retry`);
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Listening…';
+  }
+  try {
+    const resp = await fetch(`/api/messages/${encodeURIComponent(messageId)}/retry-understanding`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: currentConversationId }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.success) {
+      throw new Error(data.error || 'The audio could not be heard this time');
+    }
+    const fresh = document.createElement('div');
+    fresh.innerHTML = String(data.html).trim();
+    const old = document.querySelector(selector);
+    if (old && fresh.firstElementChild) old.replaceWith(fresh.firstElementChild);
+  } catch (error) {
+    showToast(error.message, 'error');
+    const again = document.querySelector(`${selector} .audio-clip-retry`);
+    if (again) {
+      again.disabled = false;
+      again.textContent = 'Try again';
+    }
+  }
+}
+
+// The chat bar's Send button can turn into a microphone only while audio
+// clips are enabled on the Audio settings page AND a source can hear a clip;
+// the answer changes there, so it is asked for again after one. With it,
+// holding Send over an empty box records (audio.js); at rest, Send is always
+// Send.
+let micCheckedAt = 0;
+
+async function refreshMicAvailability(force) {
+  if (!force && Date.now() - micCheckedAt < 30000) return;
+  micCheckedAt = Date.now();
+  let available = false;
+  try {
+    const resp = await fetch('/api/audio/status');
+    const data = await resp.json();
+    available = data.micAvailable === true;
+  } catch (_error) {
+    // No answer: no microphone.
+  }
+  const canRecord = !!navigator.mediaDevices?.getUserMedia && !!window.PsycherosAudio;
+  document.body.classList.toggle('mic-available', available && canRecord);
 }
 
 async function sendMessage() {
-  const input = document.getElementById('message-input');
-  const sendBtn = document.getElementById('send-btn');
+  let input = document.getElementById('message-input');
+  let sendBtn = document.getElementById('send-btn');
   const message = input?.value.trim();
 
   if ((!message && !pendingAttachmentId) || isStreaming || pulseStreamingPulseId) return;
@@ -1380,6 +1831,24 @@ async function sendMessage() {
       currentConversationId = conversation.id;
       htmx.trigger('#conv-list', 'load');
       history.pushState({}, '', `/c/${conversation.id}`);
+
+      // Sent from the home view, which has no thread (see
+      // showNewConversationView): the new conversation gets one before
+      // its first bubble goes in. Without this the message reached the
+      // entity and nothing appeared until the conversation was reopened.
+      if (!document.getElementById('messages')) {
+        const draft = input?.value ?? '';
+        showNewConversationView();
+        LazyLoader.cleanup();
+        closeSidebarAfterNav();
+        initPersistentSSE();
+        const freshInput = document.getElementById('message-input');
+        const freshSend = document.getElementById('send-btn');
+        if (freshInput) freshInput.value = draft;
+        input = freshInput ?? input;
+        sendBtn = freshSend ?? sendBtn;
+        refreshMicAvailability();
+      }
     } catch (_error) {
       showToast('Failed to create conversation');
       return;
@@ -1395,10 +1864,12 @@ async function sendMessage() {
   // Save and clear attachment before sending
   const attachmentId = pendingAttachmentId || undefined;
   const attachmentUrl = pendingAttachmentUrl || undefined;
+  const attachmentKind = pendingAttachmentKind;
+  const attachmentLabel = pendingAttachmentLabel;
   pendingAttachmentId = null;
   pendingAttachmentUrl = null;
-  const preview = document.getElementById('attachment-preview');
-  if (preview) { preview.style.display = 'none'; preview.innerHTML = ''; }
+  pendingAttachmentLabel = '';
+  renderPendingAttachment();
 
   // Switch send button to stop button (requires double-tap)
   stopConfirmed = false;
@@ -1410,6 +1881,7 @@ async function sendMessage() {
 
   isStreaming = true;
   streamingConversationId = currentConversationId;
+  window.PsycherosAvatar?.setState({ thinking: true });
 
   // Remove empty state if present
   document.getElementById('empty-state')?.remove();
@@ -1420,7 +1892,13 @@ async function sendMessage() {
   if (messages) {
     const userHtml = message ? DOMPurify.sanitize(marked.parse(message)) : '';
     const attachmentHtml = attachmentUrl
-      ? `<img src="${escapeHtml(attachmentUrl)}" class="attachment-in-message" alt="Attached image" loading="lazy"/>`
+      ? (attachmentKind === 'audio'
+        ? `<div class="audio-clip">
+            <audio controls preload="metadata" src="${escapeHtml(attachmentUrl)}" class="audio-clip-player"></audio>
+            <div class="audio-clip-label">${escapeHtml(attachmentLabel || 'audio')}</div>
+            <div class="audio-clip-pending">Listening…</div>
+          </div>`
+        : `<img src="${escapeHtml(attachmentUrl)}" class="attachment-in-message" alt="Attached image" loading="lazy"/>`)
       : '';
     messages.insertAdjacentHTML('beforeend', `
       <div class="msg msg--user">
@@ -1456,8 +1934,9 @@ async function sendMessage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         conversationId: currentConversationId,
-        message: message || '(image attached)',
+        message: message || (attachmentKind === 'audio' ? '(audio attached)' : '(image attached)'),
         attachmentId: attachmentId,
+        attachmentKind: attachmentKind === 'audio' ? 'audio' : undefined,
         deviceType: isMobileDevice() ? 'mobile' : 'desktop'
       }),
       signal: currentAbortController.signal
@@ -1597,6 +2076,8 @@ async function sendMessage() {
     }
 
     isStreaming = false;
+    window.PsycherosAvatar?.setState({ thinking: false });
+    window.PsycherosAvatar?.refreshMood();
     focusInputWhenReady();
   }
 }
@@ -1642,6 +2123,7 @@ async function retryFailedTurn(failedAssistantEl) {
   // Enter streaming state
   isStreaming = true;
   streamingConversationId = conversationId;
+  window.PsycherosAvatar?.setState({ thinking: true });
   input && (input.disabled = true);
   stopConfirmed = false;
   sendBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
@@ -1752,6 +2234,8 @@ async function retryFailedTurn(failedAssistantEl) {
     }
 
     isStreaming = false;
+    window.PsycherosAvatar?.setState({ thinking: false });
+    window.PsycherosAvatar?.refreshMood();
     focusInputWhenReady();
   }
 }
@@ -1773,11 +2257,43 @@ async function startFluxOverlay() {
   window.startFluxOverlayFn(convId);
 }
 
+
+// Insecure-connection notice: browsers block camera AND microphone on
+// non-HTTPS, non-localhost connections with no prompt — the failure is
+// silent from the user's seat. This turns it into a message that names
+// the fix (the secure URL from Remote Access when it's serving). Once
+// per session per feature; never a nag.
+var insecureNoticeShown = {};
+function insecureContextNotice(feature) {
+  if (window.isSecureContext !== false) return false;
+  if (insecureNoticeShown[feature]) return true;
+  insecureNoticeShown[feature] = true;
+  fetch('/api/remote-access').then(function(r) { return r.json(); })
+    .then(function(st) {
+      var msg = feature + ' needs a secure connection — camera and mic are blocked here.';
+      if (st && st.serving && st.url) {
+        msg += ' Open ' + st.url + ' instead.';
+      } else if (st && st.tailscaleInstalled) {
+        msg += ' Enable it in Settings > External Connections > Remote Access.';
+      } else {
+        msg += ' Enable secure access in Settings > External Connections > Remote Access.';
+      }
+      showToast(msg);
+    })
+    .catch(function() {
+      showToast(feature + ' needs a secure connection — camera and mic are blocked here.');
+    });
+  return true;
+}
+
 async function startVoiceCall() {
   if (isStreaming) {
     showToast('Wait for the current response to finish');
     return;
   }
+  // Browser-level gate: mic capture is impossible on insecure origins —
+  // fail with the fix named instead of a call that can never hear.
+  if (insecureContextNotice('Voice calls')) return;
   try {
     const resp = await fetch('/api/voice/status');
     const status = await resp.json();
@@ -1804,9 +2320,11 @@ async function testTTSConnection() {
   btn.textContent = 'Testing...';
 
   try {
+    // The voice as its page shows it, so Test tests what is on screen.
     var resp = await fetch('/api/voice/test-tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice: gatherVoice() }),
     });
     var contentType = resp.headers.get('Content-Type') || '';
 
@@ -1817,20 +2335,20 @@ async function testTTSConnection() {
       audio.play();
       var latency = resp.headers.get('X-TTS-Latency') || '?';
       var provider = resp.headers.get('X-TTS-Provider') || '?';
-      btn.textContent = 'Test TTS';
-      showToast('TTS test OK (' + latency + 'ms, ' + provider + ')');
+      btn.textContent = 'Test voice';
+      showToast('Voice test OK (' + latency + 'ms, ' + provider + ')');
       audio.onended = function() { URL.revokeObjectURL(url); };
     } else {
       var data = await resp.json();
-      btn.textContent = 'Test TTS';
-      showToast('TTS test failed: ' + (data.error || 'Unknown error'), 'error');
+      btn.textContent = 'Test voice';
+      showToast('Voice test failed: ' + (data.error || 'Unknown error'), 'error');
     }
   } catch (e) {
-    btn.textContent = 'Test TTS';
-    showToast('TTS test failed: ' + e.message, 'error');
+    btn.textContent = 'Test voice';
+    showToast('Voice test failed: ' + e.message, 'error');
   } finally {
     btn.disabled = false;
-    if (btn.textContent === 'Testing...') btn.textContent = 'Test TTS';
+    if (btn.textContent === 'Testing...') btn.textContent = 'Test voice';
   }
 }
 
@@ -1864,240 +2382,267 @@ function toggleVoiceFieldVisibility(fieldId) {
   field.type = field.type === 'password' ? 'text' : 'password';
 }
 
-function gatherVoiceProfile() {
-  var id = document.getElementById('voice-profile-id').value;
-  var isNew = !id;
-  var ttsProvider = document.getElementById('voice-tts-provider').value;
-  var sttProvider = document.getElementById('voice-stt-provider').value;
+function fieldValue(id) {
+  var el = document.getElementById(id);
+  return el ? el.value.trim() : '';
+}
 
-  var profile = {
-    id: isNew ? ('vp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)) : id,
-    name: document.getElementById('voice-profile-name').value || 'Untitled',
-    description: document.getElementById('voice-profile-desc').value || '',
-    enabled: document.getElementById('voice-profile-enabled').checked,
-    providerSettings: {
-      tts: { provider: ttsProvider },
-      stt: { provider: sttProvider }
-    },
-    pronunciation: [],
-    sttCorrections: [],
-    customInstructions: document.getElementById('voice-custom-instructions').value || '',
-    audioEffects: [],
-    contextWindowSize: parseInt(document.getElementById('voice-context-window').value) || 64000,
-    vadThreshold: parseFloat(document.getElementById('voice-vad-threshold').value) || 0.5,
-    idleTimeoutSeconds: parseInt(document.getElementById('voice-idle-timeout').value, 10) || 0,
-    ttsKeepAliveDays: parseInt(document.getElementById('voice-keep-alive-days').value) || 0,
-    pushToTalk: document.getElementById('voice-push-to-talk')?.checked ?? false,
-    disableReasoning: document.getElementById('voice-disable-reasoning')?.checked ?? true,
-    endOfTurnSilence: parseFloat(document.getElementById('voice-end-of-turn-silence')?.value ?? 1.5),
-    phraseDebounceMs: parseInt(document.getElementById('voice-phrase-debounce')?.value ?? 1200),
-    sttDebug: document.getElementById('voice-stt-debug')?.checked ?? false,
-    voiceEffect: document.getElementById('voice-effect')?.value ?? 'none',
+function fieldNumber(id, fallback) {
+  var n = parseInt(fieldValue(id), 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** The rows of a list where each row is two text inputs: written → spoken,
+ * or misheard → correct. */
+function gatherRows(selector, writtenKey, spokenKey) {
+  var entries = [];
+  document.querySelectorAll(selector).forEach(function(row) {
+    var inputs = row.querySelectorAll('input[type="text"]');
+    if (inputs.length >= 2 && inputs[0].value.trim() && inputs[1].value.trim()) {
+      var entry = {};
+      entry[writtenKey] = inputs[0].value.trim();
+      entry[spokenKey] = inputs[1].value.trim();
+      entries.push(entry);
+    }
+  });
+  return entries;
+}
+
+/** The voice as its page shows it. A masked key goes back as it came; the
+ * server keeps the saved one. */
+function gatherVoice() {
+  var provider = fieldValue('voice-tts-provider');
+  var voice = {
+    id: fieldValue('voice-id') || undefined,
+    name: fieldValue('voice-name') || 'Untitled',
+    description: fieldValue('voice-desc'),
+    provider: provider,
+    settings: {},
+    pronunciation: gatherRows('#pronunciation-list .pronunciation-row', 'written', 'spoken'),
+    ttsKeepAliveDays: fieldNumber('voice-keep-alive-days', 0),
+    voiceEffect: fieldValue('voice-effect') || 'none',
+    ttsVocalEmotes: !!(document.getElementById('voice-vocal-emotes') || {}).checked,
+    ttsPassEmojis: !!(document.getElementById('voice-pass-emojis') || {}).checked,
   };
 
-  // TTS provider fields
-  if (ttsProvider === 'minimax') {
-    profile.providerSettings.tts.minimax = {
-      apiKey: document.getElementById('tts-minimax-api-key').value,
-      groupId: document.getElementById('tts-minimax-group-id').value,
-      voiceId: document.getElementById('tts-minimax-voice-id').value,
-      model: document.getElementById('tts-minimax-model').value || 'speech-2.8-hd',
+  if (provider === 'minimax') {
+    voice.settings.minimax = {
+      apiKey: fieldValue('tts-minimax-api-key'),
+      groupId: fieldValue('tts-minimax-group-id'),
+      voiceId: fieldValue('tts-minimax-voice-id'),
+      model: fieldValue('tts-minimax-model') || 'speech-2.8-hd',
     };
-  } else if (ttsProvider === 'elevenlabs') {
-    profile.providerSettings.tts.elevenlabs = {
-      apiKey: document.getElementById('tts-elevenlabs-api-key').value,
-      voiceId: document.getElementById('tts-elevenlabs-voice-id').value,
-      model: document.getElementById('tts-elevenlabs-model').value || 'eleven_multilingual_v2',
+  } else if (provider === 'elevenlabs') {
+    voice.settings.elevenlabs = {
+      apiKey: fieldValue('tts-elevenlabs-api-key'),
+      voiceId: fieldValue('tts-elevenlabs-voice-id'),
+      model: fieldValue('tts-elevenlabs-model') || 'eleven_multilingual_v2',
     };
-  } else if (ttsProvider === 'openai') {
-    profile.providerSettings.tts.openai = {
-      apiKey: document.getElementById('tts-openai-api-key').value,
-      baseUrl: document.getElementById('tts-openai-base-url').value,
-      voice: document.getElementById('tts-openai-voice').value,
-      model: document.getElementById('tts-openai-model').value || 'tts-1',
+  } else if (provider === 'openai') {
+    voice.settings.openai = {
+      apiKey: fieldValue('tts-openai-api-key'),
+      baseUrl: fieldValue('tts-openai-base-url'),
+      voice: fieldValue('tts-openai-voice'),
+      model: fieldValue('tts-openai-model') || 'tts-1',
+      pcmSampleRate: fieldNumber('tts-openai-pcm-rate', 0) || undefined,
     };
-  } else if (ttsProvider === 'custom') {
-    profile.providerSettings.tts.custom = {
-      baseUrl: document.getElementById('tts-custom-base-url').value,
-      apiKey: document.getElementById('tts-custom-api-key').value || undefined,
-      model: document.getElementById('tts-custom-model').value,
-      voice: document.getElementById('tts-custom-voice').value,
-    };
-  }
-
-  // STT provider fields
-  if (sttProvider === 'browser') {
-    profile.providerSettings.stt.browser = {
-      language: document.getElementById('stt-browser-language').value || undefined,
-    };
-  } else if (sttProvider === 'deepgram') {
-    profile.providerSettings.stt.deepgram = {
-      apiKey: document.getElementById('stt-deepgram-api-key').value,
-      model: document.getElementById('stt-deepgram-model').value || 'nova-2',
-      language: document.getElementById('stt-deepgram-language').value || 'en',
-    };
-  } else if (sttProvider === 'openai') {
-    profile.providerSettings.stt.openai = {
-      apiKey: document.getElementById('stt-openai-api-key').value,
-      baseUrl: document.getElementById('stt-openai-base-url').value,
-      model: document.getElementById('stt-openai-model').value || 'whisper-1',
-    };
-  } else if (sttProvider === 'custom') {
-    profile.providerSettings.stt.custom = {
-      baseUrl: document.getElementById('stt-custom-base-url').value,
-      apiKey: document.getElementById('stt-custom-api-key').value || undefined,
-      model: document.getElementById('stt-custom-model').value,
-      language: document.getElementById('stt-custom-language').value || undefined,
+  } else if (provider === 'custom') {
+    voice.settings.custom = {
+      baseUrl: fieldValue('tts-custom-base-url'),
+      apiKey: fieldValue('tts-custom-api-key') || undefined,
+      model: fieldValue('tts-custom-model'),
+      voice: fieldValue('tts-custom-voice'),
+      pcmSampleRate: fieldNumber('tts-custom-pcm-rate', 0) || undefined,
     };
   }
+  return voice;
+}
 
-  // Pronunciation entries (text → phonetic for TTS)
-  var pronRows = document.querySelectorAll('#pronunciation-list .pronunciation-row');
-  pronRows.forEach(function(row) {
-    var inputs = row.querySelectorAll('input[type="text"]');
-    if (inputs.length >= 2 && inputs[0].value && inputs[1].value) {
-      profile.pronunciation.push({ written: inputs[0].value, spoken: inputs[1].value });
+async function saveVoice() {
+  try {
+    await postSettings('/api/voice/voice', { voice: gatherVoice() });
+    showToast('Voice saved');
+    reloadAudioPage();
+    refreshMicAvailability(true);
+  } catch (error) {
+    showToast('Failed to save: ' + error.message, 'error');
+  }
+}
+
+/** Two taps: the first arms the button, the second deletes. */
+function armConfirm(btn, label) {
+  if (btn.dataset.confirming) return true;
+  btn.dataset.confirming = 'true';
+  btn.dataset.label = btn.textContent;
+  btn.textContent = 'Confirm delete?';
+  btn.classList.add('btn--danger');
+  btn.classList.remove('btn--ghost');
+  setTimeout(function() {
+    if (btn.dataset.confirming) {
+      delete btn.dataset.confirming;
+      btn.textContent = btn.dataset.label;
+      btn.classList.remove('btn--danger');
+      btn.classList.add('btn--ghost');
     }
-  });
+  }, 3000);
+  return false;
+}
 
-  // STT correction entries (misheard → correct, applied before LLM)
-  var corrRows = document.querySelectorAll('#stt-corrections-list .stt-correction-row');
-  corrRows.forEach(function(row) {
-    var inputs = row.querySelectorAll('input[type="text"]');
-    if (inputs.length >= 2 && inputs[0].value && inputs[1].value) {
-      profile.sttCorrections.push({ misheard: inputs[0].value, correct: inputs[1].value });
-    }
-  });
+async function deleteVoice(id) {
+  var btn = document.getElementById('delete-voice-btn');
+  if (btn && !armConfirm(btn)) return;
+  try {
+    await postSettings('/api/voice/voice/delete', { id: id });
+    showToast('Voice deleted');
+    reloadAudioPage();
+  } catch (error) {
+    showToast('Failed to delete: ' + error.message, 'error');
+  }
+}
 
+/** The listening service as its page shows it. */
+function gatherListening() {
+  var provider = fieldValue('voice-stt-provider');
+  var profile = {
+    id: fieldValue('listening-id') || undefined,
+    name: fieldValue('listening-name') || 'Untitled',
+    description: fieldValue('listening-desc'),
+    provider: provider,
+    settings: {},
+    corrections: gatherRows('#stt-corrections-list .stt-correction-row', 'misheard', 'correct'),
+    languages: fieldValue('voice-stt-languages').split(',').map(function(s) { return s.trim(); }).filter(Boolean),
+  };
+
+  if (provider === 'browser') {
+    profile.settings.browser = { language: fieldValue('stt-browser-language') || undefined };
+  } else if (provider === 'deepgram') {
+    profile.settings.deepgram = {
+      apiKey: fieldValue('stt-deepgram-api-key'),
+      model: fieldValue('stt-deepgram-model') || 'nova-2',
+      language: fieldValue('stt-deepgram-language') || 'en',
+    };
+  } else if (provider === 'openai') {
+    profile.settings.openai = {
+      apiKey: fieldValue('stt-openai-api-key'),
+      baseUrl: fieldValue('stt-openai-base-url'),
+      model: fieldValue('stt-openai-model') || 'whisper-1',
+    };
+  } else if (provider === 'custom') {
+    profile.settings.custom = {
+      baseUrl: fieldValue('stt-custom-base-url'),
+      apiKey: fieldValue('stt-custom-api-key') || undefined,
+      model: fieldValue('stt-custom-model'),
+      language: fieldValue('stt-custom-language') || undefined,
+    };
+  } else if (provider === 'gemini') {
+    profile.settings.gemini = {
+      apiKey: fieldValue('stt-gemini-api-key'),
+      model: fieldValue('stt-gemini-model') || 'gemini-2.5-flash',
+    };
+  } else {
+    // Inworld, Speechmatics, AssemblyAI, Gladia: a key and a language.
+    profile.settings[provider] = {
+      apiKey: fieldValue('stt-' + provider + '-api-key'),
+      language: fieldValue('stt-' + provider + '-language') || undefined,
+    };
+  }
   return profile;
 }
 
-async function saveVoiceProfile(event) {
-  if (event) event.preventDefault();
-  var profile = gatherVoiceProfile();
-
+async function saveListening() {
   try {
-    // Fetch current settings to merge the profile into
-    var resp = await fetch('/api/voice/settings');
-    var settings = await resp.json();
-
-    // Find and replace or push
-    var idx = settings.profiles.findIndex(function(p) { return p.id === profile.id; });
-    if (idx >= 0) {
-      // Preserve lastKeepAlive from existing profile
-      if (settings.profiles[idx].lastKeepAlive) {
-        profile.lastKeepAlive = settings.profiles[idx].lastKeepAlive;
-      }
-      settings.profiles[idx] = profile;
-    } else {
-      settings.profiles.push(profile);
-      // Auto-set as active if first profile
-      if (!settings.activeProfileId) {
-        settings.activeProfileId = profile.id;
-      }
-    }
-
-    var saveResp = await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    var result = await saveResp.json();
-    if (result.success) {
-      showToast('Voice profile saved');
-      htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
-    } else {
-      showToast('Failed to save: ' + (result.error || 'Unknown error'), 'error');
-    }
-  } catch (e) {
-    showToast('Failed to save: ' + e.message, 'error');
+    await postSettings('/api/voice/listening', { listening: gatherListening() });
+    showToast('Listening service saved');
+    reloadAudioPage();
+    refreshMicAvailability(true);
+  } catch (error) {
+    showToast('Failed to save: ' + error.message, 'error');
   }
 }
 
-async function deleteVoiceProfile(profileId) {
-  var btn = document.getElementById('delete-voice-profile-btn');
-  if (!btn) return;
-  if (!btn.dataset.confirming) {
-    btn.dataset.confirming = 'true';
-    btn.textContent = 'Confirm Delete?';
-    btn.classList.add('btn--danger');
-    btn.classList.remove('btn--ghost');
-    setTimeout(function() {
-      if (btn.dataset.confirming) {
-        delete btn.dataset.confirming;
-        btn.textContent = 'Delete Profile';
-        btn.classList.remove('btn--danger');
-        btn.classList.add('btn--ghost');
-      }
-    }, 3000);
-    return;
-  }
-
+async function deleteListening(id) {
+  var btn = document.getElementById('delete-listening-btn');
+  if (btn && !armConfirm(btn)) return;
   try {
-    var resp = await fetch('/api/voice/settings');
-    var settings = await resp.json();
-    settings.profiles = settings.profiles.filter(function(p) { return p.id !== profileId; });
-    if (settings.activeProfileId === profileId) {
-      settings.activeProfileId = settings.profiles.length > 0 ? settings.profiles[0].id : null;
-    }
-    var saveResp = await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    var result = await saveResp.json();
-    if (result.success) {
-      showToast('Voice profile deleted');
-      htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
-    } else {
-      showToast('Failed to delete: ' + (result.error || 'Unknown error'), 'error');
-    }
-  } catch (e) {
-    showToast('Failed to delete: ' + e.message, 'error');
+    await postSettings('/api/voice/listening/delete', { id: id });
+    showToast('Listening service deleted');
+    reloadAudioPage();
+    refreshMicAvailability(true);
+  } catch (error) {
+    showToast('Failed to delete: ' + error.message, 'error');
   }
 }
 
-async function setActiveVoiceProfile(profileId) {
+/** One real request with the service as the form shows it. */
+async function testListening() {
+  var btn = document.getElementById('test-listening-btn');
+  var status = document.getElementById('test-listening-status');
+  var show = function(text, ok) {
+    if (!status) return;
+    status.textContent = text;
+    status.style.color = ok ? 'var(--c-success)' : 'var(--c-error)';
+  };
+  if (btn) btn.disabled = true;
+  show('Testing…', true);
   try {
-    var resp = await fetch('/api/voice/settings');
-    var settings = await resp.json();
-    settings.activeProfileId = profileId;
-    var saveResp = await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
+    const data = await postSettings('/api/voice/test-listening', { listening: gatherListening() });
+    show(data.detail || (data.success ? 'Connected' : 'Failed'), data.success === true);
+  } catch (error) {
+    show(error.message, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** The Calls tab's two picks, each saved the moment it changes. */
+async function setCallVoice(id) {
+  try {
+    await postSettings('/api/voice/settings', { calls: { voiceId: id } });
+    if (typeof updateVoiceCallButtonVisibility === 'function') updateVoiceCallButtonVisibility();
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+async function setCallListening(id) {
+  try {
+    await postSettings('/api/voice/settings', { calls: { listeningId: id } });
+    if (typeof updateVoiceCallButtonVisibility === 'function') updateVoiceCallButtonVisibility();
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+/** The collapsed "Advanced call settings" form. */
+async function saveCallAdvanced() {
+  var status = document.getElementById('call-advanced-status');
+  try {
+    await postSettings('/api/voice/settings', {
+      calls: {
+        contextWindowSize: fieldNumber('voice-context-window', 64000),
+        vadThreshold: parseFloat(fieldValue('voice-vad-threshold')) || 0.5,
+        endOfTurnSilence: parseFloat(fieldValue('voice-end-of-turn-silence')) || 1.5,
+        phraseDebounceMs: fieldNumber('voice-phrase-debounce', 1200),
+        sttDebug: !!(document.getElementById('voice-stt-debug') || {}).checked,
+        idleTimeoutSeconds: fieldNumber('voice-idle-timeout', 300),
+        disableReasoning: (document.getElementById('voice-disable-reasoning') || {}).checked !== false,
+        customInstructions: document.getElementById('voice-custom-instructions')?.value || '',
+      },
     });
-    var result = await saveResp.json();
-    if (result.success) {
-      showToast('Active voice profile updated');
-      htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
-    } else {
-      showToast('Failed to set active: ' + (result.error || 'Unknown error'), 'error');
-    }
-  } catch (e) {
-    showToast('Failed to set active: ' + e.message, 'error');
+    if (status) status.textContent = 'Saved — applies from the next call';
+  } catch (error) {
+    if (status) status.textContent = error.message;
   }
 }
 
 async function toggleVoiceEnabled() {
   var enabled = document.getElementById('voice-enabled').checked;
   try {
-    var resp = await fetch('/api/voice/settings');
-    var settings = await resp.json();
-    settings.enabled = enabled;
-    var saveResp = await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    var result = await saveResp.json();
-    if (result.success) {
-      showToast(enabled ? 'Voice chat enabled (restart may be needed)' : 'Voice chat disabled');
-    } else {
-      showToast('Failed: ' + (result.error || 'Unknown error'), 'error');
-    }
-  } catch (e) {
-    showToast('Failed: ' + e.message, 'error');
+    await postSettings('/api/voice/settings', { enabled: enabled });
+    showToast(enabled ? 'Voice calls enabled' : 'Voice calls disabled');
+    if (typeof updateVoiceCallButtonVisibility === 'function') updateVoiceCallButtonVisibility();
+  } catch (error) {
+    showToast('Failed: ' + error.message, 'error');
   }
 }
 
@@ -2232,19 +2777,15 @@ async function addPTTKeyBinding(key) {
   try {
     var resp = await fetch('/api/voice/settings');
     var settings = await resp.json();
-    if (!settings.pttKeys) settings.pttKeys = ['Space'];
-    if (settings.pttKeys.includes(key)) {
+    var keys = Array.isArray(settings.pttKeys) ? settings.pttKeys.slice() : ['Space'];
+    if (keys.includes(key)) {
       showToast('That key is already bound');
       return;
     }
-    settings.pttKeys.push(key);
-    await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    // Reload the settings view to show the new chip
-    htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
+    keys.push(key);
+    await postSettings('/api/voice/settings', { pttKeys: keys });
+    // Reload the tab to show the new chip
+    reloadAudioTab('calls');
   } catch (e) {
     console.warn('Failed to add PTT key binding:', e);
   }
@@ -2254,19 +2795,16 @@ async function removePTTKeyBinding(index) {
   try {
     var resp = await fetch('/api/voice/settings');
     var settings = await resp.json();
-    if (!settings.pttKeys) return;
-    settings.pttKeys.splice(index, 1);
+    if (!Array.isArray(settings.pttKeys)) return;
+    var keys = settings.pttKeys.slice();
+    keys.splice(index, 1);
     // Don't allow removing the last binding
-    if (settings.pttKeys.length === 0) {
+    if (keys.length === 0) {
       showToast('At least one key binding is required');
-      settings.pttKeys = ['Space'];
+      keys = ['Space'];
     }
-    await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    htmx.ajax('GET', '/fragments/settings/voice', { target: '#chat', swap: 'innerHTML' });
+    await postSettings('/api/voice/settings', { pttKeys: keys });
+    reloadAudioTab('calls');
   } catch (e) {
     console.warn('Failed to remove PTT key binding:', e);
   }
@@ -2287,8 +2825,18 @@ function addPronunciationEntry() {
   list.appendChild(row);
 }
 
+/** A row's remove button: server-rendered rows pass the row's index, rows
+ * added on the page pass the button itself. */
+function rowFrom(elOrIndex, selector) {
+  if (typeof elOrIndex === 'number') {
+    return document.querySelectorAll(selector)[elOrIndex] || null;
+  }
+  if (!elOrIndex) return null;
+  return elOrIndex.closest ? elOrIndex.closest(selector) : elOrIndex.parentElement;
+}
+
 function removePronunciationEntry(el) {
-  var row = el.closest ? el.closest('.pronunciation-row') : el.parentElement;
+  var row = rowFrom(el, '#pronunciation-list .pronunciation-row');
   if (row) row.remove();
 }
 
@@ -2306,16 +2854,27 @@ function addSTTCorrectionEntry() {
 }
 
 function removeSTTCorrectionEntry(el) {
-  var row = el.closest ? el.closest('.stt-correction-row') : el.parentElement;
+  var row = rowFrom(el, '.stt-correction-row');
   if (row) row.remove();
 }
 
+globalThis.setClipListener = setClipListener;
+globalThis.toggleAudioClips = toggleAudioClips;
+globalThis.setClipVoice = setClipVoice;
+globalThis.toggleClipTool = toggleClipTool;
+globalThis.saveAudioRetention = saveAudioRetention;
+globalThis.purgeAudio = purgeAudio;
 globalThis.onVoiceTTSProviderChange = onVoiceTTSProviderChange;
 globalThis.onVoiceSTTProviderChange = onVoiceSTTProviderChange;
 globalThis.toggleVoiceFieldVisibility = toggleVoiceFieldVisibility;
-globalThis.saveVoiceProfile = saveVoiceProfile;
-globalThis.deleteVoiceProfile = deleteVoiceProfile;
-globalThis.setActiveVoiceProfile = setActiveVoiceProfile;
+globalThis.saveVoice = saveVoice;
+globalThis.deleteVoice = deleteVoice;
+globalThis.saveListening = saveListening;
+globalThis.deleteListening = deleteListening;
+globalThis.testListening = testListening;
+globalThis.setCallVoice = setCallVoice;
+globalThis.setCallListening = setCallListening;
+globalThis.saveCallAdvanced = saveCallAdvanced;
 globalThis.toggleVoiceEnabled = toggleVoiceEnabled;
 globalThis.capturePTTKey = capturePTTKey;
 globalThis.cancelPTTKeyCapture = cancelPTTKeyCapture;
@@ -2685,6 +3244,10 @@ function handleSSEEvent(eventType, data, state) {
         const toolCard = pendingToolCalls.get(result.toolCallId);
         if (toolCard) {
           addToolResult(toolCard, result);
+          // An audio clip the tool sent sits below the card, the way a
+          // generated image does. It plays only when the person clicks it.
+          const clip = result.metadata && result.metadata.audio;
+          if (clip) toolCard.after(entityClipElement(clip));
           // Re-expand the card so the result is visible (the done event
           // collapsed it while tools were still executing). The image (if
           // any) renders as a sibling via the separate image_generated
@@ -2856,14 +3419,22 @@ function handleSSEEvent(eventType, data, state) {
 
     case 'message_id': {
       try {
-        const { role, id } = JSON.parse(data);
+        const { role, id, html } = JSON.parse(data);
         if (role === 'user') {
           // Find the last user message without a data-message-id
           const messages = document.getElementById('messages');
           if (messages) {
             const userMsgs = messages.querySelectorAll('.msg--user:not([data-message-id])');
             const lastUserMsg = userMsgs[userMsgs.length - 1];
-            if (lastUserMsg) addMessageEditCapability(lastUserMsg, id);
+            if (lastUserMsg && html) {
+              // An audio attachment's record is complete now; the bubble
+              // so far held only the player and "Listening…".
+              const fresh = document.createElement('div');
+              fresh.innerHTML = html.trim();
+              if (fresh.firstElementChild) lastUserMsg.replaceWith(fresh.firstElementChild);
+            } else if (lastUserMsg) {
+              addMessageEditCapability(lastUserMsg, id);
+            }
           }
         } else if (role === 'assistant') {
           // Binds the bubble that streamed THIS generation — with one
@@ -2925,6 +3496,29 @@ function createToolCard(toolCall) {
   `;
 
   return card;
+}
+
+/** m:ss (or h:mm:ss) — the server's `formatDuration`. */
+function clipDuration(ms) {
+  const total = Math.max(0, Math.floor(Number(ms) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = h ? String(m).padStart(2, '0') : String(m);
+  return `${h ? h + ':' : ''}${mm}:${String(s).padStart(2, '0')}`;
+}
+
+/** The entity's audio clip, below the tool card that sent it. Same DOM as
+ * the server render (`renderAudioClipSibling`). */
+function entityClipElement(clip) {
+  const el = document.createElement('div');
+  el.className = 'audio-clip entity-clip';
+  el.innerHTML = `
+    <audio controls preload="metadata" src="${escapeHtml(clip.path)}" class="audio-clip-player"></audio>
+    <div class="audio-clip-label">Audio clip, ${escapeHtml(clipDuration(clip.durationMs))}</div>
+    <div class="entity-clip-text">${escapeHtml(clip.text)}</div>
+  `;
+  return el;
 }
 
 function addToolResult(card, result) {
@@ -3137,7 +3731,20 @@ const AutoScroll = (() => {
     }
   }
 
-  return { init, reinit, jumpToBottom, streamStart, streamTick, streamEnd };
+  function followIfLatched() {
+    ensureReady();
+    if (_latched) doScrollToBottom(false);
+  }
+
+  return {
+    init,
+    reinit,
+    jumpToBottom,
+    streamStart,
+    streamTick,
+    streamEnd,
+    followIfLatched,
+  };
 })();
 
 // =============================================================================
@@ -3316,6 +3923,101 @@ function showToast(message, variant) {
 }
 // Exposed for voice.js and other modules that aren't in this file's scope.
 globalThis.showToast = showToast;
+
+// =============================================================================
+// Read-aloud — stream a stored message through the active voice profile's
+// TTS and play it as it arrives (same progressive-PCM scheduling voice.js
+// uses for calls, self-contained here). One at a time: clicking the active
+// message's button again stops playback AND cancels the synthesis stream
+// (which frees the engine server-side); clicking a different message
+// switches. Network chunks may split mid-sample — a carry byte keeps
+// Int16 alignment.
+// =============================================================================
+var readAloudState = null; // { messageId, ctrl, ctx, nextStart, btn, timer }
+
+function stopReadAloud() {
+  if (!readAloudState) return;
+  var st = readAloudState;
+  readAloudState = null;
+  try { st.ctrl.abort(); } catch (_) { /* already aborted */ }
+  try { clearTimeout(st.timer); } catch (_) { /* none */ }
+  try { st.ctx.close(); } catch (_) { /* already closed */ }
+  if (st.btn) st.btn.style.opacity = '';
+}
+
+async function readMessageAloud(messageId, btn) {
+  if (readAloudState && readAloudState.messageId === messageId) {
+    stopReadAloud();
+    return;
+  }
+  stopReadAloud();
+  if (btn) btn.style.opacity = '0.4';
+
+  var ctrl = new AbortController();
+  var ctx = new (window.AudioContext || window.webkitAudioContext)();
+  var state = { messageId: messageId, ctrl: ctrl, ctx: ctx, nextStart: 0, btn: btn, timer: null };
+  readAloudState = state;
+
+  try {
+    if (ctx.state === 'suspended') await ctx.resume();
+    var resp = await fetch('/api/voice/read-aloud', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId: messageId }),
+      signal: ctrl.signal,
+    });
+    var contentType = resp.headers.get('Content-Type') || '';
+    if (!resp.ok || contentType.includes('application/json')) {
+      var err = {};
+      try { err = await resp.json(); } catch (_) { /* non-JSON error */ }
+      showToast(err.error || 'Read-aloud failed', 'warning');
+      if (readAloudState === state) stopReadAloud();
+      return;
+    }
+
+    var reader = resp.body.getReader();
+    var carry = new Uint8Array(0);
+    for (;;) {
+      var r = await reader.read();
+      if (r.done) break;
+      var merged = new Uint8Array(carry.length + r.value.length);
+      merged.set(carry);
+      merged.set(r.value, carry.length);
+      var usable = merged.length - (merged.length % 2);
+      if (usable < 2) { carry = merged; continue; }
+      carry = merged.slice(usable);
+      var int16 = new Int16Array(merged.buffer, merged.byteOffset, usable / 2);
+      var float32 = new Float32Array(int16.length);
+      for (var i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+      // Buffers carry their own 24kHz rate — the context resamples.
+      var buffer = ctx.createBuffer(1, float32.length, 24000);
+      buffer.getChannelData(0).set(float32);
+      var source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      var now = ctx.currentTime;
+      if (state.nextStart < now) state.nextStart = now;
+      source.start(state.nextStart);
+      state.nextStart += buffer.duration;
+    }
+    // Stream done — retire once the scheduled tail finishes playing.
+    var tailMs = Math.max(0, (state.nextStart - ctx.currentTime) * 1000) + 150;
+    state.timer = setTimeout(function () {
+      if (readAloudState === state) stopReadAloud();
+    }, tailMs);
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || ctrl.signal.aborted)) {
+      // user-initiated stop — silent
+    } else {
+      showToast('Read-aloud failed: ' + (e.message || e), 'warning');
+    }
+    if (readAloudState === state) stopReadAloud();
+  }
+}
+
+// Exported via the globalThis.Psycheros object below (the canonical export
+// site) — NOT by early assignment: that object fully replaces
+// window.Psycheros when it evaluates.
 
 // =============================================================================
 // Skills (Settings > Tools > Skills tab)
@@ -3874,30 +4576,7 @@ async function confirmDelete() {
               <p class="empty-text">Start a new conversation or select one from the sidebar.</p>
             </div>
           </div>
-          <div class="input-area">
-            <div class="input-container">
-              <button class="attach-btn" onclick="document.getElementById('attach-input').click()" title="Attach image">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-                  <circle cx="8.5" cy="8.5" r="1.5"/>
-                  <polyline points="21 15 16 10 5 21"/>
-                </svg>
-              </button>
-              <input type="file" id="attach-input" accept="image/*" style="display:none" onchange="Psycheros.handleAttachment(this)">
-              <textarea
-                class="input-field"
-                id="message-input"
-                placeholder="Type your message..."
-                rows="1"
-                onkeydown="Psycheros.handleKeyDown(event)"
-                oninput="Psycheros.autoResize(this)"
-              ></textarea>
-              <button class="send-btn" id="send-btn" onclick="Psycheros.sendMessage()">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-              </button>
-            </div>
-            <div id="attachment-preview" class="attachment-preview" style="display:none;"></div>
-          </div>
+          ${composerHtml()}
         `;
       }
     }
@@ -4870,11 +5549,14 @@ async function savePulse(event, pulseId) {
 // Graph View
 // =============================================================================
 
-let graphViewLoaded = false;
+// The load of graph-view.js under way, joined by every swap that asks for it.
+let graphViewLoading = null;
 
 /**
  * Load and initialize the graph view.
- * Dynamically loads vis-network and graph-view.js if needed.
+ * Loads graph-view.js if needed. A load already under way is joined, never
+ * repeated: a second copy of the script would redeclare its top-level
+ * bindings and throw.
  */
 async function loadGraphView() {
   console.log('[Psycheros] Loading graph view...');
@@ -4882,7 +5564,7 @@ async function loadGraphView() {
   // Load graph-view.js if not already loaded
   if (typeof initGraph === 'undefined') {
     console.log('[Psycheros] Loading graph-view.js...');
-    await new Promise((resolve, reject) => {
+    graphViewLoading ??= new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = '/js/graph-view.js?v=' + Date.now();
       script.onload = () => {
@@ -4893,6 +5575,12 @@ async function loadGraphView() {
       script.onerror = reject;
       document.head.appendChild(script);
     });
+    try {
+      await graphViewLoading;
+    } catch (err) {
+      graphViewLoading = null; // a failed load must not block the next attempt
+      throw err;
+    }
   } else {
     // Scripts already loaded — re-initialize for the new DOM
     console.log('[Psycheros] Re-initializing graph view...');
@@ -5564,6 +6252,62 @@ async function deleteSignificantMemory(date) {
   }
 }
 
+// Regenerate a memory from its source material (reroll a corrupted run).
+// Two-step confirm on the button — regeneration discards the current
+// text (archived to a .bak by the server).
+async function rerollMemory(granularity, date) {
+  var btn = document.getElementById('memory-reroll-btn');
+  if (btn && !btn.dataset.confirming) {
+    btn.dataset.confirming = 'true';
+    btn.textContent = 'Confirm Regenerate?';
+    setTimeout(function () {
+      btn.dataset.confirming = '';
+      btn.textContent = 'Regenerate';
+    }, 3000);
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Regenerating...';
+  }
+  try {
+    var response = await fetch('/api/memories/' + encodeURIComponent(granularity) + '/' + encodeURIComponent(date) + '/reroll', {
+      method: 'POST',
+      headers: { 'Accept': 'application/json' },
+    });
+    var result = await response.json();
+    if (!result.success) {
+      showToast(result.error || 'Regeneration failed', 'error');
+      if (btn) { btn.disabled = false; btn.textContent = 'Regenerate'; }
+      return;
+    }
+    // One toast: a new one replaces the one showing, so every part of the
+    // outcome goes into a single message.
+    var summary = 'Memory regenerated — previous version saved as ' + result.bakPath;
+    if (result.keptFromElsewhere > 0) {
+      summary += '. Kept ' + result.keptFromElsewhere +
+        (result.keptFromElsewhere === 1 ? ' bullet' : ' bullets') +
+        ' written by another installation or an import';
+    }
+    var needsWarning = false;
+    if (result.downstream && result.downstream.exists) {
+      summary += '. The ' + result.downstream.granularity + ' memory for ' +
+        result.downstream.date + ' still holds the old text — regenerate it too';
+      needsWarning = true;
+    }
+    showToast(summary, needsWarning ? 'warning' : undefined);
+    // Reload the editor with the fresh text.
+    htmx.ajax(
+      'GET',
+      '/fragments/settings/memories/' + encodeURIComponent(granularity) + '/' + encodeURIComponent(date),
+      { target: '#settings-content', swap: 'innerHTML' }
+    );
+  } catch (error) {
+    showToast('Regeneration failed: ' + error.message, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Regenerate'; }
+  }
+}
+
 function goBack() {
   // Preserve whatever the user was typing before resetting the chat DOM —
   // loadConversationFromUrl restores from storage for the target conversation,
@@ -5576,18 +6320,7 @@ function goBack() {
     if (chat) {
       chat.innerHTML = `
         <div class="messages" id="messages"><div class="empty-state" id="empty-state"><div class="empty-title">Psycheros</div><p class="empty-text">What's on your mind?</p></div></div>
-        <div class="input-area"><div class="input-container">
-          <button class="attach-btn" onclick="document.getElementById('attach-input').click()" title="Attach image">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>
-            </svg>
-          </button>
-          <input type="file" id="attach-input" accept="image/*" style="display:none" onchange="Psycheros.handleAttachment(this)">
-          <textarea class="input-field" id="message-input" placeholder="Type your message..." rows="1" onkeydown="Psycheros.handleKeyDown(event)" oninput="Psycheros.autoResize(this); Psycheros.saveDraft()"></textarea>
-          <button class="send-btn" id="send-btn" onclick="Psycheros.sendMessage()">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-          </button>
-        </div><div id="attachment-preview" class="attachment-preview" style="display:none;"></div></div>`;
+        ${composerHtml()}`;
       restoreDraft();
     }
   }
@@ -5605,6 +6338,21 @@ globalThis.Psycheros = {
   sendMessage,
   handleAttachment,
   removeAttachment,
+  toggleAttachSheet,
+  pickAttachment,
+  onClipReady,
+  duplicateAudioProfile,
+  cancelRecording,
+  finishRecording,
+  retryAudioUnderstanding,
+  refreshMicAvailability,
+  setClipListener,
+  toggleAudioClips,
+  setClipVoice,
+  toggleClipTool,
+  saveAudioRetention,
+  purgeAudio,
+  reloadAudioTab,
   retryFailedTurn,
   requestStopGeneration,
   stopGeneration,
@@ -5624,6 +6372,8 @@ globalThis.Psycheros = {
   startMessageEdit,
   cancelMessageEdit,
   saveMessageEdit,
+  // Read-aloud (message speaker button)
+  readMessageAloud,
   // Message management (soft-delete + glitch flag — plan §9f)
   confirmDeleteMessage,
   confirmFlagGlitched,
@@ -5648,11 +6398,29 @@ globalThis.Psycheros = {
   // Significant memory
   createSignificantMemory,
   deleteSignificantMemory,
+  // Memory reroll
+  rerollMemory,
+  saveImageLibrarySettings,
+  verifyImageLibrary,
+  purgeUploadFulls,
+  // MCP servers (external)
+  mcpAddServer,
+  mcpEditServer,
+  mcpCloseEditor,
+  mcpTransportChanged,
+  mcpToggleTool,
+  mcpTestServer,
+  mcpSaveServer,
+  mcpToggleServer,
+  mcpDeleteServer,
+  mcpRefresh,
   // Auto-scroll (for inline scripts in fragments)
   autoScrollReinit: () => AutoScroll.reinit(),
   autoScrollJump: () => AutoScroll.jumpToBottom(),
   // Voice chat
   startVoiceCall,
+  openVoiceLanguageMenu,
+  closeVoiceLanguageMenu,
   startFluxOverlay,
   toggleActionDrawer,
   closeActionDrawer,
@@ -5917,6 +6685,260 @@ function renderPluginInstallReview(preview) {
   target.style.display = 'block';
 }
 
+// =============================================================================
+// MCP Servers — the entity as a client of external MCP servers
+// (Settings > Plugins > MCP Servers section). docs/design/mcp-servers.md
+// =============================================================================
+
+var mcpDraft = null;
+var mcpDiscovered = null;
+
+function mcpEscape(v) {
+  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+async function mcpFetchList() {
+  const resp = await fetch('/api/mcp-servers');
+  return await resp.json();
+}
+
+function mcpBuildConfigFromForm() {
+  var id = (document.getElementById('mcp-f-id').value || '').trim();
+  var name = (document.getElementById('mcp-f-name').value || '').trim();
+  var type = document.getElementById('mcp-f-type').value;
+  var transport;
+  if (type === 'http') {
+    var headers = {};
+    (document.getElementById('mcp-f-headers').value || '').split('\n').forEach(function (line) {
+      var i = line.indexOf(':');
+      if (i > 0) {
+        var k = line.slice(0, i).trim();
+        var v = line.slice(i + 1).trim();
+        if (k && v) headers[k] = v;
+      }
+    });
+    transport = { type: 'http', url: (document.getElementById('mcp-f-url').value || '').trim(), headers: headers };
+  } else {
+    var parts = (document.getElementById('mcp-f-command').value || '').trim().split(/\s+/);
+    transport = { type: 'stdio', command: parts[0] || '', args: parts.slice(1) };
+  }
+  return {
+    id: id,
+    name: name || id,
+    enabled: mcpDraft ? mcpDraft.enabled !== false : true,
+    transport: transport,
+    tools: (mcpDraft && mcpDraft.tools) || {},
+  };
+}
+
+function mcpRenderEditor() {
+  var box = document.getElementById('mcp-editor');
+  if (!box || !mcpDraft) return;
+  var t = mcpDraft.transport || { type: 'stdio', command: '' };
+  var isHttp = t.type === 'http';
+  var argsStr = t.type === 'stdio' ? [t.command].concat(t.args || []).join(' ') : '';
+  var headersStr = t.type === 'http'
+    ? Object.entries(t.headers || {}).map(function (e) { return e[0] + ': ' + e[1]; }).join('\n')
+    : '';
+  box.innerHTML =
+    '<div class="lovense-toy-card" style="display:block;">' +
+    '<div class="llm-fields">' +
+    '<div class="llm-field"><label>Name</label><input type="text" id="mcp-f-name" class="input-field llm-input" value="' + mcpEscape(mcpDraft.name) + '" placeholder="e.g. The Village"></div>' +
+    '<div class="llm-field"><label>Id (tool namespace: mcp_&lt;id&gt;_tool)</label><input type="text" id="mcp-f-id" class="input-field llm-input" value="' + mcpEscape(mcpDraft.id) + '" placeholder="village" ' + (mcpDiscovered ? '' : '') + '></div>' +
+    '<div class="llm-field"><label>Transport</label><select id="mcp-f-type" class="input-field llm-input" onchange="Psycheros.mcpTransportChanged()">' +
+    '<option value="stdio"' + (isHttp ? '' : ' selected') + '>Local process (stdio)</option>' +
+    '<option value="http"' + (isHttp ? ' selected' : '') + '>Remote server (HTTP)</option></select></div>' +
+    '<div class="llm-field" id="mcp-f-stdio-wrap" style="' + (isHttp ? 'display:none;' : '') + '"><label>Launch command (with arguments)</label>' +
+    '<input type="text" id="mcp-f-command" class="input-field llm-input" value="' + mcpEscape(argsStr) + '" placeholder="deno run -A village-server.ts"></div>' +
+    '<div class="llm-field" id="mcp-f-http-wrap" style="' + (isHttp ? '' : 'display:none;') + '"><label>URL</label>' +
+    '<input type="text" id="mcp-f-url" class="input-field llm-input" value="' + mcpEscape(t.url || '') + '" placeholder="https://village.example.com/mcp"></div>' +
+    '<div class="llm-field" id="mcp-f-headers-wrap" style="' + (isHttp ? '' : 'display:none;') + '"><label>Headers (one per line, <code>Key: value</code>)</label>' +
+    '<textarea id="mcp-f-headers" class="settings-textarea" rows="2" style="font-family:monospace;">' + mcpEscape(headersStr) + '</textarea></div>' +
+    '</div>' +
+    '<div style="display:flex;gap:var(--sp-2);margin-top:var(--sp-3);flex-wrap:wrap;">' +
+    '<button type="button" class="btn btn--ghost" onclick="Psycheros.mcpTestServer()">Connect &amp; Browse</button>' +
+    '<button type="button" class="btn btn--primary" onclick="Psycheros.mcpSaveServer()">Save</button>' +
+    '<button type="button" class="btn btn--ghost" onclick="Psychros.mcpCloseEditor()">Cancel</button>' +
+    '</div>' +
+    '<div id="mcp-discovery" style="margin-top:var(--sp-3);"></div>' +
+    '</div>';
+  box.style.display = 'block';
+}
+
+function mcpTransportChanged() {
+  var type = document.getElementById('mcp-f-type').value;
+  document.getElementById('mcp-f-stdio-wrap').style.display = type === 'stdio' ? '' : 'none';
+  document.getElementById('mcp-f-http-wrap').style.display = type === 'http' ? '' : 'none';
+  document.getElementById('mcp-f-headers-wrap').style.display = type === 'http' ? '' : 'none';
+}
+
+function mcpAddServer() {
+  mcpDraft = { id: '', name: '', enabled: true, transport: { type: 'stdio', command: '' }, tools: {} };
+  mcpDiscovered = null;
+  mcpRenderEditor();
+  document.getElementById('mcp-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function mcpEditServer(id) {
+  try {
+    var data = await mcpFetchList();
+    var s = (data.servers || []).find(function (x) { return x.id === id; });
+    if (!s) return;
+    mcpDraft = JSON.parse(JSON.stringify(s));
+    mcpDiscovered = null;
+    mcpRenderEditor();
+    document.getElementById('mcp-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    showToast('Failed to load server: ' + e.message, 'error');
+  }
+}
+
+function mcpCloseEditor() {
+  mcpDraft = null;
+  mcpDiscovered = null;
+  var box = document.getElementById('mcp-editor');
+  if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+}
+
+function mcpRenderDiscovery() {
+  var box = document.getElementById('mcp-discovery');
+  if (!box || !mcpDiscovered) return;
+  if (!mcpDiscovered.ok) {
+    box.innerHTML = '<p class="settings-note" style="color:var(--c-error);">Connection failed: ' + mcpEscape(mcpDiscovered.error) + '</p>';
+    return;
+  }
+  var tools = (mcpDiscovered.tools || []).map(function (t) {
+    var on = mcpDraft.tools && mcpDraft.tools[t.name] === true;
+    return '<label style="display:flex;gap:var(--sp-2);align-items:flex-start;margin-bottom:var(--sp-1);">' +
+      '<input type="checkbox" ' + (on ? 'checked' : '') + ' onchange="Psycheros.mcpToggleTool(\'' + mcpEscape(t.name) + '\', this.checked)">' +
+      '<span><code>' + mcpEscape(t.name) + '</code>' + (t.description ? ' — ' + mcpEscape(t.description) : '') + '</span></label>';
+  }).join('');
+  var resources = (mcpDiscovered.resources || []).map(function (r) {
+    return '<li>' + mcpEscape(r.name) + ' <code style="font-size:var(--font-size-xs);">' + mcpEscape(r.uri) + '</code></li>';
+  }).join('');
+  var prompts = (mcpDiscovered.prompts || []).map(function (p) {
+    return '<li><code>' + mcpEscape(p.name) + '</code>' + (p.description ? ' — ' + mcpEscape(p.description) : '') + '</li>';
+  }).join('');
+  box.innerHTML =
+    '<p class="settings-note" style="color:var(--c-success);">Connected — found ' +
+    (mcpDiscovered.tools || []).length + ' tool(s), ' +
+    (mcpDiscovered.resources || []).length + ' resource(s), ' +
+    (mcpDiscovered.prompts || []).length + ' prompt(s). Tools are OFF until checked:</p>' +
+    (tools || '<p class="settings-note">No tools.</p>') +
+    (resources ? '<p class="settings-note" style="margin-top:var(--sp-2);">Resources (via the mcp_resources tool):</p><ul style="font-size:var(--font-size-xs);">' + resources + '</ul>' : '') +
+    (prompts ? '<p class="settings-note" style="margin-top:var(--sp-2);">Prompts (via the mcp_prompts tool):</p><ul style="font-size:var(--font-size-xs);">' + prompts + '</ul>' : '');
+}
+
+function mcpToggleTool(toolName, on) {
+  if (!mcpDraft) return;
+  mcpDraft.tools = mcpDraft.tools || {};
+  mcpDraft.tools[toolName] = on;
+}
+
+async function mcpTestServer() {
+  if (!mcpDraft) return;
+  var cfg = mcpBuildConfigFromForm();
+  if (!cfg.id) { showToast('Give the server an id first.', 'warning'); return; }
+  if (cfg.transport.type === 'stdio' && !cfg.transport.command) { showToast('Add a launch command.', 'warning'); return; }
+  if (cfg.transport.type === 'http' && !cfg.transport.url) { showToast('Add a URL.', 'warning'); return; }
+  mcpDraft = cfg;
+  var box = document.getElementById('mcp-discovery');
+  if (box) box.innerHTML = '<p class="settings-note">Connecting…</p>';
+  try {
+    var resp = await fetch('/api/mcp-servers/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server: cfg }),
+    });
+    mcpDiscovered = await resp.json();
+    mcpRenderDiscovery();
+  } catch (e) {
+    if (box) box.innerHTML = '<p class="settings-note" style="color:var(--c-error);">Test failed: ' + mcpEscape(e.message) + '</p>';
+  }
+}
+
+async function mcpSaveServer() {
+  if (!mcpDraft) return;
+  var cfg = mcpBuildConfigFromForm();
+  if (!cfg.id) { showToast('Give the server an id first.', 'warning'); return; }
+  try {
+    var data = await mcpFetchList();
+    var servers = data.servers || [];
+    var idx = servers.findIndex(function (s) { return s.id === cfg.id; });
+    if (idx >= 0) servers[idx] = cfg;
+    else servers.push(cfg);
+    var resp = await fetch('/api/mcp-servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ servers: servers }),
+    });
+    var result = await resp.json();
+    if (!result.success) { showToast(result.error || 'Save failed', 'error'); return; }
+    mcpCloseEditor();
+    showToast('MCP server saved');
+    htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
+  } catch (e) {
+    showToast('Save failed: ' + e.message, 'error');
+  }
+}
+
+async function mcpToggleServer(id, enabled) {
+  try {
+    var data = await mcpFetchList();
+    var servers = data.servers || [];
+    var s = servers.find(function (x) { return x.id === id; });
+    if (!s) return;
+    s.enabled = enabled;
+    var resp = await fetch('/api/mcp-servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ servers: servers }),
+    });
+    var result = await resp.json();
+    if (!result.success) { showToast(result.error || 'Failed', 'error'); }
+    htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+async function mcpDeleteServer(id) {
+  if (!confirm('Remove this MCP server? Its tools disappear from the entity.')) return;
+  try {
+    var data = await mcpFetchList();
+    var servers = (data.servers || []).filter(function (s) { return s.id !== id; });
+    var resp = await fetch('/api/mcp-servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ servers: servers }),
+    });
+    var result = await resp.json();
+    if (!result.success) { showToast(result.error || 'Failed', 'error'); }
+    htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+// Re-apply settings — reconnects servers stuck in error and refreshes counts.
+async function mcpRefresh(id) {
+  try {
+    var data = await mcpFetchList();
+    var servers = data.servers || [];
+    if (!servers.some(function (s) { return s.id === id; })) return;
+    var resp = await fetch('/api/mcp-servers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ servers: servers }),
+    });
+    var result = await resp.json();
+    if (!result.success) { showToast(result.error || 'Refresh failed', 'error'); return; }
+    htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
+  } catch (e) {
+    showToast('Refresh failed: ' + e.message, 'error');
+  }
+}
+
 async function inspectPluginZip(event) {
   event.preventDefault();
   const input = document.getElementById('plugin-zip-input');
@@ -5978,7 +7000,7 @@ async function inspectPluginGit(event) {
 
 function refreshPluginSettings() {
   if (globalThis.htmx) {
-    htmx.ajax('GET', '/fragments/settings/plugins', { target: '#chat', swap: 'innerHTML' });
+    htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
     return;
   }
   fetch('/fragments/settings/plugins').then(function(response) {
@@ -6371,8 +7393,9 @@ document.body.addEventListener('htmx:afterSwap', function(e) {
 var actionState = {
   flux: { enabled: false, state: 'stopped', hostConversationId: null },
   voice: { enabled: false },
-  workspace: { active: 0 },
+  workspace: { active: 0, needsInput: false, stalled: false, finished: null },
   skills: [],
+  llm: { profiles: [], activeProfileId: null },
 };
 
 function inConversationView() {
@@ -6394,6 +7417,15 @@ async function refreshActionState() {
         .then(function(r) { return r.json(); }),
     );
   }
+  // LLM profiles for the drawer's quick switcher (needs 2+ to matter).
+  var llmIdx = fetches.length;
+  fetches.push(
+    fetch('/api/llm-settings').then(function(r) { return r.json(); }),
+  );
+  // Avatar display mode — a global preference, always fetched (last slot).
+  fetches.push(
+    fetch('/api/avatar/settings').then(function(r) { return r.json(); }),
+  );
   var results = await Promise.allSettled(fetches);
   if (results[0].status === 'fulfilled') {
     actionState.flux = {
@@ -6407,8 +7439,16 @@ async function refreshActionState() {
     actionState.voice = { enabled: !!results[1].value.enabled };
   }
   if (results[2].status === 'fulfilled') {
+    var wsSessions = results[2].value.activeSessions || [];
     actionState.workspace = {
-      active: (results[2].value.activeSessions || []).length,
+      active: wsSessions.length,
+      // A question or a write approval is waiting on the user.
+      needsInput: ((results[2].value.pendingQuestions || 0) +
+        (results[2].value.pendingApprovals || 0)) > 0,
+      // OpenCode went quiet without waiting on the user — may be hung.
+      stalled: wsSessions.some(function(s) { return !!s.stalled; }),
+      // The "done" flash outlives a refresh; its own timer clears it.
+      finished: actionState.workspace.finished,
     };
   }
   if (results[3] && results[3].status === 'fulfilled') {
@@ -6416,9 +7456,32 @@ async function refreshActionState() {
   } else {
     actionState.skills = [];
   }
+  var llmResult = results[llmIdx];
+  if (
+    llmResult && llmResult.status === 'fulfilled' &&
+    Array.isArray(llmResult.value.profiles)
+  ) {
+    actionState.llm = {
+      profiles: llmResult.value.profiles.map(function(p) {
+        return { id: p.id, name: p.name || p.id };
+      }),
+      activeProfileId: llmResult.value.activeProfileId || null,
+    };
+  }
+  var avatarResult = results[results.length - 1];
+  if (avatarResult && avatarResult.status === 'fulfilled') {
+    actionState.avatar = {
+      enabled: avatarResult.value.enabled !== false,
+      mode: avatarResult.value.mode || 'off',
+      side: avatarResult.value.side || 'left',
+    };
+  } else {
+    actionState.avatar = { enabled: false, mode: 'off', side: 'left' };
+  }
 
   renderStateSubBar();
   renderActionDrawerRows(inConv);
+  positionStateSubBar();
 
   // Active-flux indicators:
   // the brand heart glows while ANY State runs; the hosting conversation's
@@ -6459,9 +7522,39 @@ var eyesCanvas = null;
 var eyesTimer = null;
 
 function updateFluxEyes(wanted) {
+  // One camera, one owner: while a voice call's camera is live (live
+  // camera frames), the eyes yield — phones allow a single camera
+  // consumer at a time. The call claims the device via
+  // PsycherosFluxEyes.yield(); this gate keeps the 5s reconciliation
+  // from re-grabbing the camera mid-call. When the call camera goes
+  // dark, the next poll restarts the eyes naturally.
+  if (globalThis.isVoiceCameraActive && globalThis.isVoiceCameraActive()) {
+    wanted = false;
+  }
   if (wanted && !eyesActive) startFluxEyes();
   else if (!wanted && eyesActive) stopFluxEyes();
 }
+
+// Bridge for voice.js's camera: `yield` releases the eyes (and their
+// camera hold) when a voice call's camera wants the device.
+window.PsycherosFluxEyes = {
+  get active() { return eyesActive; },
+  yield: function () { if (eyesActive) stopFluxEyes(); },
+  // Front/back camera for motion-vision's browser source (a browser-
+  // acquisition detail — the organ and server never know). Preference
+  // is per-device (localStorage).
+  flipCamera: function () {
+    var next = (localStorage.getItem('fluxEyesFacing') === 'environment')
+      ? 'user' : 'environment';
+    localStorage.setItem('fluxEyesFacing', next);
+    if (eyesActive) {
+      stopFluxEyes();
+      // updateFluxEyes' next 5s poll restarts the eyes with the new
+      // facing — no extra wiring here.
+    }
+    return next;
+  },
+};
 
 function stopFluxEyes() {
   eyesActive = false;
@@ -6490,11 +7583,18 @@ function startFluxEyes() {
   // stream the newer attempt was building (the thrash loop that starves
   // the organ of frames).
   eyesActive = true;
+  // Insecure origins: mediaDevices itself is undefined — a synchronous
+  // throw straight into the poll loop. Show the notice and stand down.
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    insecureContextNotice('Browser eyes');
+    eyesActive = false;
+    return;
+  }
   // Mic before camera where it matters: if a voice call is active its mic
   // already holds the audio session; otherwise the camera may start first
   // and the mic joins later — both orders work on desktop, and the mobile
   // routing quirk (A2DP→HFP flip) is flagged for real-device verification.
-  navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false })
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: localStorage.getItem('fluxEyesFacing') || 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false })
     .then(function(stream) {
       if (!eyesActive) { stream.getTracks().forEach(function(tr) { tr.stop(); }); return; }  // superseded/stopped
       eyesStream = stream;
@@ -6529,6 +7629,7 @@ function startFluxEyes() {
       // only when the user re-opens and re-grants.
       if (err && err.name !== 'NotAllowedError' && err.name !== 'NotFoundError') {
         console.warn('[flux-eyes] getUserMedia failed:', err);
+        insecureContextNotice('Browser eyes');
       }
       eyesActive = false;
     });
@@ -6622,11 +7723,23 @@ function renderStateSubBar() {
   if (actionState.flux.state === 'running') {
     segs.push('<span class="state-seg state-flux" onclick="Psycheros.startFluxOverlay()">Flux ON</span>');
   }
-  if (actionState.workspace.active > 0) {
-    var wsLabel = actionState.workspace.active === 1
-      ? 'Workspace Active'
-      : 'Workspace (' + actionState.workspace.active + ')';
-    segs.push('<span class="state-seg" onclick="Psycheros.openWorkspaceList()">' + wsLabel + '</span>');
+  var ws = actionState.workspace;
+  var wsFinished = ws.finished && Date.now() < ws.finished.until ? ws.finished : null;
+  if (ws.active > 0 || ws.needsInput || wsFinished) {
+    // What the user most needs to know wins: a request waiting on them, a
+    // session that just finished, one that went quiet. Plain "active" is the
+    // only state that carries the count — a problem state needs no number.
+    var wsState = ws.needsInput
+      ? [' needs input', 'state-needs-input']
+      : wsFinished
+      ? [wsFinished.ok ? ' done' : ' failed', wsFinished.ok ? 'state-finished' : 'state-failed']
+      : ws.stalled
+      ? [' stalled', 'state-stalled']
+      : [ws.active === 1 ? ' Active' : ' (' + ws.active + ')', ''];
+    segs.push(
+      '<span class="state-seg' + (wsState[1] ? ' ' + wsState[1] : '') +
+      '" onclick="Psycheros.openWorkspaceList()">' + 'Workspace' + wsState[0] + '</span>'
+    );
   }
   if (typeof globalThis.isVoiceCallActive === 'function' && globalThis.isVoiceCallActive()) {
     segs.push('<span class="state-seg">Voice ON</span>');
@@ -6665,14 +7778,78 @@ function renderActionDrawerRows(inConv) {
   rows.push(
     '<button class="action-row" onclick="Psycheros.toggleContextViewer(); Psycheros.closeActionDrawer()">Context</button>'
   );
+  // LLM profile quick switcher — the Voice language menu's submenu
+  // pattern. Delegated data-attrs instead of onclick strings: profile
+  // names are user-entered and would break quoted handlers. Hidden on
+  // single-profile installs (nothing to switch).
+  if (actionState.llm.profiles.length > 1) {
+    if (profileMenuOpen) {
+      rows.push(
+        '<button class="action-row" data-action="profile-back">&#8592; Back</button>'
+      );
+      rows.push('<div class="action-submenu">');
+      actionState.llm.profiles.forEach(function(p) {
+        var mark = p.id === actionState.llm.activeProfileId ? ' ✓' : '';
+        var busy = profileSwitchPending === p.id;
+        if (busy) mark = ' · Switching…';
+        rows.push(
+          '<button class="action-row action-row--option' + (busy ? ' action-row--busy' : '') +
+          '" data-action="profile-pick" data-profile-id="' + p.id + '">' +
+          escapeHtml(p.name) + mark + '</button>'
+        );
+      });
+      rows.push('</div>');
+    } else {
+      var activeProfile = null;
+      for (var i = 0; i < actionState.llm.profiles.length; i++) {
+        if (actionState.llm.profiles[i].id === actionState.llm.activeProfileId) {
+          activeProfile = actionState.llm.profiles[i];
+          break;
+        }
+      }
+      rows.push(
+        '<button class="action-row" data-action="profile-menu">Connection · ' +
+        escapeHtml(activeProfile ? activeProfile.name : 'Profile') + '</button>'
+      );
+    }
+  }
   if (actionState.voice.enabled && inConv) {
-    rows.push(
-      '<button class="action-row" onclick="Psycheros.startVoiceCall(); Psycheros.closeActionDrawer()">Voice</button>'
-    );
+    var vv = window.PsycherosVoice;
+    var multilingual = vv && vv.active && vv.languages && vv.languages.length > 1;
+    if (voiceLanguageMenuOpen && multilingual) {
+      // Second tap of Voice: the registered languages (multilingual
+      // households — switching reroutes the next utterance).
+      rows.push(
+        '<button class="action-row" onclick="Psycheros.closeVoiceLanguageMenu()">&#8592; Back</button>'
+      );
+      rows.push('<div class="action-submenu">');
+      vv.languages.forEach(function(code) {
+        var mark = code === vv.current ? ' ✓' : '';
+        rows.push(
+          '<button class="action-row action-row--option" onclick="PsycherosVoice.setLanguage(\'' + code + '\'); Psycheros.closeActionDrawer()">' + code + mark + '</button>'
+        );
+      });
+      rows.push('</div>');
+    } else if (multilingual) {
+      rows.push(
+        '<button class="action-row" onclick="Psycheros.openVoiceLanguageMenu()">Voice Call</button>'
+      );
+    } else {
+      rows.push(
+        '<button class="action-row" onclick="Psycheros.startVoiceCall(); Psycheros.closeActionDrawer()">Voice Call</button>'
+      );
+    }
   }
   if (inConv && actionState.workspace.active >= 0) {
+    var wsRow = actionState.workspace.needsInput
+      ? [' · needs input', 'action-row--needs-input']
+      : actionState.workspace.stalled
+      ? [' · stalled', 'action-row--stalled']
+      : ['', ''];
     rows.push(
-      '<button class="action-row" onclick="Psycheros.openWorkspaceList(); Psycheros.closeActionDrawer()">Workspace</button>'
+      '<button class="action-row' + (wsRow[1] ? ' ' + wsRow[1] : '') +
+      '" onclick="Psycheros.openWorkspaceList(); Psycheros.closeActionDrawer()">Workspace' +
+      wsRow[0] + '</button>'
     );
   }
   if (actionState.flux.enabled && inConv) {
@@ -6683,7 +7860,34 @@ function renderActionDrawerRows(inConv) {
       (fluxOn ? 'Flux · turn off' : 'Flux · turn on') + '</button>'
     );
   }
+  // Avatar cycles off → visual novel → side by side (the label names the
+  // action clicking performs, matching the Flux row's convention).
+  var avatarLabels = {
+    off: 'Avatar · turn on',
+    on: 'Avatar · turn off',
+  };
+  rows.push(
+    '<button class="action-row" onclick="PsycherosAvatar.cycleMode(); Psycheros.closeActionDrawer()">' +
+    (avatarLabels[actionState.avatar.mode] || avatarLabels.off) + '</button>'
+  );
   drawer.innerHTML = rows.join('');
+  // Profile-switcher rows carry data-attrs (see above) — wire them here.
+  drawer.querySelectorAll('[data-action="profile-menu"]').forEach(function(btn) {
+    btn.addEventListener('click', openProfileMenu);
+  });
+  drawer.querySelectorAll('[data-action="profile-back"]').forEach(function(btn) {
+    btn.addEventListener('click', closeProfileMenu);
+  });
+  drawer.querySelectorAll('[data-action="profile-pick"]').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      switchLLMProfile(btn.getAttribute('data-profile-id'));
+    });
+  });
+  // The drawer's height changed — re-park the state sub-bar below it. On
+  // open, positionStateSubBar ran against the EMPTY drawer (rows render
+  // async after refreshActionState), leaving the z-70 bar floating over
+  // the first rows and swallowing their taps.
+  positionStateSubBar();
 }
 
 // The Flux entry STARTS Flux — hosted in the open conversation — and
@@ -6716,17 +7920,121 @@ async function actionFluxEntry() {
   refreshActionState();
 }
 
+// The drawer "pulls the sub-bar down with it" (docs/design/action-drawer.md):
+// docked just under the drawer's bottom edge while open, parked at the top
+// otherwise. Without this the bar floats over the drawer's first row — a
+// wide chip (held skills) covers its tap targets.
+function positionStateSubBar() {
+  var bar = document.getElementById('state-sub-bar');
+  var drawer = document.getElementById('action-drawer');
+  if (!bar || !drawer) return;
+  if (drawer.classList.contains('open')) {
+    bar.style.top = (drawer.offsetHeight + 6) + 'px';
+  } else {
+    bar.style.top = '';
+  }
+}
+
+// Voice language submenu: tapping Voice mid-call (multilingual profile)
+// swaps the drawer to the registered languages; Back or closing returns.
+var voiceLanguageMenuOpen = false;
+
+function openVoiceLanguageMenu() {
+  voiceLanguageMenuOpen = true;
+  // Defer the re-render: replacing the drawer's HTML synchronously inside
+  // the click detaches the tapped button before the document-level
+  // outside-tap listener runs — drawer.contains(detached) is false and
+  // the drawer would close itself the instant the menu opens.
+  setTimeout(function() {
+    renderActionDrawerRows(inConversationView());
+  }, 0);
+}
+
+function closeVoiceLanguageMenu() {
+  voiceLanguageMenuOpen = false;
+  setTimeout(function() {
+    renderActionDrawerRows(inConversationView());
+  }, 0);
+}
+
+// LLM profile submenu: the drawer's quick connection switcher. Applies
+// next turn; surfaces with their own profile chooser (Flux, Discord
+// gateway) keep theirs. Global — not per-conversation.
+var profileMenuOpen = false;
+
+// The profile id whose switch POST is in flight — its row renders as
+// "Switching…" until the server finishes (client reload + entity-core
+// restart take seconds).
+var profileSwitchPending = null;
+
+function openProfileMenu() {
+  profileMenuOpen = true;
+  // Same deferred re-render as the language menu: a synchronous swap
+  // detaches the tapped button before the outside-tap listener runs and
+  // the drawer closes itself.
+  setTimeout(function() {
+    renderActionDrawerRows(inConversationView());
+  }, 0);
+}
+
+function closeProfileMenu() {
+  profileMenuOpen = false;
+  setTimeout(function() {
+    renderActionDrawerRows(inConversationView());
+  }, 0);
+}
+
+async function switchLLMProfile(profileId) {
+  if (profileSwitchPending) return;
+  var name = '';
+  for (var i = 0; i < actionState.llm.profiles.length; i++) {
+    if (actionState.llm.profiles[i].id === profileId) {
+      name = actionState.llm.profiles[i].name;
+      break;
+    }
+  }
+  profileSwitchPending = profileId;
+  setTimeout(function() {
+    renderActionDrawerRows(inConversationView());
+  }, 0);
+  try {
+    var resp = await fetch('/api/llm-settings/set-active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: profileId }),
+    });
+    var data = await resp.json();
+    if (data.success) {
+      actionState.llm.activeProfileId = profileId;
+      showToast('Now using ' + name);
+      profileMenuOpen = false;
+      closeActionDrawer();
+      renderActionDrawerRows(inConversationView());
+    } else {
+      showToast(data.error || 'Failed to switch profile');
+    }
+  } catch (_) {
+    showToast('Failed to switch profile');
+  }
+  profileSwitchPending = null;
+}
+
 function toggleActionDrawer() {
   var drawer = document.getElementById('action-drawer');
   if (!drawer) return;
   var willOpen = !drawer.classList.contains('open');
+  if (!willOpen) voiceLanguageMenuOpen = false;
+  if (!willOpen) profileMenuOpen = false;
   drawer.classList.toggle('open', willOpen);
   var btn = document.getElementById('action-menu-btn');
   if (btn) btn.classList.toggle('header-icon--open', willOpen);
+  positionStateSubBar();
   if (willOpen) refreshActionState();
 }
 
 function closeActionDrawer() {
+  voiceLanguageMenuOpen = false;
+  profileMenuOpen = false;
   var drawer = document.getElementById('action-drawer');
   if (drawer && drawer.classList.contains('open')) toggleActionDrawer();
 }
@@ -6744,9 +8052,91 @@ document.addEventListener('keydown', function(e) {
   if (e.key === 'Escape') closeActionDrawer();
 });
 
+// Vault Obsidian integration toggle (Tools settings). Loads current state,
+// shows the vault folder path when on, saves + applies on toggle.
+async function loadVaultObsidianToggle() {
+  try {
+    var res = await fetch('/api/vault-settings');
+    var data = await res.json();
+    var box = document.getElementById('vault-obsidian-toggle');
+    if (!box) return;
+    box.checked = !!data.obsidianEnabled;
+    if (data.path) window.PsycherosVaultPath = data.path;
+    updateVaultObsidianPath(data.obsidianEnabled === true);
+  } catch (_) { /* leave defaults */ }
+}
+
+function updateVaultObsidianPath(on) {
+  var hint = document.getElementById('vault-obsidian-path');
+  if (!hint) return;
+  hint.style.display = on ? '' : 'none';
+  if (on) {
+    hint.textContent = 'Vault folder: ' + (window.PsycherosVaultPath || '') +
+      ' — open this folder as a vault in Obsidian.';
+  }
+}
+
+async function toggleVaultObsidian(enabled) {
+  try {
+    await fetch('/api/vault-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ obsidianEnabled: enabled }),
+    });
+    updateVaultObsidianPath(enabled);
+    showToast(enabled ? 'Obsidian integration on' : 'Obsidian integration off');
+  } catch (_) {
+    showToast('Failed to save vault setting');
+  }
+}
+
+document.body.addEventListener('htmx:afterSwap', function(e) {
+  if (e.detail.target && e.detail.target.id === 'chat') loadVaultObsidianToggle();
+});
+loadVaultObsidianToggle();
+
 // Thin legacy wrappers — old call sites keep working.
 function updateFluxButtonVisibility() { refreshActionState(); }
 function updateVoiceCallButtonVisibility() { refreshActionState(); }
+
+// The avatar surface dispatches this on every settings change — keep the
+// drawer row in step without waiting for the 5s poll.
+window.addEventListener('psycheros:avatar-changed', function(e) {
+  var s = e.detail || {};
+  actionState.avatar = {
+    enabled: s.enabled !== false,
+    mode: s.mode || 'off',
+    side: s.side || 'left',
+  };
+  renderActionDrawerRows(inConversationView());
+});
+
+// The workspace surface (workspace.js) dispatches this when a question or an
+// approval starts or stops waiting on the user, or a session stalls or
+// recovers — the sub-bar's and the drawer row's state follow at once, not on
+// the next poll.
+window.addEventListener('psycheros:workspace-changed', function() {
+  refreshActionState();
+});
+
+// A background workspace session finished. "Workspace done" (or "failed")
+// rides the sub-bar for a few seconds even when nothing else is active — the
+// old FAB's green checkmark, on the surface that replaced it.
+var workspaceFinishedTimer = null;
+window.addEventListener('psycheros:workspace-finished', function(e) {
+  actionState.workspace.finished = {
+    ok: !!(e.detail && e.detail.ok),
+    until: Date.now() + 6000,
+  };
+  if (workspaceFinishedTimer) clearTimeout(workspaceFinishedTimer);
+  workspaceFinishedTimer = setTimeout(function() {
+    actionState.workspace.finished = null;
+    renderStateSubBar();
+    positionStateSubBar();
+  }, 6000);
+  renderStateSubBar();
+  positionStateSubBar();
+});
 
 refreshActionState();
 setInterval(refreshActionState, 5000);
@@ -6812,58 +8202,73 @@ globalThis.deleteAnchor = async function(id) {
 };
 
 // =============================================================================
-// Gallery (Vision)
+// Image library settings (Vision > Gallery)
 // =============================================================================
 
-let galleryOffset = 0;
-
-globalThis.loadMoreGallery = function() {
-  loadGallery(galleryOffset);
-};
-
-async function loadGallery(offset) {
-  const container = document.getElementById('gallery-container');
-  if (!container) return;
-
+async function saveImageLibrarySettings() {
+  var path = (document.getElementById('image-library-path') || {}).value || '';
+  var days = parseInt((document.getElementById('upload-purge-days') || {}).value || '0', 10);
   try {
-    const resp = await fetch('/api/gallery/images?offset=' + offset + '&limit=24');
-    const data = await resp.json();
-
-    galleryOffset = offset + 24;
-    const esc = function(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
-
-    const cardsHtml = data.images.map(function(img) {
-      const sizeStr = img.size >= 1024 * 1024 ? (img.size / (1024 * 1024)).toFixed(1) + ' MB' : (img.size / 1024).toFixed(1) + ' KB';
-      const dateStr = img.createdAt ? new Date(img.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
-      const shortName = img.filename.length > 20 ? img.filename.substring(0, 8) + '...' + img.filename.slice(-8) : img.filename;
-      const promptAttr = img.prompt ? ' title="' + esc(img.prompt) + '"' : '';
-      const catLabel = img.category === 'generated' ? 'generated' : 'uploaded';
-      const catClass = img.category === 'generated' ? 'gallery-badge--generated' : 'gallery-badge--user';
-      const thumbUrl = img.url.replace(/^\/(generated-images|chat-attachments)\//, '/$1/thumbs/') + '.webp';
-      return '<div class="gallery-card" data-category="' + img.category + '"' + promptAttr + '>'
-        + '<div class="gallery-thumb-wrap">'
-        + '<img src="' + esc(thumbUrl) + '" class="gallery-thumb" loading="lazy" onclick="openLightbox(\'' + esc(img.url) + '\',\'' + esc(img.filename) + '\')"/>'
-        + '<span class="gallery-badge ' + catClass + '">' + catLabel + '</span>'
-        + '</div>'
-        + '<div class="gallery-meta">'
-        + '<span class="gallery-filename" title="' + esc(img.filename) + '">' + esc(shortName) + '</span>'
-        + '<button class="gallery-copy-btn" onclick="event.stopPropagation();copyFilename(\'' + esc(img.filename) + '\',this)" title="Copy filename">'
-        + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1 2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>'
-        + '</button>'
-        + '</div>'
-        + '<div class="gallery-info">' + sizeStr + ' &middot; ' + dateStr + '</div>'
-        + '</div>';
-    }).join('');
-
-    const grid = container.querySelector('.gallery-grid');
-    if (grid) grid.insertAdjacentHTML('beforeend', cardsHtml);
-    const loadMoreDiv = container.querySelector('.gallery-load-more');
-    if (loadMoreDiv) loadMoreDiv.remove();
-    if (data.hasMore) container.insertAdjacentHTML('beforeend', '<div class="gallery-load-more"><button class="btn btn--sm" onclick="loadMoreGallery()">Load more</button></div>');
+    var resp = await fetch('/api/image-library-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ libraryPath: path || null, uploadPurgeDays: isNaN(days) ? 0 : days }),
+    });
+    var result = await resp.json();
+    if (result.success) {
+      showToast('Image library settings saved');
+      htmx.ajax('GET', '/fragments/settings/vision/gallery', { target: '#settings-content', swap: 'innerHTML' });
+    } else {
+      showToast(result.error || 'Save failed', 'error');
+    }
   } catch (e) {
-    console.error('Failed to load more gallery images:', e);
+    showToast('Save failed: ' + e.message, 'error');
   }
 }
+
+async function verifyImageLibrary(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Verifying...'; }
+  var out = document.getElementById('image-library-verify-result');
+  try {
+    var resp = await fetch('/api/image-library/verify', { method: 'POST' });
+    var r = await resp.json();
+    if (out) {
+      out.textContent = r.fullsFound + ' of ' + r.totalThumbs + ' full images found' +
+        (r.fullsMissing > 0 ? ' — ' + r.fullsMissing + ' will display as thumbnails only.' : ' — library fully coupled.') +
+        ' (' + r.libraryPath + ')';
+    }
+  } catch (e) {
+    if (out) out.textContent = 'Verify failed: ' + e.message;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Verify'; }
+  }
+}
+
+async function purgeUploadFulls() {
+  var btn = document.getElementById('purge-uploads-btn');
+  if (btn && !btn.dataset.confirming) {
+    btn.dataset.confirming = 'true';
+    btn.textContent = 'Confirm Purge?';
+    setTimeout(function () { btn.dataset.confirming = ''; btn.textContent = 'Purge Fullsize Uploads'; }, 3000);
+    return;
+  }
+  try {
+    var resp = await fetch('/api/gallery/purge-uploads', { method: 'POST' });
+    var result = await resp.json();
+    if (result.success) {
+      showToast('Purged ' + result.purged + ' upload full(s) — thumbnails kept');
+      htmx.ajax('GET', '/fragments/settings/vision/gallery', { target: '#settings-content', swap: 'innerHTML' });
+    } else {
+      showToast(result.error || 'Purge failed', 'error');
+    }
+  } catch (e) {
+    showToast('Purge failed: ' + e.message, 'error');
+  }
+}
+
+// =============================================================================
+// Gallery (Vision)
+// =============================================================================
 
 globalThis.copyFilename = async function(filename, btn) {
   try {
@@ -6915,14 +8320,17 @@ function closeLightboxOnEsc(e) {
   if (e.key === 'Escape') closeLightbox();
 }
 
-// Initialize gallery offset from server-rendered data attribute after HTMX swap
-document.body.addEventListener('htmx:afterSwap', function(e) {
-  const target = e.detail.target;
-  if (target && target.id === 'settings-content') {
-    const gc = document.getElementById('gallery-container');
-    if (gc) {
-      galleryOffset = parseInt(gc.getAttribute('data-gallery-offset') || '0', 10);
-    }
+// Conversation images open the shared lightbox at full size. Delegated at
+// document level so it catches HTMX-swapped rows AND the classless copies
+// sanitize-html produces inside markdown-rendered assistant content.
+document.addEventListener('click', function(e) {
+  if (!(e.target instanceof Element)) return;
+  const img = e.target.closest(
+    'img.generated-image, .generated-image-container img, img.attachment-in-message'
+  );
+  if (img && img instanceof HTMLImageElement && img.src) {
+    const name = decodeURIComponent(img.src.split('/').pop() || '');
+    openLightbox(img.src, name);
   }
 });
 
@@ -7085,11 +8493,151 @@ function gatherProfile() {
     contextLength: parseInt(document.getElementById('llm-context-length').value) || 128000,
     contextStyle: (document.getElementById('llm-context-style') || {}).checked ? 'cache-friendly' : 'regular',
     thinkingEnabled: document.getElementById('llm-thinking').checked,
+    reasoningEffort: ((document.getElementById('llm-reasoning-effort') || {}).value || '').trim().toLowerCase() || undefined,
     persistentReasoningIntraTurn: (document.getElementById('llm-persistent-intra') || {}).value || 'auto',
     persistentReasoningInterTurns: parseInt((document.getElementById('llm-persistent-inter') || {}).value) || 0,
-    multimodal: !!(document.getElementById('llm-multimodal') || {}).checked,
+    multimodal: !!(document.getElementById('llm-accepts-images') || {}).checked,
+    acceptsAudio: !!(document.getElementById('llm-accepts-audio') || {}).checked,
+    useDefaultSampling: !!(document.getElementById('llm-use-default-sampling') || {}).checked,
   };
 }
+
+// General Settings accessibility scales — CSS vars on <html> (the font
+// tokens live on :root and substitute their vars at computed-value time,
+// so the overrides must sit on the SAME element or they never apply).
+// Consumed by tokens.css; the avatar's stacked-view knobs multiply on top.
+function applyUiTextScales(textScale, lineHeight) {
+  var root = document.documentElement;
+  if (typeof textScale === 'number' && isFinite(textScale)) {
+    root.style.setProperty('--ui-text-scale', String(textScale));
+  }
+  if (typeof lineHeight === 'number' && isFinite(lineHeight)) {
+    root.style.setProperty('--ui-line-height', String(lineHeight));
+  }
+}
+window.Psycheros = window.Psycheros || {};
+window.Psycheros.applyUiTextScales = applyUiTextScales;
+
+// The Theme-tab sliders call this live (inline handlers in the swapped
+// fragment must resolve globals — this file is the home for them).
+// Applies immediately and auto-saves (debounced) — the glass-toggle UX.
+var _textScaleSaveTimer = null;
+function previewTextScales() {
+  var sizeEl = document.getElementById('general-text-size');
+  var lineEl = document.getElementById('general-line-height');
+  if (!sizeEl || !lineEl) return;
+  var sizeVal = document.getElementById('general-text-size-value');
+  var lineVal = document.getElementById('general-line-height-value');
+  if (sizeVal) sizeVal.textContent = sizeEl.value + '%';
+  if (lineVal) lineVal.textContent = lineEl.value + '%';
+  var textScale = parseInt(sizeEl.value, 10) / 100;
+  var lineHeight = parseInt(lineEl.value, 10) / 100;
+  applyUiTextScales(textScale, lineHeight);
+  if (_textScaleSaveTimer) clearTimeout(_textScaleSaveTimer);
+  _textScaleSaveTimer = setTimeout(function() {
+    fetch('/api/general-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ textScale: textScale, lineHeight: lineHeight })
+    }).catch(function() {});
+  }, 600);
+}
+globalThis.previewTextScales = previewTextScales;
+
+// =============================================================================
+// Conversation font (Settings > General > Theme)
+// =============================================================================
+
+// The stacks live in the server's table and ride each option as data-font;
+// the page's first load paints the same value, so these run only on a change.
+function chatFontStack() {
+  var sel = document.getElementById('general-chat-font');
+  var option = sel && sel.selectedOptions && sel.selectedOptions[0];
+  return option ? (option.dataset.font || '') : '';
+}
+
+function applyChatFont(stack) {
+  if (stack) {
+    document.documentElement.style.setProperty('--chat-font-family', stack);
+  } else {
+    document.documentElement.style.removeProperty('--chat-font-family');
+  }
+  var preview = document.getElementById('general-chat-font-preview');
+  if (preview) preview.style.fontFamily = stack;
+}
+
+// Applies at once and saves on its own, like the text-size sliders beside it.
+var _chatFontSaveTimer = null;
+function previewChatFont() {
+  if (!document.getElementById('general-chat-font')) return;
+  applyChatFont(chatFontStack());
+  if (_chatFontSaveTimer) clearTimeout(_chatFontSaveTimer);
+  _chatFontSaveTimer = setTimeout(function() {
+    var sel = document.getElementById('general-chat-font');
+    if (!sel) return;
+    fetch('/api/general-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatFont: sel.value })
+    }).catch(function() {});
+  }, 600);
+}
+globalThis.previewChatFont = previewChatFont;
+
+function chatFontStatus(message, ok) {
+  var el = document.getElementById('chat-font-status');
+  if (!el) return;
+  el.className = 'settings-status visible ' + (ok ? 'success' : 'error');
+  el.textContent = message;
+  clearTimeout(chatFontStatus.timer);
+  chatFontStatus.timer = setTimeout(function() { el.className = 'settings-status'; }, 6000);
+}
+
+// The upload and remove endpoints answer with the font controls re-rendered.
+// The block replaces itself in place, so the Theme tab stays open.
+function swapChatFontControls(html) {
+  var box = document.getElementById('chat-font-controls');
+  if (!box) return;
+  box.outerHTML = html;
+  applyChatFont(chatFontStack());
+}
+
+function readOutcome(res) {
+  return res.text().then(function(text) {
+    var message = text;
+    try { message = JSON.parse(text).error || text; } catch (e) {}
+    return { ok: res.ok, text: text, message: message };
+  });
+}
+
+function uploadChatFont(input) {
+  var file = input.files && input.files[0];
+  if (!file) return;
+  chatFontStatus('Uploading ' + file.name + '...', true);
+  var body = new FormData();
+  body.append('font', file);
+  fetch('/api/general-settings/font', { method: 'POST', body: body })
+    .then(readOutcome)
+    .then(function(outcome) {
+      if (!outcome.ok) { chatFontStatus(outcome.message, false); return; }
+      swapChatFontControls(outcome.text);
+      chatFontStatus('Font uploaded and in use.', true);
+    })
+    .catch(function() { chatFontStatus('Upload failed', false); });
+}
+globalThis.uploadChatFont = uploadChatFont;
+
+function removeChatFont() {
+  fetch('/api/general-settings/font', { method: 'DELETE' })
+    .then(readOutcome)
+    .then(function(outcome) {
+      if (!outcome.ok) { chatFontStatus(outcome.message, false); return; }
+      swapChatFontControls(outcome.text);
+      chatFontStatus('Font removed.', true);
+    })
+    .catch(function() { chatFontStatus('Removal failed', false); });
+}
+globalThis.removeChatFont = removeChatFont;
 
 function showLLMStatus(type, message) {
   var el = document.getElementById('llm-status');
@@ -7151,6 +8699,388 @@ async function testProfileConnection() {
   } finally {
     btn.disabled = false;
     btn.textContent = 'Test Connection';
+  }
+}
+
+function showIgTestStatus(kind, message, imageDataUrl) {
+  var wrap = document.getElementById('ig-test-status');
+  if (!wrap) return;
+  wrap.style.display = '';
+  var text = document.getElementById('ig-test-status-text');
+  if (text) {
+    text.textContent = message;
+    text.style.color = kind === 'success' ? 'var(--c-success)' : (kind === 'error' ? 'var(--c-error)' : '');
+  }
+  var img = document.getElementById('ig-test-preview');
+  if (img) {
+    if (imageDataUrl) {
+      img.src = imageDataUrl;
+      img.style.display = '';
+    } else {
+      img.style.display = 'none';
+    }
+  }
+}
+
+// Image generator test button (Settings > Vision > Generators). Reads the
+// live form — same fields the fragment's save collects — so a hookup can
+// be tested before it is saved. Must live here, not the fragment's inline
+// script: HTMX does not reliably re-execute inline scripts in swapped
+// fragments.
+async function testImageGenConnection(id) {
+  var btn = document.getElementById('ig-test-btn');
+  if (!btn) return;
+  var provider = document.getElementById('ig-provider').value;
+  var generator = {
+    id: id,
+    name: document.getElementById('ig-name').value,
+    description: document.getElementById('ig-desc').value,
+    enabled: document.getElementById('ig-enabled').checked,
+    nsfw: document.getElementById('ig-nsfw').checked,
+    provider: provider,
+    settings: {
+      params: { width: 1024, height: 1024, steps: 30, negative_prompt: '' }
+    }
+  };
+  if (provider === 'openrouter') {
+    generator.settings.openrouter = {
+      apiKey: document.getElementById('ig-or-key').value,
+      model: document.getElementById('ig-or-model').value,
+      baseUrl: document.getElementById('ig-or-baseurl').value,
+    };
+  }
+  if (provider === 'gemini') {
+    generator.settings.gemini = {
+      apiKey: document.getElementById('ig-gemini-key').value,
+      model: document.getElementById('ig-gemini-model').value,
+    };
+  }
+  if (provider === 'venice') {
+    generator.settings.venice = {
+      apiKey: document.getElementById('ig-venice-key').value,
+      model: document.getElementById('ig-venice-model').value,
+      baseUrl: document.getElementById('ig-venice-baseurl').value,
+    };
+  }
+  if (provider === 'nanogpt') {
+    generator.settings.nanogpt = {
+      apiKey: document.getElementById('ig-nanogpt-key').value,
+      model: document.getElementById('ig-nanogpt-model').value,
+      baseUrl: document.getElementById('ig-nanogpt-baseurl').value,
+    };
+  }
+  if (provider === 'gateway') {
+    generator.settings.gateway = {
+      baseUrl: document.getElementById('ig-gateway-baseurl').value,
+      apiKey: document.getElementById('ig-gateway-key').value,
+      modelPath: document.getElementById('ig-gateway-path').value || undefined,
+      model: document.getElementById('ig-gateway-model').value || undefined,
+      acceptsNegativePrompt: document.getElementById('ig-gateway-negprompt').checked,
+    };
+  }
+  if (provider === 'novelai') {
+    generator.settings.novelai = {
+      apiKey: document.getElementById('ig-novelai-key').value,
+      model: document.getElementById('ig-novelai-model').value,
+      baseUrl: document.getElementById('ig-novelai-baseurl').value || undefined,
+    };
+  }
+  if (provider === 'sdwebui') {
+    generator.settings.sdwebui = {
+      baseUrl: document.getElementById('ig-sdwebui-baseurl').value,
+      model: document.getElementById('ig-sdwebui-model').value || undefined,
+      apiKey: document.getElementById('ig-sdwebui-key').value || undefined,
+    };
+  }
+  if (provider === 'comfyui') {
+    generator.settings.comfyui = {
+      baseUrl: document.getElementById('ig-comfyui-baseurl').value,
+      checkpoint: document.getElementById('ig-comfyui-checkpoint').value,
+      workflow: document.getElementById('ig-comfyui-workflow').value.trim() || undefined,
+      apiKey: document.getElementById('ig-comfyui-key').value || undefined,
+    };
+  }
+
+  btn.disabled = true;
+  btn.textContent = 'Testing...';
+  showIgTestStatus('loading', 'Generating a test image...');
+  try {
+    var resp = await fetch('/api/image-gen-settings/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generator: generator })
+    });
+    var data = await resp.json();
+    if (data.success) {
+      showIgTestStatus('success', 'Image generated (' + data.latency + 'ms)', data.imageDataUrl);
+    } else {
+      showIgTestStatus('error', 'Failed: ' + (data.error || 'Unknown error') + (data.latency ? ' (' + data.latency + 'ms)' : ''));
+    }
+  } catch (e) {
+    showIgTestStatus('error', 'Request failed: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Test';
+  }
+}
+
+// Duplicate an LLM profile from its hub card. The clone happens
+// server-side (credentials never round-trip masked); landing in the
+// copy's editor is the point — the usual next step is swapping the model.
+async function duplicateLLMProfile(profileId) {
+  try {
+    var resp = await fetch('/api/llm-settings/duplicate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: profileId })
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/llm/' + data.profileId, { target: '#chat', swap: 'innerHTML' });
+    } else {
+      showLLMStatus('error', 'Failed to duplicate: ' + (data.error || 'Unknown error'));
+    }
+  } catch (e) {
+    showLLMStatus('error', 'Failed to duplicate: ' + e.message);
+  }
+}
+
+// Duplicate an image generator from its hub card — same server-side
+// clone, then straight into the copy's editor.
+async function duplicateImageGenSlot(id) {
+  try {
+    var resp = await fetch('/api/image-gen-settings/duplicate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/vision/image-gen/' + data.generatorId, { target: '#chat', swap: 'innerHTML' });
+    }
+  } catch (e) {
+    console.error('Failed to duplicate generator:', e);
+  }
+}
+
+// Duplicate an audio (voice) profile from its hub card — server-side
+// clone of the full profile (providers, keys, pronunciation, corrections),
+// then straight into the copy's editor.
+async function duplicateAudioProfile(kind, id) {
+  try {
+    const data = await postSettings('/api/voice/settings/duplicate', { kind: kind, id: id });
+    const page = kind === 'listening'
+      ? '/fragments/settings/voice/listening/' + data.id
+      : '/fragments/settings/voice/' + data.id;
+    htmx.ajax('GET', page, { target: '#chat', swap: 'innerHTML' });
+    showToast('Copied');
+  } catch (e) {
+    showToast('Failed to copy: ' + e.message, 'error');
+  }
+}
+
+function showCapTestStatus(kind, message, caption) {
+  var wrap = document.getElementById('cap-test-status');
+  if (!wrap) return;
+  wrap.style.display = '';
+  var text = document.getElementById('cap-test-status-text');
+  if (text) {
+    text.textContent = message;
+    text.style.color = kind === 'success' ? 'var(--c-success)' : (kind === 'error' ? 'var(--c-error)' : '');
+  }
+  var cap = document.getElementById('cap-test-caption');
+  if (cap) {
+    if (caption) {
+      cap.textContent = '"' + caption + '"';
+      cap.style.display = '';
+    } else {
+      cap.style.display = 'none';
+    }
+  }
+}
+
+// Captioning test button (Settings > Vision > Captioning). Reads the live
+// form — same fields the section's save collects — so a hookup can be
+// tested before it is saved. Lives here per the HTMX inline-script rule.
+function toggleCaptionerProvider() {
+  var provider = document.getElementById('cap-provider').value;
+  document.getElementById('cap-gemini-section').style.display = provider === 'gemini' ? '' : 'none';
+  document.getElementById('cap-openrouter-section').style.display = provider === 'openrouter' ? '' : 'none';
+  document.getElementById('cap-custom-section').style.display = provider === 'custom' ? '' : 'none';
+}
+
+// Gather the captioner editor form into a config object. Shared by Test
+// (tests the FORM values — no save or activation needed) and Save.
+function gatherCaptionerForm() {
+  var provider = document.getElementById('cap-provider').value;
+  var captioner = {
+    id: document.getElementById('cap-id').value,
+    name: document.getElementById('cap-name').value.trim(),
+    provider: provider,
+    settings: {},
+  };
+  if (provider === 'gemini') {
+    captioner.settings.gemini = {
+      apiKey: document.getElementById('cap-gemini-key').value,
+      model: document.getElementById('cap-gemini-model').value,
+    };
+  } else if (provider === 'custom') {
+    captioner.settings.custom = {
+      baseUrl: document.getElementById('cap-custom-baseurl').value,
+      model: document.getElementById('cap-custom-model').value,
+      apiKey: document.getElementById('cap-custom-key').value || undefined,
+    };
+  } else {
+    captioner.settings.openrouter = {
+      apiKey: document.getElementById('cap-or-key').value,
+      model: document.getElementById('cap-or-model').value,
+      baseUrl: document.getElementById('cap-or-baseurl').value,
+    };
+  }
+  return captioner;
+}
+
+async function saveCaptioner() {
+  var captioner = gatherCaptionerForm();
+  if (!captioner.name) {
+    showToast('Give the captioner a name first.', 'warning');
+    return;
+  }
+  try {
+    var resp = await fetch('/api/image-gen-settings/captioner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ captioner: captioner }),
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/vision/captioner/' + encodeURIComponent(captioner.id), { target: '#chat', swap: 'innerHTML' });
+      showToast('Captioner saved');
+    } else {
+      showToast('Failed: ' + (data.error || 'Unknown error'), 'error');
+    }
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+async function testCaptionerConnection() {
+  var btn = document.getElementById('cap-test-btn');
+  if (!btn) return;
+  var captioner = gatherCaptionerForm();
+  var captioning = { enabled: true, provider: captioner.provider };
+  if (captioner.provider === 'gemini') captioning.gemini = captioner.settings.gemini;
+  else if (captioner.provider === 'custom') captioning.custom = captioner.settings.custom;
+  else captioning.openrouter = captioner.settings.openrouter;
+
+  btn.disabled = true;
+  btn.textContent = 'Testing...';
+  showCapTestStatus('loading', 'Captioning a tiny test image...');
+  try {
+    // captionerId lets the server un-mask secrets against the SAVED copy
+    // of this profile — the form renders masked keys.
+    var resp = await fetch('/api/image-gen-settings/captioning-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ captioning: captioning, captionerId: captioner.id })
+    });
+    var data = await resp.json();
+    if (data.success) {
+      showCapTestStatus('success', 'Captioned in ' + data.latency + 'ms — it described the test image as:', data.short || data.long);
+    } else {
+      showCapTestStatus('error', 'Failed: ' + (data.error || 'Unknown error') + (data.latency ? ' (' + data.latency + 'ms)' : ''));
+    }
+  } catch (e) {
+    showCapTestStatus('error', 'Request failed: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Test';
+  }
+}
+
+// id omitted = the editor's own profile (reads #cap-id).
+async function activateCaptioner(id) {
+  var captionerId = id || document.getElementById('cap-id')?.value;
+  if (!captionerId) return;
+  try {
+    var resp = await fetch('/api/image-gen-settings/captioner/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: captionerId }),
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/vision/generators', { target: '#chat', swap: 'innerHTML' });
+    } else {
+      showToast('Failed: ' + (data.error || 'Unknown error'), 'error');
+    }
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+async function deleteCaptioner(id) {
+  var btn = document.getElementById('cap-delete-btn');
+  var captionerId = id || document.getElementById('cap-id')?.value;
+  if (!captionerId) return;
+  // Two-step confirm on the button (the profile-delete pattern) when
+  // called from the editor; card callers pass an id and skip the confirm.
+  if (!id && btn) {
+    if (!btn.dataset.confirming) {
+      btn.dataset.confirming = 'true';
+      btn.textContent = 'Confirm Delete?';
+      setTimeout(function () {
+        btn.dataset.confirming = '';
+        btn.textContent = 'Delete';
+      }, 3000);
+      return;
+    }
+  }
+  try {
+    var resp = await fetch('/api/image-gen-settings/captioner/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: captionerId }),
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/vision/generators', { target: '#chat', swap: 'innerHTML' });
+    } else {
+      showToast('Failed: ' + (data.error || 'Unknown error'), 'error');
+    }
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+async function duplicateCaptioner(id) {
+  if (!id) return;
+  try {
+    var resp = await fetch('/api/image-gen-settings/captioner/duplicate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id }),
+    });
+    var data = await resp.json();
+    if (data.success) {
+      htmx.ajax('GET', '/fragments/settings/vision/generators', { target: '#chat', swap: 'innerHTML' });
+    } else {
+      showToast('Failed: ' + (data.error || 'Unknown error'), 'error');
+    }
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+async function setCaptioningEnabled(enabled) {
+  try {
+    await fetch('/api/image-gen-settings/captioner/enabled', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: enabled }),
+    });
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
   }
 }
 
@@ -7264,6 +9194,17 @@ globalThis.toggleApiKeyVisibility = toggleApiKeyVisibility;
 globalThis.onProviderChange = onProviderChange;
 globalThis.saveProfile = saveProfile;
 globalThis.testProfileConnection = testProfileConnection;
+globalThis.testImageGenConnection = testImageGenConnection;
+globalThis.toggleCaptionerProvider = toggleCaptionerProvider;
+globalThis.saveCaptioner = saveCaptioner;
+globalThis.testCaptionerConnection = testCaptionerConnection;
+globalThis.activateCaptioner = activateCaptioner;
+globalThis.deleteCaptioner = deleteCaptioner;
+globalThis.duplicateCaptioner = duplicateCaptioner;
+globalThis.setCaptioningEnabled = setCaptioningEnabled;
+globalThis.duplicateLLMProfile = duplicateLLMProfile;
+globalThis.duplicateImageGenSlot = duplicateImageGenSlot;
+globalThis.duplicateAudioProfile = duplicateAudioProfile;
 globalThis.updatePersistentReasoningWarnings = updatePersistentReasoningWarnings;
 globalThis.setAsActive = setAsActive;
 globalThis.deleteProfile = deleteProfile;
@@ -7622,6 +9563,7 @@ async function saveFluxSettings() {
     enabled: document.getElementById('flux-enabled').checked,
     profileId: profileId ? (profileId.value || null) : null,
     shorthandIdentity: (document.getElementById('flux-identity') || {}).value || undefined,
+    customInstructions: (document.getElementById('flux-custom-instructions') || {}).value || undefined,
     baseTickMs: Math.round(num('flux-base-tick', 3) * 1000),
     minTickMs: Math.round(num('flux-min-tick', 1) * 1000),
     maxTickMs: Math.round(num('flux-max-tick', 30) * 1000),
@@ -8068,6 +10010,17 @@ function appendVoiceDebug(category, message) {
   }
 }
 
+// Re-populate the debug textarea whenever the Audio settings fragment
+// renders — events logged during a call (the panel isn't mounted then)
+// used to vanish into the in-memory array, leaving a fresh empty panel.
+document.body.addEventListener('htmx:afterSwap', function () {
+  const textarea = document.getElementById('voice-chat-debug-log');
+  if (textarea && voiceChatDebugLog.length) {
+    textarea.value = voiceChatDebugLog.join('\n');
+    textarea.scrollTop = textarea.scrollHeight;
+  }
+});
+
 function toggleVoiceChatDebugPanel() {
   // Legacy no-op stub — kept for any cached page that still calls the
   // old name. The real toggle is toggleVoiceChatDebug(checked) below.
@@ -8082,20 +10035,8 @@ async function toggleVoiceChatDebug(checked) {
   const panel = document.getElementById('voice-chat-debug-panel');
   if (panel) panel.style.display = checked ? '' : 'none';
   try {
-    const resp = await fetch('/api/voice/settings');
-    const settings = await resp.json();
-    settings.voiceChatDebug = checked;
-    const saveResp = await fetch('/api/voice/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
-    });
-    const result = await saveResp.json();
-    if (result.success) {
-      showToast(checked ? 'Voice chat debug enabled' : 'Voice chat debug disabled');
-    } else {
-      showToast('Failed: ' + (result.error || 'Unknown error'), 'error');
-    }
+    await postSettings('/api/voice/settings', { voiceChatDebug: checked });
+    showToast(checked ? 'Voice call debug enabled' : 'Voice call debug disabled');
   } catch (e) {
     showToast('Failed: ' + e.message, 'error');
   }
@@ -8105,6 +10046,31 @@ function clearVoiceChatDebugLog() {
   voiceChatDebugLog.length = 0;
   const textarea = document.getElementById('voice-chat-debug-log');
   if (textarea) textarea.value = '';
+}
+
+// Captioner for live video-call frames — empty string = follow the active
+// captioner.
+async function setCameraFramesCaptioner(captionerId) {
+  try {
+    await postSettings('/api/voice/settings', { cameraFramesCaptionerId: captionerId || null });
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
+}
+
+// Top-level toggle: live camera frames in voice calls (the per-call camera
+// button only renders when this is on).
+async function toggleVoiceCameraFrames(checked) {
+  try {
+    await postSettings('/api/voice/settings', { cameraFramesEnabled: checked });
+    showToast(
+      checked
+        ? 'Camera frames enabled — the camera button appears on your next call'
+        : 'Camera frames disabled',
+    );
+  } catch (e) {
+    showToast('Failed: ' + e.message, 'error');
+  }
 }
 
 async function copyVoiceChatDebugLog(btn) {
@@ -8295,6 +10261,8 @@ async function runVoiceChatTest() {
 globalThis.appendVoiceDebug = appendVoiceDebug;
 globalThis.toggleVoiceChatDebugPanel = toggleVoiceChatDebugPanel;
 globalThis.toggleVoiceChatDebug = toggleVoiceChatDebug;
+globalThis.toggleVoiceCameraFrames = toggleVoiceCameraFrames;
+globalThis.setCameraFramesCaptioner = setCameraFramesCaptioner;
 globalThis.clearVoiceChatDebugLog = clearVoiceChatDebugLog;
 globalThis.copyVoiceChatDebugLog = copyVoiceChatDebugLog;
 globalThis.runVoiceChatTest = runVoiceChatTest;
@@ -8859,3 +10827,83 @@ globalThis.initEmbeddingsTab = initEmbeddingsTab;
 document.body.addEventListener('htmx:afterSwap', function(e) {
   if (e.target && e.target.id === 'chat') moodModelRefresh();
 });
+
+// Bind the vault Obsidian toggle (delegated — fragment is swapped in).
+document.addEventListener('change', function(e) {
+  if (e.target && e.target.id === 'vault-obsidian-toggle') {
+    toggleVaultObsidian(e.target.checked);
+  }
+});
+
+// Secure remote access (Settings > General > Remote Access). The toggle
+// fronts the daemon with `tailscale serve` — one secure URL, camera and
+// mic work on phones. Failures surface verbatim from tailscale.
+window.PsycherosRemoteAccess = {
+  _busy: false,
+  refresh: function() {
+    fetch('/api/remote-access').then(function(r) { return r.json(); })
+      .then(function(st) { window.PsycherosRemoteAccess._render(st); })
+      .catch(function() {});
+  },
+  toggle: function(enabled) {
+    var self = window.PsycherosRemoteAccess;
+    if (self._busy) return;
+    self._busy = true;
+    var wrap = document.getElementById('remote-access-toggle-wrap');
+    if (wrap) wrap.style.opacity = '0.5';
+    fetch('/api/remote-access', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: enabled }),
+    }).then(function(r) { return r.json(); }).then(function(st) {
+      self._busy = false;
+      if (wrap) wrap.style.opacity = '';
+      self._render(st);
+    }).catch(function() {
+      self._busy = false;
+      if (wrap) wrap.style.opacity = '';
+      showToast('Remote access change failed');
+    });
+  },
+  _render: function(st) {
+    var box = document.getElementById('remote-access-toggle');
+    var wrap = document.getElementById('remote-access-status-wrap');
+    var urlEl = document.getElementById('remote-access-url');
+    var errEl = document.getElementById('remote-access-error');
+    if (!box) return;
+    box.checked = !!st.serving;
+    if (!st.tailscaleInstalled) {
+      if (wrap) wrap.style.display = '';
+      if (urlEl) urlEl.textContent = 'Tailscale is not installed on this machine — install it, then come back.';
+      if (errEl) errEl.style.display = 'none';
+      return;
+    }
+    if (!st.dnsName) {
+      if (wrap) wrap.style.display = '';
+      if (urlEl) urlEl.textContent = 'Tailscale is installed but not connected — log in, then come back.';
+      if (errEl) errEl.style.display = 'none';
+      return;
+    }
+    if (st.serving) {
+      if (wrap) wrap.style.display = '';
+      if (urlEl) urlEl.innerHTML = '';
+      if (urlEl) {
+        var a = document.createElement('a');
+        a.href = st.url;
+        a.textContent = st.url;
+        a.style.color = 'var(--c-accent)';
+        urlEl.appendChild(a);
+      }
+    } else {
+      if (wrap) wrap.style.display = 'none';
+    }
+    if (errEl) {
+      if (st.lastError) {
+        errEl.textContent = st.lastError;
+        errEl.style.display = '';
+      } else {
+        errEl.style.display = 'none';
+      }
+    }
+  },
+};

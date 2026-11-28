@@ -45,6 +45,24 @@ admin log viewer. A configurable level floor controls which entries are kept:
 
 Errors and warnings always pass regardless of the floor.
 
+### Log line format
+
+Every line the daemon prints starts with a local timestamp and its UTC offset,
+so lines sort chronologically as plain text and convert to the UTC the database
+stores:
+
+```
+2026-11-23T14:02:11.482-08:00 [Flux] wake held (settled): musing proposal — timeline only
+2026-11-23T14:02:12.104-08:00 ERR [MCP] Connection failed: ...
+```
+
+`WARN` and `ERR` mark warnings and errors, which share stderr with everything
+else once the two streams are merged into one file. Entity-core's own lines
+carry the same stamp and an `[entity-core]` marker, but no level tag: it prints
+status through `console.error` too. A search anchored to the start of a line
+(`^\[Flux\]`) must drop the anchor; unanchored searches are unaffected. Under
+systemd the journal prints its own time in front of each line as well.
+
 ### Per-component overrides
 
 For finer control, create `.psycheros/log-settings.json`:
@@ -66,10 +84,10 @@ of the log. Component names match the `[Bracket]` tags parsed from log messages
 
 ## Timezone
 
-| Variable               | Required | Default | Description                                                                                            |
-| ---------------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------ |
-| `PSYCHEROS_DISPLAY_TZ` | No       | —       | IANA timezone for display and Pulse scheduling (e.g. `America/New_York`). Falls back to `TZ`, then UTC |
-| `TZ`                   | No       | `UTC`   | Timezone for message timestamps (e.g., `America/Los_Angeles`)                                          |
+| Variable               | Required | Default | Description                                                                                                                                                                                                                                        |
+| ---------------------- | -------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PSYCHEROS_DISPLAY_TZ` | No       | —       | IANA timezone for display and Pulse scheduling (e.g. `America/New_York`). Falls back to `TZ`, then the system timezone. Set from Main Settings.                                                                                                    |
+| `TZ`                   | No       | system  | Timezone for message timestamps (e.g., `America/Los_Angeles`). In Docker, set this explicitly — a container without `TZ` (or timezone files) usually resolves to UTC or a built-in US default, which System Default in Main Settings then follows. |
 
 ## In-Container SSH
 
@@ -125,9 +143,9 @@ DMs are always-on (no mode/tier system) and bypass the accumulation buffer —
 each incoming DM triggers an entity turn immediately. Only whitelisted users
 (configured in the Discord Hub) can DM the entity.
 
-The entity receives pass guidance in DMs: it's instructed that silence is a
-natural end to a conversation, not an error. It can choose not to respond by
-simply not calling `act_in_discord`, the same as it does in active-mode
+The entity receives pass guidance in DMs: they're instructed that silence is a
+natural end to a conversation, not an error. They can choose not to respond by
+simply not calling `act_in_discord`, the same as they do in active-mode
 channels. This lets conversations wind down naturally — for example, two
 entities DMing each other will reach a natural stopping point rather than
 looping indefinitely.

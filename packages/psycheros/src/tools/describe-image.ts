@@ -11,7 +11,12 @@ import { sanitizeHeaderValue, uint8ToBase64 } from "./generate-image.ts";
 import type { ToolResult } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
 import type { CaptioningSettings } from "../llm/image-gen-settings.ts";
-import { resolveDiscordImagePath } from "./discord-image-path.ts";
+import { getActiveCaptioning } from "../llm/image-gen-settings.ts";
+import {
+  type ResolvedDiscordImage,
+  resolveDiscordImagePath,
+  resolveEntityImageMediaPath,
+} from "./discord-image-path.ts";
 
 // =============================================================================
 // Shared Captioning Functions
@@ -78,6 +83,8 @@ export function captionImageDual(
         settings,
         instructions,
       );
+    case "custom":
+      return captionViaCustomDual(imageData, mediaType, settings, instructions);
     default:
       throw new Error(`Unknown captioning provider: ${settings.provider}`);
   }
@@ -98,6 +105,8 @@ export function captionImage(
       return captionViaGemini(imageData, mediaType, settings, instructions);
     case "openrouter":
       return captionViaOpenRouter(imageData, mediaType, settings, instructions);
+    case "custom":
+      return captionViaCustom(imageData, mediaType, settings, instructions);
     default:
       throw new Error(`Unknown captioning provider: ${settings.provider}`);
   }
@@ -290,8 +299,61 @@ async function captionViaGeminiDual(
 }
 
 // =============================================================================
-// OpenRouter Provider
+// OpenAI-Compatible Providers (OpenRouter + custom endpoints)
 // =============================================================================
+
+/** One chat-completions image-to-text request — the shape OpenRouter and
+ * every local server (llama.cpp, LM Studio, vLLM, Ollama) speaks. */
+async function captionViaOpenAiShape(
+  imageData: string,
+  mediaType: string,
+  cfg: { baseUrl: string; model: string; apiKey?: string; label: string },
+  prompt: string,
+): Promise<string> {
+  const url = `${cfg.baseUrl.trim().replace(/\/+$/, "")}/chat/completions`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (cfg.apiKey?.trim()) {
+    headers["Authorization"] = `Bearer ${sanitizeHeaderValue(cfg.apiKey)}`;
+  }
+
+  const body = {
+    model: cfg.model,
+    messages: [{
+      role: "user",
+      content: [
+        {
+          type: "image_url",
+          image_url: { url: `data:${mediaType};base64,${imageData}` },
+        },
+        { type: "text", text: prompt },
+      ],
+    }],
+  };
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`${cfg.label} error (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json() as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+
+  const content = data.choices?.[0]?.message?.content;
+  if (!content) {
+    throw new Error(`${cfg.label} returned no content`);
+  }
+
+  return content;
+}
 
 async function captionViaOpenRouter(
   imageData: string,
@@ -303,61 +365,18 @@ async function captionViaOpenRouter(
   if (!orSettings) {
     throw new Error("OpenRouter captioning settings not configured");
   }
-
-  const baseUrl = (orSettings.baseUrl || "https://openrouter.ai/api/v1").trim()
-    .replace(/\/+$/, "");
-  const url = `${baseUrl}/chat/completions`;
-  const apiKey = orSettings.apiKey.trim();
-
-  const prompt = instructions
-    ? `${CAPTION_PROMPT}\n\n${instructions}`
-    : CAPTION_PROMPT;
-
-  const body = {
-    model: orSettings.model,
-    messages: [{
-      role: "user",
-      content: [
-        {
-          type: "image_url",
-          image_url: { url: `data:${mediaType};base64,${imageData}` },
-        },
-        { type: "text", text: prompt },
-      ],
-    }],
-  };
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${sanitizeHeaderValue(apiKey)}`,
+  return captionViaOpenAiShape(
+    imageData,
+    mediaType,
+    {
+      baseUrl: orSettings.baseUrl || "https://openrouter.ai/api/v1",
+      model: orSettings.model,
+      apiKey: orSettings.apiKey,
+      label: "OpenRouter captioning API",
     },
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `OpenRouter captioning API error (${response.status}): ${errorText}`,
-    );
-  }
-
-  const data = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error("OpenRouter captioning returned no content");
-  }
-
-  return content;
+    instructions ? `${CAPTION_PROMPT}\n\n${instructions}` : CAPTION_PROMPT,
+  );
 }
-
-// =============================================================================
-// OpenRouter Provider (Dual Caption)
-// =============================================================================
 
 async function captionViaOpenRouterDual(
   imageData: string,
@@ -369,55 +388,70 @@ async function captionViaOpenRouterDual(
   if (!orSettings) {
     throw new Error("OpenRouter captioning settings not configured");
   }
-
-  const baseUrl = (orSettings.baseUrl || "https://openrouter.ai/api/v1").trim()
-    .replace(/\/+$/, "");
-  const url = `${baseUrl}/chat/completions`;
-  const apiKey = orSettings.apiKey.trim();
-
-  const prompt = instructions
-    ? `${CAPTION_DUAL_PROMPT}\n\n${instructions}`
-    : CAPTION_DUAL_PROMPT;
-
-  const body = {
-    model: orSettings.model,
-    messages: [{
-      role: "user",
-      content: [
-        {
-          type: "image_url",
-          image_url: { url: `data:${mediaType};base64,${imageData}` },
-        },
-        { type: "text", text: prompt },
-      ],
-    }],
-  };
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${sanitizeHeaderValue(apiKey)}`,
+  const content = await captionViaOpenAiShape(
+    imageData,
+    mediaType,
+    {
+      baseUrl: orSettings.baseUrl || "https://openrouter.ai/api/v1",
+      model: orSettings.model,
+      apiKey: orSettings.apiKey,
+      label: "OpenRouter captioning API",
     },
-    body: JSON.stringify(body),
-  });
+    instructions
+      ? `${CAPTION_DUAL_PROMPT}\n\n${instructions}`
+      : CAPTION_DUAL_PROMPT,
+  );
+  return parseDualCaption(content);
+}
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `OpenRouter captioning API error (${response.status}): ${errorText}`,
-    );
+/** Any OpenAI-compatible image-to-text endpoint — local llama.cpp / LM
+ * Studio / vLLM / Ollama vision models, or hosted proxies. */
+async function captionViaCustom(
+  imageData: string,
+  mediaType: string,
+  settings: CaptioningSettings,
+  instructions?: string,
+): Promise<string> {
+  const custom = settings.custom;
+  if (!custom?.baseUrl || !custom.model) {
+    throw new Error("Custom captioning settings not configured");
   }
+  return captionViaOpenAiShape(
+    imageData,
+    mediaType,
+    {
+      baseUrl: custom.baseUrl,
+      model: custom.model,
+      apiKey: custom.apiKey,
+      label: "Custom captioning endpoint",
+    },
+    instructions ? `${CAPTION_PROMPT}\n\n${instructions}` : CAPTION_PROMPT,
+  );
+}
 
-  const data = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error("OpenRouter captioning returned no content");
+async function captionViaCustomDual(
+  imageData: string,
+  mediaType: string,
+  settings: CaptioningSettings,
+  instructions?: string,
+): Promise<DualCaption> {
+  const custom = settings.custom;
+  if (!custom?.baseUrl || !custom.model) {
+    throw new Error("Custom captioning settings not configured");
   }
-
+  const content = await captionViaOpenAiShape(
+    imageData,
+    mediaType,
+    {
+      baseUrl: custom.baseUrl,
+      model: custom.model,
+      apiKey: custom.apiKey,
+      label: "Custom captioning endpoint",
+    },
+    instructions
+      ? `${CAPTION_DUAL_PROMPT}\n\n${instructions}`
+      : CAPTION_DUAL_PROMPT,
+  );
   return parseDualCaption(content);
 }
 
@@ -479,7 +513,9 @@ async function executeDescribeImage(
     };
   }
 
-  const captioningSettings = ctx.config.imageGenSettings?.captioning;
+  const captioningSettings = ctx.config.imageGenSettings
+    ? getActiveCaptioning(ctx.config.imageGenSettings)
+    : undefined;
   if (!captioningSettings?.provider) {
     return {
       toolCallId: ctx.toolCallId,
@@ -499,32 +535,36 @@ async function executeDescribeImage(
         instructions,
       );
     } else if (path) {
-      // path is relative to .psycheros/. The file's CONTENT flows back into
-      // the conversation, so containment matters as much as for sends. Some
-      // callers pass the generate_image "File path:" line with a leading
-      // "/" — normalize it away.
+      // Entity-relative path. Library prefixes (generated-images /
+      // chat-attachments) resolve through the decoupled image library;
+      // everything else stays .psycheros-relative with the sibling scan
+      // for extensionless references, then the containment gate.
       const normalized = path.trim().replace(/^\/+/, "");
-      let candidate = normalized;
-      try {
-        await Deno.stat(join(ctx.config.dataRoot, ".psycheros", normalized));
-      } catch {
-        // No exact hit (often extensionless) — look for a prefixed sibling.
-        const dir = join(ctx.config.dataRoot, ".psycheros", normalized)
-          .replace(/[^/]+$/, "");
-        const prefix = normalized.split("/").pop()!;
+      let resolved: ResolvedDiscordImage;
+      if (/^(generated-images|chat-attachments)\//.test(normalized)) {
+        resolved = await resolveEntityImageMediaPath(
+          ctx.config.dataRoot,
+          normalized,
+        );
+      } else {
+        let candidate = normalized;
         try {
-          for await (const entry of Deno.readDir(dir)) {
-            if (entry.isFile && entry.name.startsWith(prefix)) {
-              candidate = `${normalized.replace(/[^/]+$/, "")}${entry.name}`;
-              break;
+          await Deno.stat(join(ctx.config.dataRoot, ".psycheros", normalized));
+        } catch {
+          const dir = join(ctx.config.dataRoot, ".psycheros", normalized)
+            .replace(/[^/]+$/, "");
+          const prefix = normalized.split("/").pop()!;
+          try {
+            for await (const entry of Deno.readDir(dir)) {
+              if (entry.isFile && entry.name.startsWith(prefix)) {
+                candidate = `${normalized.replace(/[^/]+$/, "")}${entry.name}`;
+                break;
+              }
             }
-          }
-        } catch { /* dir doesn't exist */ }
+          } catch { /* dir doesn't exist */ }
+        }
+        resolved = resolveDiscordImagePath(ctx.config.dataRoot, candidate);
       }
-      const resolved = resolveDiscordImagePath(
-        ctx.config.dataRoot,
-        candidate,
-      );
       const fileData = await Deno.readFile(resolved.absolutePath);
       const base64 = uint8ToBase64(fileData);
       caption = await captionImageDual(

@@ -23,6 +23,7 @@ const SCHEMA_SQL = `
     handler TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}',
     cron_expr TEXT,
+    timezone TEXT,
     interval_seconds INTEGER,
     random_min_seconds INTEGER,
     random_max_seconds INTEGER,
@@ -94,4 +95,15 @@ const SCHEMA_SQL = `
  */
 export function initSchedulerTables(db: Database): void {
   db.exec(SCHEMA_SQL);
+  // Migration: timezone-aware cron evaluation (NULL = legacy UTC
+  // semantics for schedules created before the column existed).
+  const hasTimezoneCol = db
+    .prepare(
+      "SELECT 1 FROM pragma_table_info('schedules') WHERE name = 'timezone'",
+    )
+    .get();
+  if (!hasTimezoneCol) {
+    db.exec("ALTER TABLE schedules ADD COLUMN timezone TEXT");
+    console.log("[DB] Added timezone column to schedules");
+  }
 }

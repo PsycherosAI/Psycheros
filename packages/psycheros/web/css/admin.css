@@ -582,6 +582,39 @@
   align-items: flex-end;
 }
 
+/* The export's parts: one switch per part, with what it would hold. */
+.admin-export-parts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+
+.admin-export-parts .toggle-text {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--c-fg-subtle);
+}
+
+.admin-part-size {
+  color: var(--c-fg-muted);
+  white-space: nowrap;
+}
+
+/* What the picked archive holds, read from its name. */
+.admin-import-summary {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--c-fg-muted);
+  max-width: 46rem;
+}
+
+.admin-import-summary.admin-action-warning {
+  color: var(--c-warning);
+}
+
 .admin-action-fields {
   display: flex;
   flex-direction: column;
@@ -631,6 +664,7 @@
   border: 1px solid var(--c-accent);
   border-radius: var(--radius-sm);
   color: var(--c-accent);
+  text-decoration: none;
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
   font-weight: 600;

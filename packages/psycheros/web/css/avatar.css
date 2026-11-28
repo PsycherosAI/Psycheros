@@ -1,0 +1,224 @@
+/**
+ * Avatar surface — the chat-UI region where a companion avatar displays.
+ *
+ * Layout is driven by body attributes set by web/js/avatar.js:
+ *   body.avatar-on[data-avatar-mode="on"][data-avatar-side="left"|"right"]
+ *   body[data-avatar-geometry="stacked"|"column"]
+ *   body.avatar-in-conversation (a conversation view is open — the panel
+ *   treatment is conversation-only; settings span the window)
+ * With no .avatar-on, the pane stays hidden and the layout is unchanged.
+ *
+ * GEOMETRY lives in the data-avatar-geometry attribute — avatar.js
+ * computes it (visual novel lock or a narrow viewport = stacked;
+ * unlocked widescreen = column) and this file never watches the
+ * breakpoint itself.
+ *
+ * One concept, not two: the conversation is a floating glass PANEL over
+ * a full-bleed avatar UNDERLAY (above the app background, below the chat
+ * content). Geometry only decides the panel's shape — stacked docks it
+ * at the bottom, column pins it to one screen edge. Out-of-bounds avatar
+ * movement slides beneath the panel either way.
+ *
+ * pointer-events: none on the pane keeps clicks reaching the panel;
+ * future hitbox regions re-enable pointer events on their own sub-areas.
+ * No chrome on the pane itself — .avatar-frame stays as the theme-pack
+ * decoration slot.
+ */
+
+/* display:flex below would defeat the hidden attribute without this. */
+.avatar-pane[hidden] {
+  display: none;
+}
+
+body.avatar-on .chat {
+  position: relative;
+  z-index: 1;
+}
+
+.avatar-pane {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: flex;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.avatar-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: center;
+  /* Blend containment for the stage-light overlays: without isolation
+     their multiply/screen would blend into the scene backdrop behind the
+     sprite's anti-aliased edge pixels. */
+  isolation: isolate;
+}
+
+/* Stage light overlays (avatar.js positions them on the live sprite box
+   and sets the mask to the sprite's own URL — the blend lands only on
+   the sprite's opaque pixels). The key light fades in from the top
+   (soft-light — gentle on flat art), the shadow rises from the bottom
+   (multiply). Both ride the sprite zoom so they scale in lockstep. */
+.avatar-stage-light {
+  position: absolute;
+  pointer-events: none;
+  mask-repeat: no-repeat;
+  -webkit-mask-repeat: no-repeat;
+  transform: scale(var(--avatar-sprite-zoom, 1));
+  transform-origin: top center;
+  display: none;
+}
+
+#avatar-stage-key {
+  mix-blend-mode: soft-light;
+}
+
+#avatar-stage-shadow {
+  mix-blend-mode: multiply;
+}
+
+/* Height-fill keeps the underlay effect: the image's lower body extends
+ * down behind the panel instead of letterboxing whole-figure. The
+ * crossfade is two-layer: the incoming image swaps underneath (already
+ * preloaded), the #avatar-image-fade overlay holds the outgoing one and
+ * fades away OVER it — never a blank frame. */
+.avatar-frame img {
+  height: 100%;
+  width: auto;
+  object-fit: cover;
+  /* Per-look sprite zoom, set on the frame as a CSS var by avatar.js —
+   * scaled from the TOP so zooming crops toward the face (bust framing);
+   * 1 = full figure. Both imgs (base + crossfade overlay) ride the same
+   * var so a fade mid-zoom stays aligned. */
+  transform: scale(var(--avatar-sprite-zoom, 1));
+  transform-origin: top center;
+}
+
+#avatar-image-fade {
+  /* Sits exactly on the base img: height-fill, width auto (the outgoing
+   * image keeps its own aspect), and `left` set at swap time from the
+   * base img's live position — the frame anchors that img by geometry
+   * (column modes pin it to a screen edge), and a static CSS position
+   * can only ever match one of those anchors. inset:0 would stretch the
+   * image instead. */
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+
+/* ==========================================================================
+   The conversation panel — one treatment, geometry-specific shape.
+   ========================================================================== */
+
+/* Treatment (glass) + stacked geometry (bottom-docked at a fixed third
+   of the height — two-thirds avatar above). Sizing goes through
+   flex-basis, NOT height: .chat carries flex:1 from layout.css and
+   flex-basis wins over height in a column flex container. */
+body.avatar-on.avatar-in-conversation .chat {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border-radius: 0;
+  margin-top: auto;
+  margin-inline: 0;
+  margin-bottom: 0;
+  flex: 0 0 34%;
+}
+
+/* Stacked-view typography knobs (per-install, set by avatar.js as body
+   CSS vars): text scale re-derives the font-size tokens INSIDE the
+   message list; spacing scales line height (floored for readability)
+   and the gap between messages. Scoped to the stacked presentation —
+   narrow viewports and visual-novel lock; the column keeps the
+   conversation's normal sizing. */
+body.avatar-on[data-avatar-geometry="stacked"] #messages {
+  /* The avatar knobs multiply the GLOBAL text/line-height factors
+     (General Settings accessibility scales) — local on top of global,
+     never overriding it. */
+  --font-size-xs: calc(
+    11px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --font-size-sm: calc(
+    13px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --font-size-md: calc(
+    14px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --font-size-base: calc(
+    16px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --font-size-lg: calc(
+    18px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --font-size-xl: calc(
+    20px * var(--avatar-text-scale, 1) * var(--ui-text-scale, 1)
+  );
+  --line-height: max(
+    1.15,
+    calc(1.7 * var(--avatar-msg-spacing, 1) * var(--ui-line-height, 1))
+  );
+  gap: calc(var(--sp-3) * var(--avatar-msg-spacing, 1));
+}
+
+/* Column geometry: the panel becomes a full-height column pinned to one
+   edge — transparent (the avatar stays visible behind the text; the
+   conversation reads as floating over the scene, not boxed off). Width
+   is the per-install --avatar-col-frac var (default 60%, mirroring
+   avatar-vrm.js's framing math). flex:1 restores the fill behavior the
+   stacked basis turned off. avatar.js owns the breakpoint — no media
+   query here. */
+body.avatar-on.avatar-in-conversation[data-avatar-geometry="column"] .chat {
+  margin-top: 0;
+  margin-bottom: 0;
+  margin-inline: 0;
+  flex: 1 1 auto;
+  width: min(var(--avatar-col-frac, 60%), 960px);
+  background: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+body.avatar-on.avatar-in-conversation[data-avatar-geometry="column"][data-avatar-side="left"] .chat {
+  margin-left: auto;
+  border-radius: 12px 0 0 12px;
+}
+
+body.avatar-on.avatar-in-conversation[data-avatar-geometry="column"][data-avatar-side="right"] .chat {
+  margin-right: auto;
+  border-radius: 0 12px 12px 0;
+}
+
+/* Column geometry: the sprite centers in the AVATAR AREA (the whole
+   pane minus the chat column), not at the screen edge. The frame stays
+   full-width and centered — the VRM canvas sizes itself off the frame's
+   clientWidth and runs its own column-shift framing, so shrinking or
+   padding the frame would double-offset the 3D view. A full-column
+   inline margin on the img shifts the flex-centered sprite by half the
+   column width — pane center to area center (margin percentages resolve
+   against the parent; a transform would resolve against the img). */
+body.avatar-on.avatar-in-conversation[data-avatar-geometry="column"][data-avatar-side="left"] .avatar-frame img {
+  margin-inline-end: min(var(--avatar-col-frac, 60%), 960px);
+}
+
+body.avatar-on.avatar-in-conversation[data-avatar-geometry="column"][data-avatar-side="right"] .avatar-frame img {
+  margin-inline-start: min(var(--avatar-col-frac, 60%), 960px);
+}
+
+/* Settings fragment preview */
+.avatar-settings-preview {
+  margin: 0.5rem 0;
+  max-width: 220px;
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.avatar-settings-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+}

@@ -75,10 +75,4 @@ The version numbers above are read from each package's `deno.json` at site build
 
 Inside a running Psycheros, the chat-header chip, launcher dashboard, and `/api/health` JSON all surface the version the daemon was *built with*, which may differ from the latest tag for a few minutes during a release sweep or for the lifetime of a container that hasn't been restarted after an upgrade.
 
-## Release process
-
-Releases happen in **sweeps** — one ritual evaluates all five packages and cuts the tags that have moved. The canonical procedure lives in [`runbooks/psyops-curated-release.md`](https://github.com/PsycherosAI/Psycheros/blob/main/runbooks/psyops-curated-release.md) (private), but the user-facing shape is:
-
-- Each released tag carries a **CHANGELOG entry** as its GitHub release notes (auto-extracted from the per-package `CHANGELOG.md`).
-- The five packages have **independent semver lineages**. A release sweep may bump some packages and leave others unchanged.
-- Docker images on the **`psycheros`** package are tagged `<semver>` plus `latest`; the **`psycheros-staging`** image stream is push-driven and isn't part of the public release surface.
+Each release tag's notes are its CHANGELOG entry — the release-notes and CHANGELOG links in the table lead to the same text in different places.

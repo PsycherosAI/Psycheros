@@ -87,6 +87,16 @@ const INACTIVITY_TICK_CRON = "* * * * *";
  */
 const INACTIVITY_MAX_CONSECUTIVE_FAILURES = 3;
 
+/**
+ * Scheduler attempts per pulse execution. In-turn retries (LLM client +
+ * EntityTurn) already absorb second-scale blips; this layer recovers the
+ * pulse when the whole turn dies — minutes-scale provider outages, tool
+ * crashes. Attempts space by the scheduler's retry backoff, so a routine
+ * pulse survives an outage of roughly five minutes before the run
+ * dead-letters.
+ */
+const PULSE_JOB_MAX_ATTEMPTS = 3;
+
 /** Pulse trigger sources, recorded in the job_runs payload. */
 export type PulseTriggerSource =
   | "cron"
@@ -146,6 +156,9 @@ export interface PulseEngineConfig {
   discordSettings?: () => DiscordSettings | undefined;
   homeSettings?: () => HomeSettings | undefined;
   imageGenSettings?: () => ImageGenSettings | undefined;
+  voiceSettings?: () =>
+    | import("../llm/voice-settings.ts").VoiceSettings
+    | undefined;
   lovenseSettings?: () => LovenseSettings | undefined;
   buttplugSettings?: () => ButtplugSettings | undefined;
   bleSettings?: () => import("../llm/ble-settings.ts").BLESettings | undefined;
@@ -163,18 +176,17 @@ export interface PulseEngineConfig {
    */
   persistentReasoningInterTurns?: () => number | undefined;
   pluginManager?: import("../plugins/mod.ts").PluginManager;
-  /** Live getter for the current flux manager — the modulation tools
-   * (`pay_attention` / `mindfulness` / `tune_attention`) on classic pulse
-   * turns read it through EntityConfig. MUST be a fire-time getter: the
+  /** Live getter for the current flux manager — the modulation tool
+   * (`mindfulness`) on classic pulse turns reads it through
+   * EntityConfig. MUST be a fire-time getter: the
    * engine is constructed before any flux start can exist, so a
    * construction-time capture is undefined forever. */
   fluxManager?: () =>
     | import("../../../entity-flux/src/mod.ts").FluxManager
     | undefined;
-  /** The flux MODE line for pulse turns (see computeFluxModeNote,
-   * routes.ts) — keeps autonomous turns from hallucinating an active
-   * subconscious while the State is off. */
-  fluxModeNote?: () => string | undefined;
+  /** The Flux block for pulse turns (see flux/mode-note.ts), asked per
+   * conversation — off everywhere but the one hosting Flux. */
+  fluxModeNote?: (conversationId: string | undefined) => string | undefined;
 }
 
 // =============================================================================
@@ -232,6 +244,18 @@ export class PulseEngine {
     }
 
     console.log(`[Pulse] Engine started with ${pulses.length} active pulse(s)`);
+  }
+
+  /**
+   * Re-define every enabled pulse's schedule. Called when the display
+   * timezone changes: schedule definitions compare their timezone, so
+   * re-defining recomputes each `next_fire_at` in the new zone.
+   */
+  resyncSchedules(): void {
+    const pulses = this.db.listPulses({ enabled: true });
+    for (const pulse of pulses) {
+      this.registerTriggers(pulse);
+    }
   }
 
   /**
@@ -310,7 +334,7 @@ export class PulseEngine {
         payload,
         runAt: pulse.runAt,
         catchupPolicy: "fire_once_then_align",
-        maxAttempts: 1,
+        maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
       });
       return;
     }
@@ -325,7 +349,7 @@ export class PulseEngine {
         payload,
         cronExpr: INACTIVITY_TICK_CRON,
         catchupPolicy: "skip_missed",
-        maxAttempts: 1,
+        maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
       });
       return;
     }
@@ -338,7 +362,7 @@ export class PulseEngine {
         payload,
         intervalSeconds: pulse.intervalSeconds,
         catchupPolicy: "skip_missed",
-        maxAttempts: 1,
+        maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
       });
       return;
     }
@@ -352,7 +376,7 @@ export class PulseEngine {
         randomMinSeconds: pulse.randomIntervalMin,
         randomMaxSeconds: pulse.randomIntervalMax,
         catchupPolicy: "skip_missed",
-        maxAttempts: 1,
+        maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
       });
       return;
     }
@@ -375,8 +399,11 @@ export class PulseEngine {
       handler,
       payload,
       cronExpr: pulse.cronExpression ?? "0 * * * *",
+      // Null timezone = legacy UTC-shifted cron (saved before
+      // timezone-aware scheduling); a zone = local wall-clock, DST-aware.
+      timezone: pulse.scheduleTimezone ?? null,
       catchupPolicy: "skip_missed",
-      maxAttempts: 1,
+      maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
     });
   }
 
@@ -485,7 +512,7 @@ export class PulseEngine {
     const job = this.scheduler.enqueue({
       handler: "pulse.execute",
       payload: { pulseId, triggerSource, chainDepth, parentRunId },
-      maxAttempts: 1,
+      maxAttempts: PULSE_JOB_MAX_ATTEMPTS,
     });
     // Manual / webhook / filesystem triggers are user-driven; the user
     // shouldn't wait up to the tick interval for execution to start.
@@ -724,6 +751,24 @@ export class PulseEngine {
   }
 
   /**
+   * Whether this pulse's prompt is still the conversation's LATEST message
+   * of any role — true on a scheduler re-attempt whose earlier attempt died
+   * mid-generation right after persisting the prompt, false once anything
+   * followed it. Crucially, "anything" includes the earlier firing's own
+   * reply: a recurring pulse reuses its id on every firing, so checking the
+   * latest USER message (the old shape) false-positived every second
+   * consecutive firing as a retry and silently skipped posting its prompt.
+   */
+  private pulsePromptAlreadyPersisted(
+    conversationId: string,
+    pulseId: string,
+  ): boolean {
+    const last = this.db.getMessagesPaginated(conversationId, { limit: 25 })
+      .messages.at(-1);
+    return last?.role === "user" && last?.pulseId === pulseId;
+  }
+
+  /**
    * The agentic loop — same shape as before, just with explicit
    * job_id-based bookkeeping. The scheduler tracks status/duration; this
    * function focuses on streaming and broadcasting.
@@ -810,6 +855,15 @@ export class PulseEngine {
       })`,
     );
 
+    // A scheduler re-attempt must not re-persist the pulse prompt (nor
+    // repeat the visible-mode broadcast): when a previous attempt already
+    // wrote this pulse's prompt as the conversation's latest user message,
+    // EntityTurn retry mode reuses that stored row. If the earlier attempt
+    // died before persisting, the check misses and this attempt persists
+    // normally.
+    const isRetryAttempt = conversationId !== null &&
+      this.pulsePromptAlreadyPersisted(conversationId, pulse.id);
+
     const entityConfig: EntityConfig = {
       projectRoot: this.config.projectRoot,
       dataRoot: this.config.dataRoot,
@@ -822,6 +876,7 @@ export class PulseEngine {
       discordSettings: this.config.discordSettings?.(),
       homeSettings: this.config.homeSettings?.(),
       imageGenSettings: this.config.imageGenSettings?.(),
+      voiceSettings: this.config.voiceSettings?.(),
       lovenseSettings: this.config.lovenseSettings?.(),
       buttplugSettings: this.config.buttplugSettings?.(),
       bleSettings: this.config.bleSettings?.(),
@@ -834,7 +889,7 @@ export class PulseEngine {
         .persistentReasoningInterTurns?.(),
       pluginManager: this.config.pluginManager,
       fluxManager: this.config.fluxManager?.(),
-      fluxModeNote: this.config.fluxModeNote?.(),
+      fluxModeNote: this.config.fluxModeNote?.(conversationId ?? undefined),
     };
 
     const turn = new EntityTurn(
@@ -845,7 +900,7 @@ export class PulseEngine {
     );
 
     // Broadcast the Pulse prompt message to the chat in real time
-    if (pulse.chatMode === "visible" && conversationId) {
+    if (pulse.chatMode === "visible" && conversationId && !isRetryAttempt) {
       try {
         const pulseMsg: Message = {
           id: crypto.randomUUID(),
@@ -873,7 +928,9 @@ export class PulseEngine {
         const chunk of turn.process(conversationId!, pulse.promptText, {
           pulseId: pulse.id,
           pulseName: pulse.name,
+          retry: isRetryAttempt,
           skipStickyDecrement: true,
+          skipTriggerScan: true,
         })
       ) {
         if (this.abortedPulses.has(pulse.id)) {

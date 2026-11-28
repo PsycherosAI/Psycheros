@@ -3,9 +3,9 @@
  *
  * As OpenCode runs, each meaningful event in its stdout stream is broadcast
  * via the Psycheros SSE channel (`/api/events`) to any open workspace window.
- * The user can click the `>_` FAB and watch the entity↔OpenCode exchange
- * unfold in real time, instead of seeing it appear all at once after the
- * session completes.
+ * The user can open the session from the workspace list and watch the
+ * entity↔OpenCode exchange unfold in real time, instead of seeing it
+ * appear all at once after the session completes.
  *
  * Ephemeral principle: workspace transcript is NOT stored in the `messages`
  * table. Events go to live SSE only. The load-bearing artifacts (briefing,
@@ -254,8 +254,8 @@ export function broadcastWorkspaceEvent(
  * Broadcast a stall transition. Fired by the supervisor's heartbeat watchdog
  * when an active session has emitted no JSON events for the stall threshold
  * (~90s) and isn't waiting on a user query or approval. Surfaces in the UI as
- * the FAB switching to its stalled state; clears via `broadcastWorkspaceResumed`
- * when events flow again.
+ * the state sub-bar's `stalled` segment; clears via
+ * `broadcastWorkspaceResumed` when events flow again.
  */
 export function broadcastWorkspaceStalled(
   conversationId: string,

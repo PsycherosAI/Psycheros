@@ -25,6 +25,7 @@ export {
   createDefaultClient,
   createWorkerClient,
   LLMClient,
+  WORKER_MAX_TOKENS,
 } from "./client.ts";
 
 // Re-export provider presets and profile types
@@ -105,6 +106,7 @@ export {
 
 // Re-export Image Gen settings
 export type {
+  CaptionerConfig,
   CaptioningGeminiSettings,
   CaptioningOpenRouterSettings,
   CaptioningProvider,
@@ -116,9 +118,12 @@ export type {
   ImageGenSettings,
 } from "./image-gen-settings.ts";
 export {
+  getActiveCaptioning,
+  getCaptioningFor,
   getDefaultImageGenSettings,
   loadImageGenSettings,
   maskImageGenSettings,
+  preserveCaptionerKeys,
   saveImageGenSettings,
 } from "./image-gen-settings.ts";
 

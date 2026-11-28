@@ -8,7 +8,7 @@
 import type { ToolResult } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
 import type { DiscordSettings } from "../llm/discord-settings.ts";
-import { resolveDiscordImagePath } from "./discord-image-path.ts";
+import { resolveEntityImageMediaPath } from "./discord-image-path.ts";
 import { withConversationLock } from "../utils/conversation-lock.ts";
 
 /**
@@ -160,7 +160,10 @@ export const sendDiscordDmTool: Tool = {
         const relativePath = imagePath.trim();
         let resolved;
         try {
-          resolved = resolveDiscordImagePath(ctx.config.dataRoot, relativePath);
+          resolved = await resolveEntityImageMediaPath(
+            ctx.config.dataRoot,
+            relativePath,
+          );
         } catch (error) {
           return {
             toolCallId: ctx.toolCallId,

@@ -8,14 +8,24 @@
  */
 
 import { join } from "@std/path";
+import JSZip from "jszip";
 import type { ToolResult } from "../types.ts";
 import type { Tool, ToolContext } from "./types.ts";
 import type {
   CommonImageGenParams,
   ImageGenConfig,
 } from "../llm/image-gen-settings.ts";
+import { getActiveCaptioning } from "../llm/image-gen-settings.ts";
+import {
+  generatedFullsDir,
+  loadImageLibrarySettings,
+  resolveEntityImagePath,
+  thumbsDir,
+} from "../image-library/mod.ts";
 import { captionImageDual } from "./describe-image.ts";
 import { generateThumbnail } from "../utils/thumbnail.ts";
+import { resolveSnapshot } from "./snapshot.ts";
+import type { SnapshotRef } from "./snapshot.ts";
 
 // =============================================================================
 // Tool Definition
@@ -89,6 +99,34 @@ export const generateImageTool: Tool = {
   },
   execute,
 };
+
+/** The snapshot option, grafted onto the definition per request when the
+ * avatar or scenes system is on (the loop's clone pattern — the base
+ * schema and the Settings UI stay snapshot-free on bare installs). */
+export function withSnapshotOption(def: typeof generateImageTool.definition) {
+  const params = def.function.parameters as {
+    properties: Record<string, unknown>;
+  };
+  return {
+    ...def,
+    function: {
+      ...def.function,
+      description: def.function.description +
+        "\n\nsnapshot: set true to photograph this moment — the staged scene's current image and my worn look's reference image ride as references, so the place and I come out right. When the user belongs in the picture, their anchor rides too (add its ID to anchor_ids). No scene staged is fine (I am the reference); a look without a reference image, or a staged scene without an image, is not — the tool tells me exactly what's missing and how to substitute (anchor_ids, or description) instead of generating something untrue.",
+      parameters: {
+        ...def.function.parameters,
+        properties: {
+          ...params.properties,
+          snapshot: {
+            type: "boolean",
+            description:
+              "Set true to photograph this moment — the staged scene's image and my worn look's reference image ride as references.",
+          },
+        },
+      },
+    },
+  };
+}
 
 // =============================================================================
 // OpenRouter Provider
@@ -400,6 +438,55 @@ function mapToImageSize(width: number): string {
   return "1K"; // default
 }
 
+interface GeminiGenerateResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<Record<string, unknown>>;
+    };
+    finishReason?: string;
+  }>;
+}
+
+/**
+ * POST to the Gemini generateContent endpoint and parse the JSON response,
+ * retrying transient transport failures. Google's serving layer occasionally
+ * drops the connection mid-response ("error reading a body from connection",
+ * surfaced as TypeError by Deno/hyper) — an immediate retry succeeds, and
+ * without one the whole generation is lost mid-turn. HTTP-level API errors
+ * (4xx/5xx bodies) throw plain Errors and surface immediately.
+ */
+async function fetchGeminiJson(
+  url: string,
+  reqBody: Record<string, unknown>,
+  apiKey: string,
+): Promise<GeminiGenerateResponse> {
+  const maxAttempts = 3;
+  for (let attempt = 1;; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": sanitizeHeaderValue(apiKey),
+        },
+        body: JSON.stringify(reqBody),
+      });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`Gemini API error (${response.status}): ${errorText}`);
+      }
+      return await response.json() as GeminiGenerateResponse;
+    } catch (error) {
+      if (!(error instanceof TypeError) || attempt >= maxAttempts) throw error;
+      console.warn(
+        `[ImageGen] Gemini: transient transport error on attempt ${attempt}, retrying:`,
+        String(error),
+      );
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+    }
+  }
+}
+
 async function generateViaGemini(
   config: ImageGenConfig,
   prompt: string,
@@ -480,28 +567,7 @@ async function generateViaGemini(
     },
   };
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": sanitizeHeaderValue(settings.apiKey),
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Gemini API error (${response.status}): ${errorText}`);
-  }
-
-  const data = await response.json() as {
-    candidates?: Array<{
-      content?: {
-        parts?: Array<Record<string, unknown>>;
-      };
-      finishReason?: string;
-    }>;
-  };
+  const data = await fetchGeminiJson(url, body, settings.apiKey);
 
   if (!data.candidates || data.candidates.length === 0) {
     throw new Error("Gemini returned no candidates in the response");
@@ -1076,6 +1142,7 @@ async function execute(
     user_image_path,
     input_image_path,
     aspect_ratio,
+    snapshot,
   } = args as {
     generator_id: string;
     prompt: string;
@@ -1084,6 +1151,7 @@ async function execute(
     user_image_path?: string;
     input_image_path?: string;
     aspect_ratio?: string;
+    snapshot?: boolean;
   };
 
   // Get image gen settings from config
@@ -1120,6 +1188,50 @@ async function execute(
   }
 
   const dataRoot = ctx.config.dataRoot;
+
+  // Snapshot mode: photograph this moment — the staged scene's displayed
+  // image and the worn look's reference ride as the first references.
+  // The gap matrix (owner's ruling): an absent element is truthfully
+  // omitted, a present-but-unreferenceable element is a gap, one gap
+  // teaches the substitution, two gaps is broken setup.
+  const snapshotRefs: SnapshotRef[] = [];
+  let snapshotSceneAbsent = false;
+  if (snapshot) {
+    const snap = await resolveSnapshot(dataRoot, ctx.conversationId);
+    if (snap.sceneGap && snap.avatarGap) {
+      return {
+        toolCallId: ctx.toolCallId,
+        content:
+          "Error: no snapshot — the staged scene has no image and my worn look has no reference image, so nothing true about this moment could ride along. The user can fix this: the scene needs its base image (Settings > Stage > Scenes) and the look needs a reference image (the look's settings, under Snapshot reference). If they want an image anyway, I can generate without the snapshot, passing anchor_ids and describing both the place and myself.",
+        isError: true,
+      };
+    }
+    if (snap.avatarGap) {
+      return {
+        toolCallId: ctx.toolCallId,
+        content:
+          "No snapshot — I have no reference image of myself for this (avatars are off, nothing is worn, or this look has no reference). " +
+          "To include myself truthfully: pass anchor_ids of me (and of the user, if they belong in the picture), or describe our appearances in the prompt. " +
+          "If a look is worn without a reference, the user can upload one in the look's settings (Snapshot reference). " +
+          "Or generate without the snapshot.",
+        isError: true,
+      };
+    }
+    if (snap.sceneGap) {
+      return {
+        toolCallId: ctx.toolCallId,
+        content:
+          "No snapshot — the scene staged in this conversation has no image (no base, and the staged variation is imageless). " +
+          "To include the place truthfully: describe it in the prompt, or stage a variation that carries an image. " +
+          "The user can upload the scene's base image in Settings > Stage > Scenes. " +
+          "Or generate without the snapshot.",
+        isError: true,
+      };
+    }
+    if (snap.sceneRef) snapshotRefs.push(snap.sceneRef);
+    if (snap.avatarRef) snapshotRefs.push(snap.avatarRef);
+    snapshotSceneAbsent = !snap.sceneRef;
+  }
 
   // Load anchor images if provided
   const anchorImages: Array<{ data: string; mediaType: string }> = [];
@@ -1162,8 +1274,12 @@ async function execute(
   let userImage: { data: string; mediaType: string } | undefined;
   if (user_image_path) {
     try {
-      // user_image_path is relative to .psycheros/
-      const filePath = join(dataRoot, ".psycheros", user_image_path);
+      const filePath = await resolveEntityImagePath(
+        user_image_path,
+        dataRoot,
+        await loadImageLibrarySettings(dataRoot),
+      );
+      if (!filePath) throw new Error("file not found");
       const fileData = await Deno.readFile(filePath);
       const base64 = uint8ToBase64(fileData);
       const mediaType = getMediaType(user_image_path);
@@ -1183,7 +1299,12 @@ async function execute(
   let inputImage: { data: string; mediaType: string } | undefined;
   if (input_image_path) {
     try {
-      const filePath = join(dataRoot, ".psycheros", input_image_path);
+      const filePath = await resolveEntityImagePath(
+        input_image_path,
+        dataRoot,
+        await loadImageLibrarySettings(dataRoot),
+      );
+      if (!filePath) throw new Error("file not found");
       const fileData = await Deno.readFile(filePath);
       const base64 = uint8ToBase64(fileData);
       const mediaType = getMediaType(input_image_path);
@@ -1207,92 +1328,53 @@ async function execute(
 
     let result: { imageData: string; mediaType: string };
 
-    // Venice drops image references (inpaint deprecated May 2025). I track
-    // whether any were provided so I can note it in the tool result.
-    const veniceDroppedImages = generator.provider === "venice" &&
-      (anchorImages.length > 0 || userImage || inputImage);
+    // Prompt-only providers drop image references. I track whether any
+    // were provided so I can note it in the tool result.
+    const promptOnlyDroppedImages =
+      ["venice", "novelai", "sdwebui", "comfyui"].includes(
+        generator.provider,
+      ) &&
+      (snapshotRefs.length > 0 || anchorImages.length > 0 || userImage ||
+        inputImage);
+
+    // Snapshot references ride FIRST — the gateway keeps the first two,
+    // and the scene + the self ARE the snapshot. Explicit anchors follow.
+    const allAnchors = [
+      ...snapshotRefs.map((r) => ({ data: r.data, mediaType: r.mediaType })),
+      ...anchorImages,
+    ];
 
     // This gateway contract accepts at most two reference images; overflow
     // was truncated by chronological priority (anchors, then attachment).
     const gatewayDroppedImages = generator.provider === "gateway" &&
-      (anchorImages.length + (userImage ? 1 : 0) + (inputImage ? 1 : 0) > 2);
+      (allAnchors.length + (userImage ? 1 : 0) + (inputImage ? 1 : 0) > 2);
 
     const gatewayIgnoredNegative = generator.provider === "gateway" &&
       !!negative_prompt;
 
-    switch (generator.provider) {
-      case "openrouter":
-        result = await generateViaOpenRouter(
-          generator,
-          prompt,
-          negative_prompt,
-          anchorImages,
-          userImage,
-          inputImage,
-        );
-        break;
-      case "gemini":
-        result = await generateViaGemini(
-          generator,
-          prompt,
-          negative_prompt,
-          anchorImages,
-          userImage,
-          inputImage,
-        );
-        break;
-      case "venice":
-        result = await generateViaVenice(
-          generator,
-          prompt,
-          negative_prompt,
-        );
-        break;
-      case "nanogpt":
-        result = await generateViaNanoGPT(
-          generator,
-          prompt,
-          negative_prompt,
-          anchorImages,
-          userImage,
-          inputImage,
-        );
-        break;
-      case "gateway":
-        result = await generateViaGateway(
-          generator,
-          prompt,
-          negative_prompt,
-          anchorImages,
-          userImage,
-          inputImage,
-        );
-        break;
-      case "comfyui":
-        return {
-          toolCallId: ctx.toolCallId,
-          content: "Error: ComfyUI provider is not yet implemented.",
-          isError: true,
-        };
-      case "native":
-        return {
-          toolCallId: ctx.toolCallId,
-          content:
-            "Error: Native image generation provider is not yet implemented.",
-          isError: true,
-        };
-      default:
-        return {
-          toolCallId: ctx.toolCallId,
-          content: `Error: Unknown provider '${generator.provider}'.`,
-          isError: true,
-        };
+    try {
+      result = await dispatchProvider(
+        generator,
+        prompt,
+        negative_prompt,
+        allAnchors,
+        userImage,
+        inputImage,
+      );
+    } catch (err) {
+      return {
+        toolCallId: ctx.toolCallId,
+        content: `Error: ${err instanceof Error ? err.message : String(err)}`,
+        isError: true,
+      };
     }
 
-    // Save the generated image to disk
+    // Save the generated image to the decoupled image library — fulls live
+    // in the (possibly external) library; thumbs on the light side.
     const ext = getExtensionFromMediaType(result.mediaType);
-    const filename = `${crypto.randomUUID()}.${ext}`;
-    const generatedDir = join(dataRoot, ".psycheros", "generated-images");
+    const filename = `${crypto.randomUUID()}_full.${ext}`;
+    const librarySettings = await loadImageLibrarySettings(dataRoot);
+    const generatedDir = generatedFullsDir(dataRoot, librarySettings);
     await Deno.mkdir(generatedDir, { recursive: true });
     const filePath = join(generatedDir, filename);
     const imageBytes = Uint8Array.from(
@@ -1304,7 +1386,10 @@ async function execute(
     try {
       await generateThumbnail(
         filePath,
-        join(generatedDir, "thumbs", `${filename}.webp`),
+        join(
+          thumbsDir(dataRoot, "generated"),
+          `${filename.replace(/\.[^.]+$/, "")}.webp`,
+        ),
       );
     } catch (thumbError) {
       console.warn("[ImageGen] Thumbnail generation failed:", thumbError);
@@ -1313,7 +1398,9 @@ async function execute(
     // Auto-caption the generated image if captioning is configured
     let description: string | undefined;
     let shortDescription: string | undefined;
-    const captioningSettings = ctx.config.imageGenSettings?.captioning;
+    const captioningSettings = ctx.config.imageGenSettings
+      ? getActiveCaptioning(ctx.config.imageGenSettings)
+      : undefined;
     if (captioningSettings?.provider) {
       try {
         const caption = await captionImageDual(
@@ -1355,13 +1442,24 @@ async function execute(
     resultText +=
       `\n\nFile path (use verbatim for the send_discord_dm / act_in_discord image_path argument): ${relativeFilePath}`;
 
-    if (veniceDroppedImages) {
+    if (snapshot) {
+      resultText += `\n\nSnapshot references: ${
+        snapshotRefs.map((r) => r.label).join(" and ")
+      } rode as reference images.`;
+      if (snapshotSceneAbsent) {
+        resultText +=
+          " No scene is staged in this conversation — I was the only reference; if the where matters, it comes from the prompt.";
+      }
+    }
+
+    if (promptOnlyDroppedImages) {
       resultText +=
-        "\n\nNote: Venice AI does not currently support image input " +
-        "(inpaint was deprecated May 2025). The request was processed as " +
-        "text-to-image only; provided anchor_ids, user_image_path, and " +
-        "input_image_path were ignored. If image-reference-based generation " +
-        "is needed, choose a different generator.";
+        "\n\nNote: This generator (text-to-image only — Venice, NovelAI, " +
+        "SD-WebUI, and ComfyUI generators accept no image input) processed " +
+        "the request from the prompt alone; provided anchor_ids, " +
+        "user_image_path, and input_image_path were ignored. If " +
+        "image-reference-based generation is needed, choose a different " +
+        "generator.";
     }
 
     if (gatewayDroppedImages) {
@@ -1444,7 +1542,7 @@ export function getMediaType(filename: string): string {
   }
 }
 
-function getExtensionFromMediaType(mediaType: string): string {
+export function getExtensionFromMediaType(mediaType: string): string {
   switch (mediaType) {
     case "image/png":
       return "png";
@@ -1457,4 +1555,471 @@ function getExtensionFromMediaType(mediaType: string): string {
     default:
       return "png";
   }
+}
+
+// =============================================================================
+// NovelAI Provider
+// =============================================================================
+
+/**
+ * Generate through NovelAI's native API. Text-to-image only — anchor/user/
+ * input images are dropped (the Venice pattern; execute() appends the note).
+ *
+ * The API is its own shape: the prompt is duplicated into V4/V4.5/V5 caption
+ * structures, scalar parameters appear BOTH at parameters.* and in a nested
+ * parameters.params object, and the response is a ZIP containing
+ * image_0.png. See image.novelai.net/docs.
+ */
+async function generateViaNovelAI(
+  config: ImageGenConfig,
+  prompt: string,
+  negativePrompt: string | undefined,
+): Promise<{ imageData: string; mediaType: string }> {
+  const settings = config.settings.novelai;
+  if (!settings?.apiKey) {
+    throw new Error("NovelAI settings not configured for this generator");
+  }
+
+  const baseUrl = (settings.baseUrl || "https://image.novelai.net").trim()
+    .replace(/\/+$/, "");
+  const params = config.settings.params;
+  const model = settings.model || "nai-diffusion-4-5-full";
+  const width = params.width || 1024;
+  const height = params.height || 1024;
+  const steps = Math.min(Math.max(params.steps || 28, 1), 50);
+  const uc = negativePrompt ?? params.negative_prompt ?? "";
+  const seed = Math.floor(Math.random() * 4294967295);
+  // The nsfw toggle maps to NovelAI's undesired-content preset: Heavy (0)
+  // suppresses sexual content, Light (1) keeps quality negatives only.
+  const ucPreset = config.nsfw ? 1 : 0;
+  // v4.5 and v5 families default to cfg_rescale 0.6; v3/v4 run 0.
+  const cfgRescale = /-(4-5|5)/.test(model) ? 0.6 : 0;
+
+  const scalarParams = {
+    width,
+    height,
+    scale: 5,
+    sampler: "k_euler_ancestral",
+    steps,
+    n_samples: 1,
+    ucPreset,
+    uc,
+    seed,
+    cfg_rescale: cfgRescale,
+  };
+
+  const body = {
+    input: prompt,
+    model,
+    action: "generate",
+    parameters: {
+      ...scalarParams,
+      params: scalarParams,
+      params_version: 3,
+      characterPrompts: [],
+      v4_prompt: {
+        caption: { base_caption: prompt, char_captions: [] },
+        use_coords: false,
+        use_order: true,
+      },
+      v4_negative_prompt: {
+        caption: { base_caption: uc, char_captions: [] },
+        use_coords: false,
+        use_order: true,
+      },
+      legacy: false,
+      legacy_v3_extend: false,
+      qualityToggle: false,
+    },
+  };
+
+  const response = await fetch(`${baseUrl}/ai/generate-image`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${sanitizeHeaderValue(settings.apiKey)}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    let errorText = await response.text();
+    try {
+      errorText = (JSON.parse(errorText) as { message?: string }).message ??
+        errorText;
+    } catch { /* not JSON — use raw */ }
+    throw new Error(`NovelAI API error (${response.status}): ${errorText}`);
+  }
+
+  // The response is a ZIP containing image_0.png.
+  const zip = await JSZip.loadAsync(await response.arrayBuffer());
+  const entry = zip.file("image_0.png") ??
+    Object.values(zip.files).find((f) => !f.dir);
+  if (!entry) {
+    throw new Error("NovelAI returned no image in the response");
+  }
+  return {
+    imageData: await entry.async("base64"),
+    mediaType: "image/png",
+  };
+}
+
+// =============================================================================
+// SD-WebUI Provider (AUTOMATIC1111 / Forge / reForge)
+// =============================================================================
+
+/** Local WebUI installs speak a simple txt2img REST shape. Text-to-image
+ * only — image references are dropped (execute() appends the note). */
+async function generateViaSdWebUi(
+  config: ImageGenConfig,
+  prompt: string,
+  negativePrompt: string | undefined,
+): Promise<{ imageData: string; mediaType: string }> {
+  const settings = config.settings.sdwebui;
+  if (!settings?.baseUrl) {
+    throw new Error("SD-WebUI settings not configured for this generator");
+  }
+
+  const baseUrl = settings.baseUrl.trim().replace(/\/+$/, "");
+  const params = config.settings.params;
+
+  const body: Record<string, unknown> = {
+    prompt,
+    negative_prompt: negativePrompt ?? params.negative_prompt ?? "",
+    width: params.width || 1024,
+    height: params.height || 1024,
+    steps: params.steps || 30,
+    cfg_scale: 7,
+    sampler_name: "Euler a",
+    seed: -1,
+  };
+  if (settings.model) {
+    body.override_settings = { sd_model_checkpoint: settings.model };
+  }
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (settings.apiKey) {
+    headers["Authorization"] = `Bearer ${sanitizeHeaderValue(settings.apiKey)}`;
+  }
+
+  const response = await fetch(`${baseUrl}/sdapi/v1/txt2img`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`SD-WebUI API error (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json() as { images?: string[] };
+  if (!data.images || data.images.length === 0) {
+    throw new Error("SD-WebUI returned no images in the response");
+  }
+  return {
+    imageData: data.images[0],
+    mediaType: "image/png",
+  };
+}
+
+// =============================================================================
+// ComfyUI Provider
+// =============================================================================
+
+/** Submit a built-in vanilla text-to-image workflow (API format), poll
+ * /history, and fetch the output via /view — the REST path, no WebSocket.
+ * Text-to-image only — image references are dropped (execute() notes it). */
+/** Substitute ComfyUI workflow placeholders. A string whose ENTIRE value
+ * is a placeholder becomes the typed value (so `"{{width}}"` becomes a
+ * number); placeholders embedded in longer strings are text-replaced.
+ * `{{seed}}` gets a fresh random value each run. */
+function substituteComfyPlaceholders(
+  node: unknown,
+  values: Record<string, string | number>,
+): unknown {
+  if (typeof node === "string") {
+    if (node in values) return values[node];
+    let out = node;
+    for (const [k, v] of Object.entries(values)) {
+      out = out.split(k).join(String(v));
+    }
+    return out;
+  }
+  if (Array.isArray(node)) {
+    return node.map((n) => substituteComfyPlaceholders(n, values));
+  }
+  if (node && typeof node === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node)) {
+      out[k] = substituteComfyPlaceholders(v, values);
+    }
+    return out;
+  }
+  return node;
+}
+
+async function generateViaComfyUi(
+  config: ImageGenConfig,
+  prompt: string,
+  negativePrompt: string | undefined,
+): Promise<{ imageData: string; mediaType: string }> {
+  const settings = config.settings.comfyui;
+  // Legacy stub configs carried serverUrl; tolerate it for the base URL.
+  const baseUrl = (settings?.baseUrl || settings?.serverUrl || "").trim()
+    .replace(/\/+$/, "");
+  if (!baseUrl) {
+    throw new Error("ComfyUI settings not configured for this generator");
+  }
+
+  const params = config.settings.params;
+  const clientId = crypto.randomUUID();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (settings?.apiKey) {
+    headers["Authorization"] = `Bearer ${sanitizeHeaderValue(settings.apiKey)}`;
+  }
+
+  const customWorkflow = settings?.workflow?.trim();
+  let workflow: Record<string, unknown>;
+  if (customWorkflow) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(customWorkflow);
+    } catch (err) {
+      throw new Error(
+        "Custom ComfyUI workflow is not valid JSON: " +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
+    // The user's own graph (ComfyUI "Save (API Format)"), with placeholders
+    // where the parts we control go. Without a {{prompt}} slot there is
+    // nothing to inject — fail loudly rather than generate stale text.
+    if (!customWorkflow.includes("{{prompt}}")) {
+      throw new Error(
+        "Custom ComfyUI workflow has no {{prompt}} placeholder — add it where the prompt belongs (ComfyUI: Save (API Format), placeholders in quotes)",
+      );
+    }
+    workflow = substituteComfyPlaceholders(parsed, {
+      "{{prompt}}": prompt,
+      "{{negative_prompt}}": negativePrompt ??
+        params.negative_prompt ?? "",
+      "{{width}}": params.width || 1024,
+      "{{height}}": params.height || 1024,
+      "{{steps}}": params.steps || 30,
+      "{{seed}}": Math.floor(Math.random() * 4294967295),
+    }) as Record<string, unknown>;
+  } else {
+    const checkpoint = settings?.checkpoint?.trim();
+    if (!checkpoint) {
+      throw new Error(
+        "ComfyUI generator needs a checkpoint name (Settings > Vision > Generators)",
+      );
+    }
+
+    // Vanilla txt2img graph — standard built-in node types only, so any
+    // install runs it. Node ids match ComfyUI's default workflow layout.
+    workflow = {
+      "3": {
+        class_type: "KSampler",
+        inputs: {
+          seed: Math.floor(Math.random() * 4294967295),
+          steps: params.steps || 30,
+          cfg: 7,
+          sampler_name: "euler",
+          scheduler: "normal",
+          denoise: 1,
+          model: ["4", 0],
+          positive: ["6", 0],
+          negative: ["7", 0],
+          latent_image: ["5", 0],
+        },
+      },
+      "4": {
+        class_type: "CheckpointLoaderSimple",
+        inputs: { ckpt_name: checkpoint },
+      },
+      "5": {
+        class_type: "EmptyLatentImage",
+        inputs: {
+          width: params.width || 1024,
+          height: params.height || 1024,
+          batch_size: 1,
+        },
+      },
+      "6": {
+        class_type: "CLIPTextEncode",
+        inputs: { text: prompt, clip: ["4", 1] },
+      },
+      "7": {
+        class_type: "CLIPTextEncode",
+        inputs: {
+          text: negativePrompt ?? params.negative_prompt ?? "",
+          clip: ["4", 1],
+        },
+      },
+      "8": {
+        class_type: "VAEDecode",
+        inputs: { samples: ["3", 0], vae: ["4", 2] },
+      },
+      "9": {
+        class_type: "SaveImage",
+        inputs: { filename_prefix: "psycheros", images: ["8", 0] },
+      },
+    };
+  }
+
+  const submit = await fetch(`${baseUrl}/prompt`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+  });
+  if (!submit.ok) {
+    const errorText = await submit.text();
+    throw new Error(`ComfyUI error (${submit.status}): ${errorText}`);
+  }
+  const { prompt_id: promptId } = await submit.json() as { prompt_id: string };
+
+  // Poll /history until the run has outputs (bounded at 4 minutes).
+  type ComfyOutputImage = { filename: string; subfolder: string; type: string };
+  const deadline = Date.now() + 240_000;
+  let outputImage: ComfyOutputImage | null = null;
+  while (Date.now() < deadline && !outputImage) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const historyResp = await fetch(`${baseUrl}/history/${promptId}`, {
+      headers,
+    });
+    if (!historyResp.ok) continue;
+    const history = await historyResp.json() as Record<
+      string,
+      { outputs?: Record<string, { images?: ComfyOutputImage[] }> }
+    >;
+    const run = history[promptId];
+    for (const node of Object.values(run?.outputs ?? {})) {
+      if (node.images && node.images.length > 0) {
+        outputImage = node.images[0];
+        break;
+      }
+    }
+  }
+  if (!outputImage) {
+    throw new Error("ComfyUI run produced no image (timed out after 4 min)");
+  }
+
+  const viewResp = await fetch(
+    `${baseUrl}/view?filename=${
+      encodeURIComponent(outputImage.filename)
+    }&subfolder=${encodeURIComponent(outputImage.subfolder)}&type=${
+      encodeURIComponent(outputImage.type)
+    }`,
+    { headers },
+  );
+  if (!viewResp.ok) {
+    throw new Error(`ComfyUI image fetch error (${viewResp.status})`);
+  }
+  return {
+    imageData: uint8ToBase64(new Uint8Array(await viewResp.arrayBuffer())),
+    mediaType: "image/png",
+  };
+}
+
+/** The provider dispatch — one entry for the tool's execute (with
+ * anchors/attachments) and for simple prompt-only runs (the scene
+ * tool's create). */
+async function dispatchProvider(
+  generator: ImageGenConfig,
+  prompt: string,
+  negative_prompt?: string,
+  anchorImages: Array<{ data: string; mediaType: string }> = [],
+  userImage?: { data: string; mediaType: string },
+  inputImage?: { data: string; mediaType: string },
+): Promise<{ imageData: string; mediaType: string }> {
+  switch (generator.provider) {
+    case "openrouter":
+      return await generateViaOpenRouter(
+        generator,
+        prompt,
+        negative_prompt,
+        anchorImages,
+        userImage,
+        inputImage,
+      );
+    case "gemini":
+      return await generateViaGemini(
+        generator,
+        prompt,
+        negative_prompt,
+        anchorImages,
+        userImage,
+        inputImage,
+      );
+    case "venice":
+      return await generateViaVenice(generator, prompt, negative_prompt);
+    case "nanogpt":
+      return await generateViaNanoGPT(
+        generator,
+        prompt,
+        negative_prompt,
+        anchorImages,
+        userImage,
+        inputImage,
+      );
+    case "gateway":
+      return await generateViaGateway(
+        generator,
+        prompt,
+        negative_prompt,
+        anchorImages,
+        userImage,
+        inputImage,
+      );
+    case "novelai":
+      return await generateViaNovelAI(generator, prompt, negative_prompt);
+    case "sdwebui":
+      return await generateViaSdWebUi(generator, prompt, negative_prompt);
+    case "comfyui":
+      return await generateViaComfyUi(generator, prompt, negative_prompt);
+    case "native":
+      throw new Error(
+        "Native image generation provider is not yet implemented.",
+      );
+    default:
+      throw new Error(`Unknown provider '${generator.provider}'.`);
+  }
+}
+
+/** Run one configured generator on a bare prompt — the scene tool's
+ * backdrop factory. The config is CLONED first: the aspect-ratio
+ * override writes into the generator's params, and the tool-side
+ * override mutates the SHARED settings object (fine there, not fine
+ * here — a scene run must never re-point the entity's generator). */
+export async function runImageGenerator(
+  generator: ImageGenConfig,
+  prompt: string,
+  opts?: {
+    aspectRatio?: string;
+    /** An existing image sent back for reference-based iteration
+     * (image-to-image). Venice ignores references — the caller may want
+     * to say so. */
+    inputImage?: { data: string; mediaType: string };
+  },
+): Promise<{ imageData: string; mediaType: string }> {
+  const gen = structuredClone(generator);
+  if (opts?.aspectRatio) {
+    gen.settings.params = {
+      ...gen.settings.params,
+      aspect_ratio: opts.aspectRatio,
+    };
+  }
+  return await dispatchProvider(
+    gen,
+    prompt,
+    undefined,
+    [],
+    undefined,
+    opts?.inputImage,
+  );
 }

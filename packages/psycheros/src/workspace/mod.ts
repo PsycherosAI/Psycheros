@@ -9,6 +9,7 @@
  */
 
 export {
+  approvalHold,
   getWorkspaceSupervisor,
   markWorkspaceActivity,
   readProjectsPath,
@@ -16,14 +17,28 @@ export {
   readWorkspaceEntityName,
   runSandboxRetention,
   setWorkspaceSupervisor,
+  workspaceEntityTurnEnded,
+  workspaceEntityTurnStarted,
   WorkspaceSupervisor,
 } from "./supervisor.ts";
 export type {
+  OpenCodeRunHold,
   OpenSessionResult,
   WorkspaceSupervisorConfig,
 } from "./supervisor.ts";
 export { composeBriefing, deriveSessionTitle } from "./briefing.ts";
-export { distillSummary } from "./summary.ts";
+export {
+  distillSummary,
+  FALLBACK_HEAD_CHARS,
+  OUTPUT_PAGE_CHARS,
+  OUTPUT_PAGE_MAX_CHARS,
+  pageOutput,
+  resultForEntity,
+  SHORT_OUTPUT_CHARS,
+  storedOutputNote,
+  WHOLE_OUTPUT_CHARS,
+  workerFrom,
+} from "./summary.ts";
 export {
   buildBwrapArgv,
   ensureSandbox,
@@ -49,12 +64,16 @@ export type {
   WorkspaceSessionSnapshot,
 } from "./session.ts";
 export { bundleSkills, WORKSPACE_SKILLS } from "./skills.ts";
-export { handleWorkspaceMcpRequest } from "./coordination-layer.ts";
+export {
+  handleWorkspaceMcpRequest,
+  memoryReaderFromMcp,
+} from "./coordination-layer.ts";
 export type {
   WorkspaceCoordinationConfig,
+  WorkspaceMemoryReader,
   WorkspaceRequestContext,
 } from "./coordination-layer.ts";
-export { getApprovalQueue } from "./approval-queue.ts";
+export { APPROVAL_LIFETIME_MS, getApprovalQueue } from "./approval-queue.ts";
 export type {
   ApprovalProposal,
   ApprovalStatus,

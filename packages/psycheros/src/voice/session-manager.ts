@@ -15,6 +15,7 @@ import type { EntityTurn } from "../entity/loop.ts";
 import type { VoiceProfile } from "../llm/voice-settings.ts";
 import { WalkieTalkieSession } from "./pipeline.ts";
 import type { WalkieTalkieEvent } from "./pipeline.ts";
+import { getBroadcaster } from "../server/broadcaster.ts";
 
 // =============================================================================
 // Types
@@ -35,6 +36,7 @@ export interface VoiceTranscriptSegment {
 export interface VoiceSession {
   id: string;
   conversationId: string;
+  dataRoot?: string;
   profileId: string;
   state: VoiceSessionState;
   browserSocket: WebSocket;
@@ -72,6 +74,15 @@ export interface VoiceSession {
   pendingPulses: PendingPulse[];
   /** Idle timeout handle — fires `endSession` after `idleTimeoutSeconds`. */
   idleTimer: ReturnType<typeof setTimeout> | null;
+  /** Server→browser keepalive interval — resets proxy idle timers (see
+   * `setupBrowserListeners`). */
+  keepaliveTimer: ReturnType<typeof setInterval> | null;
+  /** Last proof of client liveness (any inbound message). The keepalive
+   * pusher reaps the session when this goes stale — without it, a
+   * silently-dead client (network transition, no FIN) was kept alive
+   * forever by the server's OWN pings while holding the conversation
+   * lock (the 2026-11-18 immortal-zombie lockout). */
+  lastClientAckAt: number;
 }
 
 /**
@@ -90,6 +101,35 @@ export interface PendingPulse {
 // =============================================================================
 // Manager
 // =============================================================================
+
+/** Entity/user display names for live chat rows — the general-settings
+ * file is the single source (the Flux dialogue reader's twin). */
+async function readDisplayNames(
+  dataRoot?: string,
+): Promise<{ entityName: string; userName: string } | undefined> {
+  if (!dataRoot) return undefined;
+  try {
+    const gs = JSON.parse(
+      await Deno.readTextFile(
+        dataRoot + "/.psycheros/general-settings.json",
+      ),
+    ) as { userName?: string; entityName?: string };
+    return {
+      entityName: gs.entityName?.trim() || "the entity",
+      userName: gs.userName?.trim() || "the user",
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** A lock holder silent longer than this is dead: a live client acks the
+ * 20s keepalive (pong) and streams audio constantly, and the quietest
+ * live path — the client heartbeat — still pings every 25s. Used on
+ * redial only (see createSession); the autonomous reaper keeps its more
+ * conservative 60s window so a briefly-frozen client can recover into a
+ * live call. */
+const REDIAL_REAP_STALE_MS = 35_000;
 
 export class VoiceSessionManager {
   private static instance: VoiceSessionManager | null = null;
@@ -118,7 +158,7 @@ export class VoiceSessionManager {
    * vault, graph, image-gen, etc.) for free. The pipeline drives
    * `entityTurn.process()` and routes content chunks to TTS.
    */
-  createSession(
+  async createSession(
     conversationId: string,
     profileId: string,
     browserSocket: WebSocket,
@@ -132,11 +172,33 @@ export class VoiceSessionManager {
       prompt: string,
       sourceDescription: string,
     ) => Promise<string | null>,
-  ): { session: VoiceSession } | { error: string } {
-    // Multi-device lock: reject if conversation already in voice
+    /** For reading display names (general-settings) on live chat rows. */
+    dataRoot?: string,
+  ): Promise<{ session: VoiceSession } | { error: string }> {
+    // Multi-device lock: reject if the conversation is already in voice —
+    // unless the holder is a zombie. A mid-call crash (network transition,
+    // dead tab) leaves the lock held by a half-open socket until the
+    // reaper's window closes, refusing the user's first redial. A live
+    // client acks the 20s keepalive (or pings at 25s), so silence beyond
+    // REDIAL_REAP_STALE_MS means the holder is dead — reap it and admit.
+    // Tighter than the reaper's 60s on purpose: this fires only on an
+    // explicit redial, where the redial itself proves a session is wanted.
     const existingId = this.conversationLocks.get(conversationId);
     if (existingId) {
-      return { error: "Conversation already in a voice session" };
+      const existing = this.sessions.get(existingId);
+      const staleMs = existing ? Date.now() - existing.lastClientAckAt : 0;
+      if (!existing || staleMs > REDIAL_REAP_STALE_MS) {
+        console.warn(
+          `[Voice] Zombie session ${existingId} reaped on redial: ${
+            existing
+              ? `no client traffic for ${Math.round(staleMs / 1000)}s`
+              : "lock referenced a missing session"
+          } — admitting new session`,
+        );
+        await this.endSession(existingId);
+      } else {
+        return { error: "Conversation already in a voice session" };
+      }
     }
 
     const sessionId = `voice_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
@@ -148,8 +210,14 @@ export class VoiceSessionManager {
       systemPromptSuffix: voiceSuffix,
       fluxTurn,
     });
+    // Multilingual households: the first registered conversation language
+    // is the call's default; the rest are switchable mid-call (drawer).
+    if (profile.sttLanguages?.length) {
+      pipeline.sttLanguage = profile.sttLanguages[0];
+    }
 
     const session: VoiceSession = {
+      dataRoot,
       id: sessionId,
       conversationId,
       profileId,
@@ -166,6 +234,8 @@ export class VoiceSessionManager {
       userSpeaking: false,
       pendingPulses: [],
       idleTimer: null,
+      keepaliveTimer: null,
+      lastClientAckAt: Date.now(),
     };
 
     // Wire pipeline events → browser messages + transcript accumulation
@@ -263,6 +333,10 @@ export class VoiceSessionManager {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
     }
+    if (session.keepaliveTimer) {
+      clearInterval(session.keepaliveTimer);
+      session.keepaliveTimer = null;
+    }
 
     // Notify browser before closing so it can clean up gracefully
     try {
@@ -305,6 +379,7 @@ export class VoiceSessionManager {
     for (const session of this.sessions.values()) {
       session.pipeline.stop();
       if (session.idleTimer) clearTimeout(session.idleTimer);
+      if (session.keepaliveTimer) clearInterval(session.keepaliveTimer);
       try {
         this.sendToBrowser(session, { type: "session_ended" });
         session.browserSocket.close();
@@ -359,6 +434,7 @@ export class VoiceSessionManager {
           }
           session.pipeline.pushAudio(new Uint8Array(event.data));
           session.lastActivityAt = Date.now();
+          session.lastClientAckAt = Date.now();
           this.resetIdleTimer(session, profile);
         }
       }
@@ -378,6 +454,28 @@ export class VoiceSessionManager {
         `[Voice] Browser WebSocket error for session ${session.id}`,
       );
     };
+
+    // Proxy keepalive: web installs sit behind proxies that reap idle
+    // sockets (~100s at Cloudflare). The client's own 25s heartbeat dies
+    // with a frozen main thread — outbound SERVER traffic resets every
+    // hop's idle timer, so a briefly-frozen client recovers into a live
+    // call instead of a reaped one. A dead tab still reaps: the OS closes
+    // the socket on page death. The client ignores this message type.
+    session.keepaliveTimer = setInterval(() => {
+      // Bidirectional liveness: the push resets proxy idle timers, and
+      // a client that hasn't proven life in 60s (any inbound message
+      // refreshes lastClientAckAt — see handleBrowserMessage) is dead —
+      // its socket is half-open, kept warm only by these very pings.
+      // Reap with a reason so the journal names it.
+      if (Date.now() - session.lastClientAckAt > 60_000) {
+        console.warn(
+          `[Voice] Session ${session.id} reaped: keepalive unacknowledged for 60s (half-open socket)`,
+        );
+        void this.endSession(session.id);
+        return;
+      }
+      this.sendToBrowser(session, { type: "keepalive" });
+    }, 20_000);
   }
 
   private handleBrowserMessage(
@@ -386,11 +484,16 @@ export class VoiceSessionManager {
     profile: VoiceProfile,
   ): void {
     session.lastActivityAt = Date.now();
+    session.lastClientAckAt = Date.now(); // any traffic proves liveness
     this.resetIdleTimer(session, profile);
 
     switch (msg.type) {
       case "ping":
         this.sendToBrowser(session, { type: "pong" });
+        break;
+
+      // The keepalive push's answer — proof of life, counted above.
+      case "pong":
         break;
 
       case "mute":
@@ -406,6 +509,35 @@ export class VoiceSessionManager {
       case "end_call":
         void this.endSession(session.id);
         break;
+
+      case "set_language": {
+        // Mid-call STT language switch (action drawer's Voice row).
+        // Only languages the profile pre-registered are accepted — a
+        // stray code from a stale client must not reroute recognition.
+        const language = typeof msg.language === "string"
+          ? msg.language.trim()
+          : "";
+        const allowed = profile.sttLanguages ?? [];
+        if (language && (allowed.length === 0 || allowed.includes(language))) {
+          session.pipeline.sttLanguage = language;
+          console.log(
+            `[Voice] STT language switched to "${language}" (session ${
+              session.id.slice(0, 12)
+            })`,
+          );
+          this.sendToBrowser(session, {
+            type: "language_changed",
+            language,
+          });
+        } else {
+          this.sendToBrowser(session, {
+            type: "error",
+            message:
+              `Language "${language}" is not registered on this voice profile.`,
+          });
+        }
+        break;
+      }
 
       case "ptt_start":
         session.pttHolding = true;
@@ -463,6 +595,20 @@ export class VoiceSessionManager {
         void session.pipeline.processTextTurn(String(msg.text ?? ""));
         break;
 
+      case "user_frame": {
+        // Live-camera frame (single-frame video): a base64 JPEG captured
+        // at the utterance's end, sent just before the turn-trigger
+        // message. Stash for the turn that's about to process — the
+        // pipeline consumes and clears it (one-and-done, never persisted).
+        // Size guard: a 640px JPEG is ~100 KB of base64; anything in the
+        // megabytes is garbage, not a frame.
+        const data = typeof msg.data === "string" ? msg.data : "";
+        if (data && data.length < 4_000_000) {
+          session.pipeline.stashUserFrame(data);
+        }
+        break;
+      }
+
       case "user_speech_start":
         // Browser detected the start of user speech. Set the flag so Pulse
         // drainer defers — see maybeDrainPulse. But DON'T transition to
@@ -482,6 +628,17 @@ export class VoiceSessionManager {
         }
         break;
 
+      case "ptt_mode_changed": {
+        // Mid-call PTT toggle (the docked bar's PTT button): the
+        // server-side audio gate reads session.pttMode — update it, or
+        // the gate keeps the call-start mode (continuous audio accepted
+        // during PTT; voice dropped when PTT is toggled off).
+        session.pttMode = msg.pttMode ? "ptt" : "vanilla";
+        if (!msg.pttMode) session.pttHolding = false;
+        console.log(`[Voice] PTT mode changed mid-call → ${session.pttMode}`);
+        break;
+      }
+
       default:
         console.log(`[Voice] Unknown browser message type: ${msg.type}`);
     }
@@ -491,10 +648,10 @@ export class VoiceSessionManager {
   // Internal: pipeline event handling
   // ===========================================================================
 
-  private handlePipelineEvent(
+  private async handlePipelineEvent(
     session: VoiceSession,
     event: WalkieTalkieEvent,
-  ): void {
+  ): Promise<void> {
     switch (event.type) {
       case "state":
         this.sendToBrowser(session, { type: "state", state: event.state });
@@ -543,6 +700,47 @@ export class VoiceSessionManager {
         break;
 
       case "tool_end":
+        if (event.toolCall) {
+          try {
+            const [{ renderMessage }, names] = await Promise.all([
+              import("../server/templates.ts"),
+              readDisplayNames(session.dataRoot),
+            ]);
+            const pairing = new Map([
+              [
+                event.toolCall.id,
+                {
+                  id: event.toolCall.id,
+                  role: "tool" as const,
+                  toolCallId: event.toolCall.id,
+                  content: typeof event.result?.content === "string"
+                    ? event.result.content
+                    : "",
+                  createdAt: new Date(),
+                },
+              ],
+            ]);
+            const html = renderMessage(
+              {
+                id: `voice-tool-${event.toolCallId}`,
+                role: "assistant",
+                content: "",
+                toolCalls: [event.toolCall],
+                createdAt: new Date(),
+                isVoice: true,
+              },
+              undefined,
+              names,
+              pairing,
+            );
+            getBroadcaster().broadcastUpdate(
+              { target: "#messages", html, swap: "beforeend" },
+              session.conversationId,
+            );
+          } catch (err) {
+            console.warn("[Voice] live tool row failed:", err);
+          }
+        }
         // Browser removes the matching tool chip.
         this.sendToBrowser(session, {
           type: "tool_end",
@@ -562,6 +760,42 @@ export class VoiceSessionManager {
           role: event.role,
           text: event.text,
         });
+        // The conversation view beside the call renders live too: push
+        // the row as a conversation-scoped dom_update (the Flux record
+        // hooks' pattern) so open #messages lists — including the calling
+        // tab's, when voiceFocus keeps the chat visible — show the turn
+        // as it happens instead of after a reload.
+        if (event.role === "user" || event.role === "assistant") {
+          try {
+            const [{ renderMessage }, names] = await Promise.all([
+              import("../server/templates.ts"),
+              readDisplayNames(session.dataRoot),
+            ]);
+            // Tool cards render ON the assistant row (the reload view's
+            // pairing): results keyed by call id, exactly as
+            // renderMessages builds it.
+            const html = renderMessage(
+              {
+                id: `voice-live-${Date.now()}`,
+                role: event.role,
+                // Display the ORIGINAL wording — the transcript text is
+                // TTS-normalized (emphasis stripped, dashes to commas).
+                content: event.displayText ?? event.text,
+                reasoningContent: event.thinking,
+                createdAt: new Date(),
+                isVoice: true,
+              },
+              undefined,
+              names,
+            );
+            getBroadcaster().broadcastUpdate(
+              { target: "#messages", html, swap: "beforeend" },
+              session.conversationId,
+            );
+          } catch (err) {
+            console.warn("[Voice] live transcript row failed:", err);
+          }
+        }
         session.lastActivityAt = Date.now();
         break;
 
@@ -630,6 +864,7 @@ export class VoiceSessionManager {
       pulseId: pulse.id,
       pulseName: pulse.name,
       skipStickyDecrement: true,
+      skipTriggerScan: true,
     }).then(() => {
       pulse.resolve({ status: "success", result: "Processed in voice" });
     }).catch((err) => {

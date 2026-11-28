@@ -1,8 +1,9 @@
 /**
  * Log Capture System
  *
- * Ring buffer that intercepts console.log/warn/error/info, preserves stdout
- * behavior, and stores structured entries for the admin log viewer to query.
+ * Ring buffer that intercepts console.log/warn/error/info, stamps each
+ * printed line with the time, and stores structured entries for the admin
+ * log viewer to query.
  *
  * @module
  */
@@ -42,6 +43,52 @@ export interface LogFilter {
 
 /** Maximum entries stored in the ring buffer. */
 export const LOG_BUFFER_SIZE = 1000;
+
+/** Level tags on the printed line — only for the levels a merged log
+ * can't otherwise tell apart (warnings and errors share stderr). */
+const CONSOLE_TAGS: Partial<Record<LogLevel, string>> = {
+  warn: "WARN",
+  error: "ERR",
+};
+
+/**
+ * A local wall-clock ISO 8601 stamp with its UTC offset
+ * (`2026-11-23T14:02:11.482-08:00`). Time first and fixed-width, so lines
+ * sort chronologically as plain text; the offset converts to the UTC the
+ * database stores. entity-core's `log-timestamp.ts` carries the same
+ * formatter — keep the two identical.
+ */
+export function formatLogTimestamp(date: Date = new Date()): string {
+  const pad = (n: number, width = 2) =>
+    String(Math.abs(n)).padStart(width, "0");
+  const offset = -date.getTimezoneOffset();
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${
+    pad(date.getDate())
+  }T${pad(date.getHours())}:${pad(date.getMinutes())}:${
+    pad(date.getSeconds())
+  }.${pad(date.getMilliseconds(), 3)}${offset < 0 ? "-" : "+"}${
+    pad(Math.trunc(Math.abs(offset) / 60))
+  }:${pad(Math.abs(offset) % 60)}`;
+}
+
+/**
+ * The printed line's arguments: the stamp (plus a level tag where one
+ * applies) ahead of the message. The prefix merges into a leading string
+ * so the message prints exactly as it did; anything else keeps its own
+ * argument.
+ */
+function withPrefix(
+  level: LogLevel,
+  now: Date,
+  args: unknown[],
+): unknown[] {
+  const tag = CONSOLE_TAGS[level];
+  const prefix = `${formatLogTimestamp(now)}${tag ? ` ${tag}` : ""}`;
+  const [first, ...rest] = args;
+  return typeof first === "string"
+    ? [`${prefix} ${first}`, ...rest]
+    : [prefix, ...args];
+}
 
 // Ring buffer state
 const buffer: (LogEntry | null)[] = new Array(LOG_BUFFER_SIZE).fill(null);
@@ -118,34 +165,40 @@ function shouldLog(component: string, level: LogLevel): boolean {
 }
 
 /**
- * Add an entry to the ring buffer. Returns false (without writing) when the
+ * Add an entry to the ring buffer. Returns null (without writing) when the
  * entry is below the configured level floor for its component.
  */
-function addEntry(level: LogLevel, args: unknown[]): boolean {
+function addEntry(
+  level: LogLevel,
+  args: unknown[],
+  now: Date,
+): LogEntry | null {
   const raw = argsToString(args);
   const { component, stripped } = parseComponent(raw);
 
-  if (!shouldLog(component, level)) return false;
+  if (!shouldLog(component, level)) return null;
 
   componentsSeen.add(component);
   levelCounts[level]++;
 
-  buffer[writeIndex] = {
-    timestamp: new Date().toISOString(),
+  const entry: LogEntry = {
+    timestamp: now.toISOString(),
     level,
     component,
     message: stripped,
   };
+  buffer[writeIndex] = entry;
 
   writeIndex = (writeIndex + 1) % LOG_BUFFER_SIZE;
   totalWritten++;
-  return true;
+  return entry;
 }
 
 /**
  * Initialize the log capture system.
  * Call once at startup, before any other code runs.
- * Intercepts console.log/warn/error/info — original stdout behavior is preserved.
+ * Intercepts console.log/warn/error/info — every line that passes the
+ * level floor is stamped with the time before it prints.
  */
 export function initLogCapture(): void {
   if (initialized) return;
@@ -165,25 +218,19 @@ export function initLogCapture(): void {
   originalInfo = console.info;
   originalDebug = console.debug;
 
-  console.log = (...args: unknown[]) => {
-    if (addEntry("info", args)) originalLog.apply(console, args);
-  };
+  const write =
+    (original: typeof console.log, level: LogLevel) => (...args: unknown[]) => {
+      const now = new Date();
+      if (addEntry(level, args, now)) {
+        original.apply(console, withPrefix(level, now, args));
+      }
+    };
 
-  console.info = (...args: unknown[]) => {
-    if (addEntry("info", args)) originalInfo.apply(console, args);
-  };
-
-  console.warn = (...args: unknown[]) => {
-    if (addEntry("warn", args)) originalWarn.apply(console, args);
-  };
-
-  console.error = (...args: unknown[]) => {
-    if (addEntry("error", args)) originalError.apply(console, args);
-  };
-
-  console.debug = (...args: unknown[]) => {
-    if (addEntry("debug", args)) originalDebug.apply(console, args);
-  };
+  console.log = write(originalLog, "info");
+  console.info = write(originalInfo, "info");
+  console.warn = write(originalWarn, "warn");
+  console.error = write(originalError, "error");
+  console.debug = write(originalDebug, "debug");
 }
 
 /**

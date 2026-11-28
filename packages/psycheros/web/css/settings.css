@@ -145,12 +145,79 @@
   transition: color var(--transition), opacity var(--transition);
 }
 
+/* On-card actions (Set Active / Duplicate). Buttons live inside the
+   clickable card anchor — their handlers stop propagation so the card's
+   hx-get navigation never fires. */
+.settings-hub-card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex-shrink: 0;
+}
+
+.settings-hub-card-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: var(--sp-1) var(--sp-2);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  color: var(--c-fg-muted);
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  cursor: pointer;
+  transition:
+    color var(--transition),
+    border-color var(--transition),
+    background-color var(--transition);
+}
+
+.settings-hub-card-action:hover {
+  color: var(--c-accent);
+  border-color: var(--c-accent);
+  background: var(--c-bg);
+}
+
+.settings-hub-card-action--icon {
+  width: 32px;
+  padding: var(--sp-1);
+}
+
 .settings-tabs {
   display: flex;
   gap: var(--sp-1);
   padding: var(--sp-2) var(--sp-4);
   border-bottom: 1px solid var(--c-border);
+}
+
+/* Tab rows keep one line and scroll sideways when the screen is too narrow:
+   no visible scrollbar, and a swipe that runs past the end must not navigate
+   back. The tabs keep their width instead of squeezing. */
+.settings-tabs,
+.connections-nav,
+.tools-nav,
+.admin-nav {
+  flex-wrap: nowrap;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.settings-tabs::-webkit-scrollbar,
+.connections-nav::-webkit-scrollbar,
+.tools-nav::-webkit-scrollbar,
+.admin-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-tab,
+.connections-nav-tab,
+.tools-nav-tab,
+.admin-nav-tab {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .settings-tab {
@@ -179,9 +246,12 @@
 }
 
 .settings-content {
+  /* A view that fills the whole area cancels this padding (the graph view),
+     so it reads the value from here — never a number of its own. */
+  --settings-content-pad: var(--sp-4);
   flex: 1;
   overflow-y: auto;
-  padding: var(--sp-4);
+  padding: var(--settings-content-pad);
 }
 
 .settings-loading {
@@ -336,6 +406,12 @@
   border-color: var(--c-accent);
   outline: none;
   box-shadow: 0 0 0 3px var(--c-accent-subtle);
+}
+
+select.settings-input {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
 }
 
 .settings-input--sm {
@@ -577,6 +653,34 @@
   cursor: not-allowed;
 }
 
+/* Look edit-view file inputs — style ONLY the button; the field itself
+   keeps the plain input-field treatment (the .settings-file-input class
+   restyles the whole box, which broke the field's layout). */
+#look-image-file::file-selector-button,
+#look-sprite-neutral-file::file-selector-button,
+#look-mood-file::file-selector-button,
+#look-model-file::file-selector-button {
+  padding: var(--sp-1) var(--sp-3);
+  background: var(--c-bg-sunken);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-sm);
+  color: var(--c-accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+  margin-right: var(--sp-3);
+  transition: background var(--transition), box-shadow var(--transition);
+}
+
+#look-image-file::file-selector-button:hover,
+#look-sprite-neutral-file::file-selector-button:hover,
+#look-mood-file::file-selector-button:hover,
+#look-model-file::file-selector-button:hover {
+  background: var(--c-accent-subtle);
+  box-shadow: var(--glow-accent);
+}
+
 /* Entry cards */
 .lorebook-entries-list {
   display: flex;
@@ -777,6 +881,43 @@
 /* ==========================================================================
    Appearance Settings
    ========================================================================== */
+
+/* Over a custom background the page's own heading sits on the image as
+   well: there it gets the app header's opaque bar. Only there — with no
+   image the heading stays an open title. */
+body.has-bg-image .settings-header {
+  background-color: var(--c-bg-raised);
+}
+
+/* The tab row under the heading sits on the image too. */
+body.has-bg-image .settings-tabs {
+  background-color: var(--c-bg-raised);
+}
+
+/* The Situational Awareness page's tab row sits on the image too; it is not
+ * a .settings-tabs row, so it gets the same bar here. */
+body.has-bg-image .sa-tabs {
+  background-color: var(--c-bg-raised);
+}
+
+/* A link inside a hint that opens another settings page. */
+.settings-inline-link {
+  color: var(--c-accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* A section that starts closed (Advanced call settings, Debug). */
+details.theme-section > summary {
+  cursor: pointer;
+  font-size: var(--font-size-base);
+  font-weight: var(--font-weight-semibold);
+  color: var(--c-fg);
+}
+
+details.theme-section > summary + * {
+  margin-top: var(--sp-4);
+}
 
 /* Theme sections (shared by appearance & LLM) */
 .theme-section {
@@ -1282,10 +1423,55 @@
   gap: var(--sp-1);
 }
 
+/* Field labels: base size, foreground, medium — a label must outrank its
+   hint (small, muted, below). The old sm/muted label was visually
+   identical to the hint text under it. */
 .llm-field label {
+  font-size: var(--font-size-base);
+  color: var(--c-fg);
+  font-weight: var(--font-weight-medium);
+}
+
+/* Field hints: secondary text — small and muted. The class shipped with no
+   rule anywhere, so hints rendered at full size and brightness (brighter
+   than the toggle labels beside them — inverted emphasis). */
+.llm-field-hint {
   font-size: var(--font-size-sm);
   color: var(--c-fg-muted);
+}
+
+/* `.llm-field label` above also catches toggle-labels and out-specifies
+   .toggle-text (0,1,1 beats 0,1,0), graying every toggle inside a field —
+   restore the component's own emphasis. */
+.llm-field .toggle-text {
+  font-size: var(--font-size-base);
+  color: var(--c-fg);
   font-weight: var(--font-weight-medium);
+}
+
+/* Conversation font controls (General > Theme > Text & readability) — a
+   group of their own under the two sliders */
+#chat-font-controls {
+  margin-top: var(--sp-3);
+}
+
+.chat-font-preview {
+  margin: 0;
+  font-size: var(--font-size-base);
+  line-height: 1.5;
+  color: var(--c-fg);
+  overflow-wrap: anywhere;
+}
+
+.chat-font-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.chat-font-file {
+  display: none;
 }
 
 .llm-field-row {
@@ -1558,6 +1744,15 @@
   outline-offset: 2px;
 }
 
+/* These rows clip at their top edge (they scroll, see .settings-tabs), so
+   their focus ring sits inside the tab instead of around it. */
+.connections-nav-tab:focus-visible,
+.tools-nav-tab:focus-visible,
+.admin-nav-tab:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: -2px;
+}
+
 .toggle-label:focus-within .toggle-slider {
   box-shadow: 0 0 0 2px var(--c-accent-subtle);
 }
@@ -1579,6 +1774,56 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
+}
+
+/* Search toolbar + tag/filter chips */
+.vault-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: var(--sp-2) 0;
+}
+
+.vault-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.vault-filter-chip,
+.vault-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.55rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--c-fg-muted);
+  background: var(--c-bg-sunken);
+  border: 1px solid var(--c-border);
+  border-radius: 999px;
+  cursor: default;
+}
+
+button.vault-tag-chip,
+button.vault-filter-chip--clear {
+  cursor: pointer;
+  transition:
+    color var(--transition),
+    border-color var(--transition);
+}
+
+button.vault-tag-chip:hover,
+button.vault-filter-chip--clear:hover {
+  color: var(--c-accent);
+  border-color: var(--c-accent);
+}
+
+.vault-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
 }
 
 .vault-empty {
@@ -1625,26 +1870,6 @@
   display: flex;
   gap: var(--sp-2);
   align-items: center;
-}
-
-.vault-scope-badge {
-  display: inline-block;
-  padding: 0.125rem var(--sp-2);
-  font-size: var(--font-size-xs);
-  font-family: var(--font-mono);
-  border-radius: var(--radius-sm);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-.vault-scope-badge--global {
-  background-color: var(--c-accent-subtle);
-  color: var(--c-accent);
-}
-
-.vault-scope-badge--chat {
-  background-color: var(--c-warning-subtle);
-  color: var(--c-warning);
 }
 
 .vault-type-badge {
@@ -1711,9 +1936,24 @@
     font-size: var(--font-size-xs);
   }
 
+  /* Stat tiles: two per line (four across cannot fit). The compact grid's
+     own rule comes later in this file, so it is named with both classes. */
+  .ec-stats-grid,
+  .ec-stats-grid.ec-stats-grid--compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* Tools: a category's buttons go below its title */
+  .tools-category-header {
+    flex-direction: column;
+  }
+  .tools-category-actions {
+    margin-top: var(--sp-2);
+  }
+
   /* Content padding */
   .settings-content {
-    padding: var(--sp-3);
+    --settings-content-pad: var(--sp-3);
   }
 
   /* Theme sections */
@@ -2021,8 +2261,11 @@
    Tools Settings
    ========================================================================== */
 
+/* The button row wraps on a narrow screen; the tabs below it scroll, and a
+   category's buttons drop below its title (see the mobile block). */
 .tools-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
   margin-bottom: var(--sp-4);
@@ -2360,14 +2603,6 @@
   font-size: var(--font-size-lg);
   font-weight: 600;
   color: var(--c-fg);
-}
-
-.ec-stat-value--active {
-  color: var(--c-success);
-}
-
-.ec-stat-value--off {
-  color: var(--c-fg-subtle);
 }
 
 .ec-stat-label {

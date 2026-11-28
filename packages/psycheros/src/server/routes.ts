@@ -9,6 +9,7 @@
  */
 
 import type { SSEEvent, TurnMetrics } from "../types.ts";
+import { saveVaultSettings } from "../vault/settings.ts";
 import type { DBClient } from "../db/mod.ts";
 import type { Message } from "../types.ts";
 import { archiveIfAvailable } from "../backup/mod.ts";
@@ -29,6 +30,8 @@ import type {
   LovenseSettings,
 } from "../llm/mod.ts";
 import { dispatchDeviceControl } from "../tools/control-device.ts";
+import { buildAvatarStanza } from "../avatar/mod.ts";
+import { buildSceneStanza } from "../stage/mod.ts";
 import {
   type LovenseToyWire,
   normalizeToyFunctions,
@@ -50,11 +53,21 @@ import type {
   ImageGenConfig,
   ImageGenSettings,
 } from "../llm/mod.ts";
+import type {
+  CaptionerConfig,
+  CaptioningSettings,
+} from "../llm/image-gen-settings.ts";
+import {
+  getActiveCaptioning,
+  getCaptioningFor,
+  preserveCaptionerKeys,
+} from "../llm/image-gen-settings.ts";
 import {
   createDefaultProfile,
   getDefaultDiscordSettings,
   getDefaultImageGenSettings,
   getDefaultWebSearchSettings,
+  LLMError,
   loadBLESettings,
   maskDiscordSettings,
   maskImageGenSettings,
@@ -62,7 +75,6 @@ import {
   maskWebSearchSettings,
 } from "../llm/mod.ts";
 import { getActiveProfile } from "../llm/settings.ts";
-import { detectModelCapabilities } from "../llm/model-capabilities.ts";
 import { readWorkspaceEntityName } from "../workspace/mod.ts";
 import { createClientFromProfile } from "../llm/client.ts";
 import {
@@ -70,14 +82,55 @@ import {
   loadMemorySettings,
   saveMemorySettings,
 } from "../memory/memory-settings.ts";
+import { DEFAULT_CUTOFF_HOUR } from "../memory/date-utils.ts";
+import {
+  bulletsFromElsewhere,
+  getDownstreamPeriod,
+  summarizeDay,
+  withBullets,
+} from "../memory/mod.ts";
+import { getDisplayTimezone } from "../pulse/timezone.ts";
+import {
+  AUDIO_PLACEHOLDER,
+  type AudioDeps,
+  audioUsage,
+  loadAudioSettings,
+  resolveAudioAttachment,
+  testListeningProfile,
+} from "../audio/mod.ts";
+import {
+  decideLibraryLocation,
+  dirSizeBytes,
+  generatedFullsDir,
+  libraryLocation,
+  type LibraryLocationReason,
+  libraryRoot,
+  loadImageLibrarySettings,
+  readMountTable,
+  resolveImageFull,
+  saveImageLibrarySettings,
+  thumbCandidates,
+  thumbsDir,
+  uploadsFullsDir,
+  verifyLibrary,
+} from "../image-library/mod.ts";
+import { existsSync } from "@std/fs";
 import { join, toFileUrl } from "@std/path";
 import { captionImageDual } from "../tools/describe-image.ts";
 import { generateThumbnail } from "../utils/thumbnail.ts";
 import {
   getMediaType as getImageMediaType,
+  runImageGenerator,
   uint8ToBase64,
 } from "../tools/generate-image.ts";
 import type { ToolRegistry } from "../tools/mod.ts";
+import {
+  getMcpServerManager,
+  loadMcpServersSettings,
+  MCP_SERVER_ID_RE,
+  type McpServerConfig,
+  saveMcpServersSettings,
+} from "../mcp-servers/mod.ts";
 import type { ToolsSettings } from "../tools/mod.ts";
 import type { Tool } from "../tools/types.ts";
 import {
@@ -91,6 +144,7 @@ import type { MCPClient } from "../mcp-client/mod.ts";
 import { IdentityFileManager } from "../tools/identity-helpers.ts";
 import type { LorebookManager } from "../lorebook/mod.ts";
 import type { VaultManager } from "../vault/mod.ts";
+import type { VaultDocument } from "../vault/types.ts";
 import {
   EntityTurn,
   type EntityYield,
@@ -105,7 +159,9 @@ import {
   getThemeMetaColor,
   type MetricsMap,
   renderAppShell,
+  renderAudioSettingsPage,
   renderButtplugSettings,
+  renderChatFontControls,
   renderChatView,
   renderConnectionsDiscordSettings,
   renderConnectionsSettings,
@@ -137,6 +193,7 @@ import {
   renderHomeSettings,
   renderImageGenSlotSettings,
   renderInstructionsTab,
+  renderListeningEditPage,
   renderLLMProfileEdit,
   renderLLMProfileHub,
   renderLorebookDetailView,
@@ -155,14 +212,16 @@ import {
   renderSnapshotPreview,
   renderSnapshotsView,
   renderToolsSettings,
+  renderUserMessage,
   renderVisionAnchorsTab,
+  renderVisionCaptionerPage,
   renderVisionGalleryTab,
   renderVisionGeneratorsTab,
   renderVisionSettings,
   renderVoiceCallView,
-  renderVoiceProfileEdit,
-  renderVoiceProfileHub,
+  renderVoiceEditPage,
   renderWorkspaceTerminal,
+  setRenderTtsAvailable,
 } from "./templates.ts";
 import {
   deleteConversation,
@@ -186,14 +245,38 @@ import {
   loadOrGenerateKeys,
   saveSubscription,
 } from "../push/mod.ts";
+import {
+  loadNotificationSettings,
+  saveNotificationSettings,
+  sendTestNotification,
+} from "../notifications/mod.ts";
 import { renderMarkdown } from "./markdown.ts";
 import {
+  applyVoiceSettingsPatch,
+  callListening,
+  callVoice,
+  composeCallProfile,
   isMaskedApiKey,
+  listeningConfigured,
   maskVoiceSettings,
+  normalizeListening,
+  normalizeVoice,
+  removeListening,
+  removeVoice,
+  restoreProfileKeys,
+  type SttProfile,
+  ttsConfigured,
+  ttsOnly,
+  type TtsProfile,
+  upsertListening,
+  upsertVoice,
   type VoiceProfile,
   type VoiceSettings,
+  type VoiceSettingsPatch,
 } from "../llm/voice-settings.ts";
+import { maskApiKey } from "../llm/settings.ts";
 import { VoiceSessionManager } from "../voice/mod.ts";
+import type { VoiceFrameResolver } from "../voice/pipeline.ts";
 import {
   FLAVOR_LABEL,
   IS_PRERELEASE,
@@ -207,7 +290,26 @@ import entityCoreDenoJson from "../../../entity-core/deno.json" with {
   type: "json",
 };
 import type { PluginManager } from "../plugins/mod.ts";
+import { standardFluxBlock } from "../flux/mode-note.ts";
+import {
+  CHAT_FONTS,
+  chatFontFirstPaintCss,
+  type ChatFontId,
+  deleteUploadedFont,
+  MAX_UPLOADED_FONT_BYTES,
+  readUploadedFont,
+  resolveChatFont,
+  saveUploadedFont,
+  sniffFontFormat,
+  uploadedFontContentType,
+  uploadedFontPath,
+} from "./chat-font.ts";
 import { getFluxHostConversationId } from "../flux/host-state.ts";
+import { streamTTS } from "../voice/tts.ts";
+import {
+  applyTTSPronunciation,
+  prepareSpeechText,
+} from "../voice/pronunciation.ts";
 import {
   triggerFluxTurnInSession,
   triggerRoutedSessionTurn,
@@ -236,6 +338,9 @@ export interface RouteContext {
   dataRoot: string;
   /** Pulse engine for autonomous entity prompts */
   pulseEngine?: import("../pulse/mod.ts").PulseEngine;
+  /** Called when the display timezone changes (Main Settings save) —
+   * resyncs schedule evaluation into the new zone. */
+  onDisplayTimezoneChanged?: (timezone: string | null) => void;
   /** Optional flux nervous-system manager (when flux is enabled). */
   fluxManager?: import("../../../entity-flux/src/mod.ts").FluxManager;
   /** Flux settings (always present — defaults when flux is disabled). */
@@ -479,12 +584,28 @@ function normalizePath(path: string): string {
  * @param _ctx - Route context (unused, kept for consistency)
  * @returns HTTP Response with the app shell HTML
  */
+/** The conversation font's first-load <style> (chat-font.ts). */
+async function getFirstPaintChatFontCss(dataRoot: string): Promise<string> {
+  const [settings, uploaded] = await Promise.all([
+    loadGeneralSettings(dataRoot),
+    readUploadedFont(dataRoot),
+  ]);
+  return chatFontFirstPaintCss(
+    resolveChatFont(settings.chatFont, !!uploaded),
+    uploaded,
+  );
+}
+
 export async function handleIndex(ctx: RouteContext): Promise<Response> {
-  const appearance = await loadAppearanceSettings(ctx.dataRoot);
+  const [appearance, firstPaintTypographyCss] = await Promise.all([
+    loadAppearanceSettings(ctx.dataRoot),
+    getFirstPaintChatFontCss(ctx.dataRoot),
+  ]);
   const html = renderAppShell(
     ctx.pluginManager.getBrowserHeadHtml(),
     getFirstPaintThemeOverride(appearance),
     getThemeMetaColor(appearance),
+    firstPaintTypographyCss,
   );
   return new Response(html, {
     headers: {
@@ -588,11 +709,15 @@ export async function handleConversationView(
 
   // Always return the full app shell
   // Frontend JS will load the conversation content via /fragments/chat/:id
-  const appearance = await loadAppearanceSettings(ctx.dataRoot);
+  const [appearance, firstPaintTypographyCss] = await Promise.all([
+    loadAppearanceSettings(ctx.dataRoot),
+    getFirstPaintChatFontCss(ctx.dataRoot),
+  ]);
   const html = renderAppShell(
     ctx.pluginManager.getBrowserHeadHtml(),
     getFirstPaintThemeOverride(appearance),
     getThemeMetaColor(appearance),
+    firstPaintTypographyCss,
   );
 
   // For workspace conversations, tag the body so workspace.js applies the
@@ -632,6 +757,131 @@ export async function handleConversationView(
  * @param conversationId - The conversation ID
  * @returns HTTP Response with chat HTML fragment
  */
+
+/** What the audio module needs from a route context. */
+export function audioDepsFrom(ctx: RouteContext): AudioDeps {
+  return {
+    dataRoot: ctx.dataRoot,
+    getActiveProfile: () => ctx.getActiveLLMProfile() ?? null,
+    getVoiceSettings: () => ctx.getVoiceSettings(),
+  };
+}
+
+/**
+ * Enrich a chat send carrying an attachment — the ONE pipeline for both
+ * turn paths (classic and the Flux-host session route).
+ *
+ * An image: filename resolution -> native-multimodal pixels
+ * (profile-declared) -> dual caption -> path-only marker. Pixels stay
+ * transient; the marker text is the persisted record (Discord-attachment
+ * discipline).
+ *
+ * Audio: one understanding call by the chosen source, then the
+ * `[USER_AUDIO: …]` marker (docs/design/audio-clips.md). No pixels ride
+ * the turn.
+ */
+async function resolveChatAttachment(
+  ctx: RouteContext,
+  attachmentId: string,
+  message: string,
+  kind: "image" | "audio" = "image",
+): Promise<{ userMessage: string; visionImages: ChatImageUrlPart[] }> {
+  let userMessage = message;
+  let visionImages: ChatImageUrlPart[] = [];
+
+  if (kind === "audio") {
+    const typed = message === AUDIO_PLACEHOLDER ? "" : message;
+    return {
+      userMessage: await resolveAudioAttachment(
+        audioDepsFrom(ctx),
+        attachmentId,
+        typed,
+      ),
+      visionImages: [],
+    };
+  }
+
+  // Resolve the actual filename (attachment is saved as {uuid}.{ext} but we only have the UUID)
+  let attachmentFilename = attachmentId;
+  const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+  try {
+    const attachDir = uploadsFullsDir(ctx.dataRoot, libSettings);
+    for await (const entry of Deno.readDir(attachDir)) {
+      if (entry.name.startsWith(attachmentId)) {
+        attachmentFilename = entry.name;
+        break;
+      }
+    }
+  } catch { /* dir may not exist yet */ }
+
+  // NATIVE MULTIMODAL: the active
+  // profile's DECLARED toggle routes the stored image as a
+  // native content part — pixels transient, marker persists,
+  // same discipline as Discord. The captioner is the fallback
+  // for non-multimodal profiles, exactly as before.
+  const nativeProfile = ctx.getActiveLLMProfile() ?? undefined;
+  if (nativeProfile?.multimodal) {
+    try {
+      const attachmentPath = await resolveImageFull(
+        `/chat-attachments/${attachmentFilename}`,
+        ctx.dataRoot,
+        libSettings,
+      );
+      if (!attachmentPath) throw new Error("attachment not found");
+      const fileData = await Deno.readFile(attachmentPath);
+      const base64 = uint8ToBase64(fileData);
+      const mediaType = getImageMediaType(attachmentFilename);
+      visionImages = [{
+        type: "image_url",
+        image_url: { url: `data:${mediaType};base64,${base64}` },
+      }];
+      userMessage =
+        `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${message}`;
+    } catch (readError) {
+      console.error(
+        "[Chat] Native multimodal read failed, falling back:",
+        readError instanceof Error ? readError.message : String(readError),
+      );
+    }
+  }
+
+  const captioningSettings = getActiveCaptioning(
+    ctx.getImageGenSettings(),
+  );
+  if (!visionImages.length && captioningSettings?.enabled) {
+    try {
+      const attachmentPath = await resolveImageFull(
+        `/chat-attachments/${attachmentFilename}`,
+        ctx.dataRoot,
+        libSettings,
+      );
+      if (!attachmentPath) throw new Error("attachment not found");
+      const fileData = await Deno.readFile(attachmentPath);
+      const base64 = uint8ToBase64(fileData);
+      const mediaType = getImageMediaType(attachmentFilename);
+      const caption = await captionImageDual(
+        base64,
+        mediaType,
+        captioningSettings,
+      );
+      userMessage =
+        `[USER_IMAGE: /chat-attachments/${attachmentFilename} | Caption: ${caption.long} | Short: ${caption.short}] ${message}`;
+    } catch (captionError) {
+      console.error(
+        "[Chat] Auto-captioning failed, falling back to path-only:",
+        captionError,
+      );
+      userMessage =
+        `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${message}`;
+    }
+  } else {
+    userMessage =
+      `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${message}`;
+  }
+
+  return { userMessage, visionImages };
+}
+
 export async function handleChatFragment(
   ctx: RouteContext,
   conversationId: string,
@@ -688,6 +938,7 @@ export async function handleChatFragment(
   }
 
   const displayNames = await loadGeneralSettings(ctx.dataRoot);
+  setRenderTtsAvailable(hasTtsConfigured(ctx));
   const chatHtml = renderChatView(messages, metricsMap, displayNames, hasMore);
 
   // Generate OOB swaps for header title + held-skill chips using unified helper
@@ -744,6 +995,7 @@ export async function handleMessagesPaginated(
   }
 
   const displayNames = await loadGeneralSettings(ctx.dataRoot);
+  setRenderTtsAvailable(hasTtsConfigured(ctx));
   const html = renderMessages(result.messages, metricsMap, displayNames);
 
   // Get the timestamp and id of the oldest message in this batch for the next cursor
@@ -1494,6 +1746,8 @@ interface ChatRequestBody {
   conversationId: string;
   message: string;
   attachmentId?: string;
+  /** "audio" for an audio clip or an uploaded file; absent means an image. */
+  attachmentKind?: "image" | "audio";
   visionImages?: unknown;
   deviceType?: "desktop" | "mobile";
 }
@@ -1577,29 +1831,6 @@ interface RetryChatRequestBody {
 // Network disconnect must drain the generator so tool results persist and
 // don't orphan.
 //
-/**
- * The flux MODE line for classic turns: one sentence telling
- * the entity whether its subconscious is active, paused, or off RIGHT NOW
- * — so memory of a running nervous system can't become hallucination
- * while the State is off. Undefined when flux is disabled in settings
- * (baseline turns carry no block at all).
- */
-function computeFluxModeNote(
-  fluxSettings: import("../../../entity-flux/src/mod.ts").FluxSettings,
-  fluxManager:
-    | import("../../../entity-flux/src/mod.ts").FluxManager
-    | undefined,
-): string | undefined {
-  if (!fluxSettings.enabled) return undefined;
-  if (fluxManager?.isRunning) {
-    return "My Flux State is active — my subconscious layers (Noticing, Musing, Reverie) are running and surface to me there. This conversation runs on standard turns.";
-  }
-  if (fluxManager) {
-    return "Entity Flux is paused — I operate on standard turns right now; my subconscious layer is suspended, its state preserved.";
-  }
-  return "Entity Flux is off — I operate on standard turns right now; my subconscious layer is not active.";
-}
-
 // The client differentiates by POSTing to /api/chat/stop before aborting the
 // SSE connection. The chat handler's stream.cancel() consumes the flag and
 // uses it to pick an abort reason. The for-await then branches on the reason.
@@ -1707,6 +1938,20 @@ export async function handleChat(
   // park: the input stays live, sends QUEUE (the driver's one-in-flight
   // guard), and classic's own lock is untouched for every other
   // conversation.
+  // Attachment enrichment runs BEFORE the host routing so the session
+  // path and the classic path see the same marker text and pixels.
+  let fluxVisionImages: ChatImageUrlPart[] = [];
+  let fluxMessage = body.message;
+  if (body.attachmentId) {
+    const enriched = await resolveChatAttachment(
+      ctx,
+      body.attachmentId,
+      body.message,
+      body.attachmentKind,
+    );
+    fluxMessage = enriched.userMessage;
+    fluxVisionImages = enriched.visionImages;
+  }
   if (body.conversationId === getFluxHostConversationId()) {
     // Live fragments: the session's thinking + content stream through the
     // per-request SSE as they happen (the classic renderer draws the
@@ -1718,11 +1963,16 @@ export async function handleChat(
     let turnSettled = false;
     let finalResponse: string | null = null;
     let streamedContent = false;
-    void triggerRoutedSessionTurn(body.message, (kind, fragment) => {
-      if (kind === "content") streamedContent = true;
-      events.push({ type: kind, data: fragment });
-      notify?.();
-    }).then((r) => {
+    void triggerRoutedSessionTurn(
+      fluxMessage,
+      (kind, fragment) => {
+        if (kind === "content") streamedContent = true;
+        events.push({ type: kind, data: fragment });
+        notify?.();
+      },
+      undefined,
+      fluxVisionImages,
+    ).then((r) => {
       finalResponse = r;
     }).catch(() => {
       // Generation failed — done still fires; the client resets cleanly.
@@ -1819,79 +2069,11 @@ export async function handleChat(
       }, 15_000);
 
       try {
-        // Prefix user message with attachment reference if provided
-        let userMessage = body.message;
-        if (body.attachmentId) {
-          // Resolve the actual filename (attachment is saved as {uuid}.{ext} but we only have the UUID)
-          let attachmentFilename = body.attachmentId;
-          try {
-            const attachDir = `${ctx.dataRoot}/.psycheros/chat-attachments`;
-            for await (const entry of Deno.readDir(attachDir)) {
-              if (entry.name.startsWith(body.attachmentId)) {
-                attachmentFilename = entry.name;
-                break;
-              }
-            }
-          } catch { /* dir may not exist yet */ }
-
-          // NATIVE MULTIMODAL: the active
-          // profile's DECLARED toggle routes the stored image as a
-          // native content part — pixels transient, marker persists,
-          // same discipline as Discord. The captioner is the fallback
-          // for non-multimodal profiles, exactly as before.
-          const nativeProfile = ctx.getActiveLLMProfile() ?? undefined;
-          if (nativeProfile?.multimodal) {
-            try {
-              const attachmentPath =
-                `${ctx.dataRoot}/.psycheros/chat-attachments/${attachmentFilename}`;
-              const fileData = await Deno.readFile(attachmentPath);
-              const base64 = uint8ToBase64(fileData);
-              const mediaType = getImageMediaType(attachmentFilename);
-              visionImages = [{
-                type: "image_url",
-                image_url: { url: `data:${mediaType};base64,${base64}` },
-              }];
-              userMessage =
-                `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${body.message}`;
-            } catch (readError) {
-              console.error(
-                "[Chat] Native multimodal read failed, falling back:",
-                readError instanceof Error
-                  ? readError.message
-                  : String(readError),
-              );
-            }
-          }
-
-          const captioningSettings = ctx.getImageGenSettings().captioning;
-          if (!visionImages.length && captioningSettings?.enabled) {
-            try {
-              const attachmentPath =
-                `${ctx.dataRoot}/.psycheros/chat-attachments/${attachmentFilename}`;
-              const fileData = await Deno.readFile(attachmentPath);
-              const base64 = uint8ToBase64(fileData);
-              const mediaType = getImageMediaType(attachmentFilename);
-              const caption = await captionImageDual(
-                base64,
-                mediaType,
-                captioningSettings,
-              );
-              userMessage =
-                `[USER_IMAGE: /chat-attachments/${attachmentFilename} | Caption: ${caption.long} | Short: ${caption.short}] ${body.message}`;
-            } catch (captionError) {
-              console.error(
-                "[Chat] Auto-captioning failed, falling back to path-only:",
-                captionError,
-              );
-              userMessage =
-                `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${body.message}`;
-            }
-          } else {
-            userMessage =
-              `[USER_IMAGE: /chat-attachments/${attachmentFilename}] ${body.message}`;
-          }
-        }
-
+        // The attachment was already resolved once, before the Flux-host
+        // routing, so this path and the session read the same marker and
+        // pixels. Resolving it again here listened to every clip twice.
+        const userMessage = fluxMessage;
+        visionImages = fluxVisionImages;
         // Start auto-title generation in parallel (runs concurrently with main response)
         const titlePromise = isFirstMessage
           ? generateAndSetTitle(body.conversationId, userMessage, ctx.db, {
@@ -1923,8 +2105,13 @@ export async function handleChat(
             lovenseSettings: ctx.getLovenseSettings(),
             buttplugSettings: ctx.getButtplugSettings(),
             imageGenSettings: ctx.getImageGenSettings(),
+            voiceSettings: ctx.getVoiceSettings(),
             bleSettings: ctx.getBLESettings(),
             deviceStatusCache: ctx.getDeviceStatusCache(),
+            buildAvatarStanza: (conversationId) =>
+              buildAvatarStanza(conversationId),
+            buildSceneStanza: (conversationId) =>
+              buildSceneStanza(conversationId),
             contextLength: activeProfile?.contextLength,
             contextStyle: activeProfile?.contextStyle,
             maxTokens: activeProfile?.maxTokens,
@@ -1933,9 +2120,9 @@ export async function handleChat(
               ?.persistentReasoningInterTurns,
             pluginManager: ctx.pluginManager,
             fluxManager: ctx.fluxManager,
-            fluxModeNote: computeFluxModeNote(
+            fluxModeNote: standardFluxBlock(
               ctx.fluxSettings,
-              ctx.fluxManager,
+              body.conversationId,
             ),
           },
         );
@@ -2157,8 +2344,13 @@ export async function handleChatRetry(
             lovenseSettings: ctx.getLovenseSettings(),
             buttplugSettings: ctx.getButtplugSettings(),
             imageGenSettings: ctx.getImageGenSettings(),
+            voiceSettings: ctx.getVoiceSettings(),
             bleSettings: ctx.getBLESettings(),
             deviceStatusCache: ctx.getDeviceStatusCache(),
+            buildAvatarStanza: (conversationId) =>
+              buildAvatarStanza(conversationId),
+            buildSceneStanza: (conversationId) =>
+              buildSceneStanza(conversationId),
             contextLength: retryProfile?.contextLength,
             contextStyle: retryProfile?.contextStyle,
             maxTokens: retryProfile?.maxTokens,
@@ -2167,9 +2359,9 @@ export async function handleChatRetry(
               ?.persistentReasoningInterTurns,
             pluginManager: ctx.pluginManager,
             fluxManager: ctx.fluxManager,
-            fluxModeNote: computeFluxModeNote(
+            fluxModeNote: standardFluxBlock(
               ctx.fluxSettings,
-              ctx.fluxManager,
+              body.conversationId,
             ),
           },
         );
@@ -2405,7 +2597,16 @@ function convertToSSEEvent(chunk: EntityYield): SSEEvent {
     case "message_id":
       return {
         type: "message_id",
-        data: JSON.stringify({ role: chunk.role, id: chunk.id }),
+        data: JSON.stringify({
+          role: chunk.role,
+          id: chunk.id,
+          // A clip's record is complete by the time its id is announced
+          // (the listening ran before the message was stored); the
+          // bubble on screen so far held only the player.
+          html: chunk.content
+            ? renderUserMessage(chunk.content, chunk.id)
+            : undefined,
+        }),
       };
 
     case "image_generated":
@@ -3713,6 +3914,229 @@ export async function handleMemoriesEditorFragment(
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
   }
+}
+
+/**
+ * Handle POST /api/memories/:granularity/:date/reroll — Regenerate a
+ * memory from its sources, replacing a corrupted run.
+ *
+ * Daily re-runs the summarizer over that day's conversations (psycheros
+ * side) and replaces this instance's own file, nothing else: bullets in it
+ * naming chats this instance never held are put back after the regenerated
+ * ones (`keptFromElsewhere` in the response), and a daily memory written by
+ * another instance is refused. If generation fails, the day keeps the memory
+ * it had. Weekly/monthly/yearly re-consolidate INSIDE entity-core from
+ * the shorter periods that exist now — so a rerolled daily flows into
+ * the fresh weekly. The previous text is archived to
+ * `.psycheros/memory-baks/` (one .bak per memory, overwritten each
+ * reroll) and returned in the response. The response also names the
+ * downstream consolidation that consumed this period, when one exists.
+ */
+export async function handleRerollMemory(
+  ctx: RouteContext,
+  granularity: string,
+  date: string,
+): Promise<Response> {
+  const respond = (status: number, body: Record<string, unknown>) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  if (!["daily", "weekly", "monthly", "yearly"].includes(granularity)) {
+    return respond(400, {
+      success: false,
+      error:
+        `Rerolling "${granularity}" memories isn't supported — they're hand-authored, not generated.`,
+    });
+  }
+  const gran = granularity as "daily" | "weekly" | "monthly" | "yearly";
+  const mcp = ctx.mcpClient;
+  if (!mcp?.isConnected()) {
+    return respond(503, {
+      success: false,
+      error: "MCP not connected — cannot reroll",
+    });
+  }
+  const mcpDate = date.split("_")[0];
+
+  // Read + archive the text about to be replaced BEFORE touching anything
+  // — the .bak is the restore path (paste back into the editor) if the
+  // reroll is worse than what it replaced. A daily memory is filed per
+  // instance, and a date can hold several: read by date alone answers with
+  // whichever is found first, so this instance's own is asked for by name.
+  let previous: string;
+  let writer: string | undefined;
+  try {
+    const own = gran === "daily"
+      ? await mcp.readMemory(gran, mcpDate, undefined, mcp.instanceId)
+      : null;
+    const entry = own ?? await mcp.readMemory(gran, mcpDate);
+    if (!entry) {
+      return respond(404, {
+        success: false,
+        error: "Memory not found — nothing to reroll",
+      });
+    }
+    previous = entry.content;
+    writer = entry.sourceInstance;
+  } catch (error) {
+    return respond(500, {
+      success: false,
+      error: `Could not read the current memory: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    });
+  }
+
+  // Another instance's memory is not this one's to regenerate.
+  if (gran === "daily" && writer !== mcp.instanceId) {
+    return respond(409, {
+      success: false,
+      error: `The daily memory for ${mcpDate} was written by ${
+        writer || "an unnamed instance"
+      }, not by this one (${mcp.instanceId}). A reroll regenerates only the daily memory this instance summarized.`,
+      previous,
+    });
+  }
+  const bakDir = join(ctx.dataRoot, ".psycheros", "memory-baks");
+  const bakPath = join(bakDir, `${gran}-${mcpDate}.md.bak`);
+  try {
+    await Deno.mkdir(bakDir, { recursive: true });
+    await Deno.writeTextFile(bakPath, previous);
+  } catch (err) {
+    console.warn("[Memory:reroll] .bak archive failed:", err);
+  }
+
+  // Downstream notice: a consolidation that already consumed this
+  // period keeps the OLD derived text until it is rerolled too.
+  let downstream: Record<string, unknown> | null = null;
+  const ds = getDownstreamPeriod(gran, mcpDate);
+  if (ds) {
+    let exists = false;
+    try {
+      exists = !!(await mcp.readMemory(ds.granularity, ds.date));
+    } catch { /* absent */ }
+    downstream = { ...ds, exists };
+  }
+
+  if (gran === "daily") {
+    // Clear every already-done gate (DB record, chat markers, the
+    // entity-core copy) so the summarizer regenerates.
+    const existing = ctx.db.getMemorySummary(mcpDate, "daily");
+    if (existing) ctx.db.deleteMemorySummary(existing.id);
+    ctx.db.clearChatSummarizedForDate(mcpDate);
+
+    // By instance: without it the lookup is the bare date, which no
+    // instance's daily file is named — nothing was deleted, and the
+    // "regeneration" merged into the old text instead of replacing it.
+    const deleted = await mcp.deleteMemory(
+      "daily",
+      mcpDate,
+      undefined,
+      mcp.instanceId,
+    );
+
+    const tz = getDisplayTimezone();
+    const memoryFile = await summarizeDay(
+      new Date(mcpDate + "T00:00:00Z"),
+      ctx.db,
+      mcp,
+      ctx.dataRoot,
+      tz ? { timezone: tz, cutoffHour: DEFAULT_CUTOFF_HOUR } : undefined,
+      { activeProfile: ctx.getActiveLLMProfile() ?? undefined },
+    );
+    if (!memoryFile) {
+      // The day keeps the memory it had, file and record alike.
+      const restored = await mcp.updateMemory("daily", mcpDate, previous);
+      if (existing) {
+        ctx.db.upsertMemorySummary(
+          mcpDate,
+          "daily",
+          existing.filePath,
+          existing.chatIds,
+        );
+      }
+      return respond(500, {
+        success: false,
+        error:
+          `Regeneration produced no memory (no conversations found or generation failed). ${
+            restored
+              ? "The previous memory was put back as it was."
+              : `The previous memory could not be put back — it is archived at ${bakPath}.`
+          }`,
+        previous,
+        bakPath,
+        downstream,
+      });
+    }
+
+    // Lines another writer left in this file are not this run's to replace.
+    // The Discord summary is filed under a synthetic chat id that no
+    // conversation table holds.
+    const kept = bulletsFromElsewhere(
+      previous,
+      (chatId) =>
+        chatId.startsWith("Discord-") ||
+        ctx.db.getConversation(chatId) !== null,
+    );
+    let content = memoryFile.content;
+    if (kept.length > 0) content = withBullets(memoryFile.content, kept);
+    // Write the result down as it is answered: with bullets kept, or when
+    // something survived the delete and the regeneration merged into it.
+    if (kept.length > 0 || !deleted) {
+      await mcp.updateMemory("daily", mcpDate, content);
+    }
+    console.log(
+      `[Memory:reroll] daily ${mcpDate} regenerated${
+        kept.length > 0 ? `; kept ${kept.length} bullet(s) from elsewhere` : ""
+      }`,
+    );
+    return new Response(
+      JSON.stringify({
+        success: true,
+        granularity: "daily",
+        date: mcpDate,
+        content,
+        previous,
+        bakPath,
+        downstream,
+        keptFromElsewhere: kept.length,
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+  }
+
+  // Weekly/monthly/yearly: delete + re-consolidate inside entity-core.
+  await mcp.deleteMemory(gran, mcpDate);
+  const result = await mcp.consolidateMemory(gran, mcpDate);
+  if (!result.success) {
+    return respond(500, {
+      success: false,
+      error:
+        `Consolidation failed: ${result.message}. The old text is preserved at ${bakPath}.`,
+      previous,
+      bakPath,
+      downstream,
+    });
+  }
+  let content: string | null = null;
+  try {
+    content = (await mcp.readMemory(gran, mcpDate))?.content ?? null;
+  } catch { /* read-back raced; the UI reload fetches the editor anyway */ }
+  console.log(`[Memory:reroll] ${gran} ${mcpDate} re-consolidated`);
+  return new Response(
+    JSON.stringify({
+      success: true,
+      granularity: gran,
+      date: mcpDate,
+      content,
+      previous,
+      bakPath,
+      downstream,
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
 }
 
 /**
@@ -6273,6 +6697,13 @@ export async function handleSaveLLMSettings(
 }
 
 /**
+ * Reasoning-effort write-in shape: a short lowercase token (low, high, max,
+ * xhigh…). Providers keep inventing values, so nothing is allowlisted here —
+ * per-model validity is gated at request build (supportsReasoningEffortParam).
+ */
+const REASONING_EFFORT_RE = /^[a-z][a-z0-9]{0,15}$/;
+
+/**
  * Handle POST /api/llm-settings/profile - Add or update a single profile.
  * This eliminates the client-side read-modify-write race condition by doing
  * the merge atomically on the server.
@@ -6302,6 +6733,17 @@ export async function handleSaveLLMProfile(
     const existingIdx = settings.profiles.findIndex((p) => p.id === profile.id);
     // Multimodal toggle: coerce — older UI payloads omit it.
     profile.multimodal = profile.multimodal === true;
+    profile.acceptsAudio = profile.acceptsAudio === true;
+    // Default-sampling switch: coerce the same way.
+    profile.useDefaultSampling = profile.useDefaultSampling === true;
+    // Reasoning effort: normalize the write-in; anything that isn't a short
+    // lowercase token (hand-edited junk) is dropped rather than stored.
+    const rawEffort = typeof profile.reasoningEffort === "string"
+      ? profile.reasoningEffort.trim().toLowerCase()
+      : "";
+    profile.reasoningEffort = REASONING_EFFORT_RE.test(rawEffort)
+      ? rawEffort
+      : undefined;
 
     if (existingIdx >= 0) {
       // Update existing profile — preserve real API key if masked value sent
@@ -6378,128 +6820,135 @@ export async function handleResetLLMSettings(
   }
 }
 
+/** What a partial request is completed with when it matches no saved connection. */
+const UNSAVED_CONNECTION: LLMConnectionProfile = {
+  id: "",
+  name: "",
+  provider: "custom",
+  baseUrl: "",
+  apiKey: "",
+  model: "",
+  workerModel: "",
+  temperature: 1,
+  topP: 0.95,
+  topK: 0,
+  frequencyPenalty: 0,
+  presencePenalty: 0,
+  maxTokens: 4096,
+  contextLength: 128000,
+  thinkingEnabled: false,
+  persistentReasoningIntraTurn: "auto",
+  persistentReasoningInterTurns: 0,
+  multimodal: false,
+  acceptsAudio: false,
+  useDefaultSampling: false,
+};
+
 /**
- * Determine whether a model requires `max_completion_tokens` instead of `max_tokens`.
- * Delegates to the centralized model capabilities detection.
+ * The connection a test runs against: the request's values over the saved
+ * connection with the same id (its address, failing that), so an unsaved edit
+ * is tested as it stands and a masked API key brings in the stored one. With
+ * nothing to go on, the active connection.
  */
-function usesMaxCompletionTokensParam(model: string): boolean {
-  return detectModelCapabilities(model).usesMaxCompletionTokens;
+function connectionToTest(
+  ctx: RouteContext,
+  posted: Partial<LLMConnectionProfile>,
+): LLMConnectionProfile | null {
+  const saved = ctx.getLLMProfileSettings().profiles;
+  const byId = posted.id ? saved.find((p) => p.id === posted.id) : undefined;
+  if (!posted.baseUrl && !posted.apiKey && !posted.model && !byId) {
+    return ctx.getActiveLLMProfile() ?? null;
+  }
+  const existing = byId ??
+    saved.find((p) => p.baseUrl === posted.baseUrl);
+  const profile = { ...UNSAVED_CONNECTION, ...existing, ...posted };
+  if (profile.apiKey.includes("••••")) {
+    profile.apiKey = existing?.apiKey ?? "";
+  }
+  return profile.baseUrl && profile.apiKey && profile.model ? profile : null;
 }
 
 /**
  * Handle POST /api/llm-settings/test - Test an LLM connection.
- * Accepts a profile object (may not be saved yet). Preserves existing API key if masked.
+ *
+ * One short turn through the same client a real message uses, with the
+ * connection's settings as they stand and no tools — whatever a real turn is
+ * refused for is refused here, and the provider's message comes back.
  */
 export async function handleTestLLMConnection(
   ctx: RouteContext,
   request: Request,
 ): Promise<Response> {
-  try {
-    let baseUrl = "";
-    let apiKey = "";
-    let model = "";
-
-    try {
-      const body = await request.json() as
-        | Partial<LLMConnectionProfile>
-        | undefined;
-      if (body) {
-        // If testing a specific profile, use its values
-        baseUrl = body.baseUrl || "";
-        model = body.model || "";
-        // Check if apiKey is masked — if so, look up the real key
-        if (body.apiKey && body.apiKey.includes("••••")) {
-          const current = ctx.getLLMProfileSettings();
-          const existing = body.id
-            ? current.profiles.find((p) => p.id === body.id)
-            : current.profiles.find((p) => p.baseUrl === baseUrl);
-          apiKey = existing?.apiKey || "";
-        } else {
-          apiKey = body.apiKey || "";
-        }
-      }
-    } catch {
-      // No body or invalid JSON
-    }
-
-    // Fall back to active profile if no values provided (empty form submit)
-    if (!baseUrl && !apiKey && !model) {
-      const active = ctx.getActiveLLMProfile();
-      if (active) {
-        baseUrl = active.baseUrl;
-        apiKey = active.apiKey;
-        model = active.model;
-      }
-    }
-
-    if (!baseUrl || !apiKey) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: "No API key or base URL configured",
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-          },
-        },
-      );
-    }
-
-    const startTime = performance.now();
-
-    const providerHeaders: Record<string, string> = {};
-    if (baseUrl.toLowerCase().includes("openrouter.ai")) {
-      providerHeaders["HTTP-Referer"] =
-        "https://github.com/anthropics/psycheros";
-      providerHeaders["X-Title"] = "Psycheros";
-    }
-
-    const response = await fetch(baseUrl, {
-      method: "POST",
+  const reply = (body: Record<string, unknown>) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-        ...providerHeaders,
+        "Access-Control-Allow-Origin": "*",
       },
-      body: JSON.stringify({
-        model: model || "test",
-        messages: [{ role: "user", content: "Hi" }],
-        ...usesMaxCompletionTokensParam(model || "test")
-          ? { max_completion_tokens: 50 }
-          : { max_tokens: 50 },
-        stream: false,
-      }),
     });
 
-    const latency = Math.round(performance.now() - startTime);
+  let posted: Partial<LLMConnectionProfile> = {};
+  try {
+    posted =
+      await request.json() as Partial<LLMConnectionProfile> | undefined ??
+        {};
+  } catch {
+    // No body or invalid JSON — the active connection, then.
+  }
 
-    if (response.ok) {
+  const profile = connectionToTest(ctx, posted);
+  if (!profile) {
+    return reply({
+      success: false,
+      error: "No model, API key or base URL configured",
+    });
+  }
+
+  const startTime = performance.now();
+  try {
+    for await (
+      const _chunk of createClientFromProfile(profile).chatStream([
+        { role: "user", content: "Hi" },
+      ])
+    ) {
+      // Draining the reply is the test: a refused request throws.
+    }
+    return reply({
+      success: true,
+      latency: Math.round(performance.now() - startTime),
+    });
+  } catch (error) {
+    if (!(error instanceof LLMError)) {
+      console.error("[Routes] handleTestLLMConnection error:", error);
+    }
+    return reply({
+      success: false,
+      error: error instanceof LLMError ? error.message : "Connection failed",
+      latency: Math.round(performance.now() - startTime),
+    });
+  }
+}
+
+/**
+ * Handle POST /api/llm-settings/duplicate - Clone a profile server-side
+ * (real credentials copied without a masked round-trip through the
+ * browser). The copy gets a fresh id and a deduplicated " (copy)" name;
+ * switching the model is the point, so it is never auto-activated.
+ */
+export async function handleDuplicateLLMProfile(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { profileId?: string };
+    const settings = ctx.getLLMProfileSettings();
+    const source = settings.profiles.find((p) => p.id === body.profileId);
+    if (!source) {
       return new Response(
-        JSON.stringify({ success: true, latency }),
+        JSON.stringify({ error: "Profile not found" }),
         {
-          headers: {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-          },
-        },
-      );
-    } else {
-      let errorMsg = `HTTP ${response.status}`;
-      try {
-        const errBody = await response.json();
-        if (errBody.error?.message) {
-          errorMsg = errBody.error.message;
-        }
-      } catch {
-        errorMsg = `${errorMsg}: ${response.statusText}`;
-      }
-      return new Response(
-        JSON.stringify({ success: false, error: errorMsg, latency }),
-        {
-          status: 200,
+          status: 404,
           headers: {
             "Content-Type": "application/json",
             "Access-Control-Allow-Origin": "*",
@@ -6507,18 +6956,87 @@ export async function handleTestLLMConnection(
         },
       );
     }
+
+    const copy = structuredClone(source) as LLMConnectionProfile;
+    copy.id = crypto.randomUUID();
+    let name = `${source.name} (copy)`;
+    for (let n = 2; settings.profiles.some((p) => p.name === name); n++) {
+      name = `${source.name} (copy ${n})`;
+    }
+    copy.name = name;
+    settings.profiles.push(copy);
+    await ctx.updateLLMProfileSettings(settings);
+
+    return new Response(JSON.stringify({ success: true, profileId: copy.id }), {
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
   } catch (error) {
-    console.error("[Routes] handleTestLLMConnection error:", error);
+    console.error("[Routes] Failed to duplicate LLM profile:", error);
     return new Response(
-      JSON.stringify({ success: false, error: "Connection failed" }),
+      JSON.stringify({ error: "Failed to duplicate profile" }),
       {
-        status: 200,
+        status: 500,
         headers: {
           "Content-Type": "application/json",
           "Access-Control-Allow-Origin": "*",
         },
       },
     );
+  }
+}
+
+/**
+ * Handle GET /api/vault-settings - Obsidian integration toggle state.
+ */
+export function handleGetVaultSettings(ctx: RouteContext): Response {
+  const manager = ctx.vaultManager;
+  return new Response(
+    JSON.stringify({
+      obsidianEnabled: manager?.obsidianModeOn() === true,
+      path: manager ? manager.vaultDocumentsRoot() : null,
+    }),
+    {
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    },
+  );
+}
+
+/**
+ * Handle POST /api/vault-settings - Persist + apply the Obsidian toggle.
+ */
+export async function handleSaveVaultSettings(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { obsidianEnabled?: boolean };
+    const obsidianEnabled = body.obsidianEnabled === true;
+    await saveVaultSettings(ctx.dataRoot, { obsidianEnabled });
+    ctx.vaultManager?.setObsidianMode(obsidianEnabled);
+    if (obsidianEnabled) {
+      await ctx.vaultManager?.normalizeForObsidian().catch(() => {});
+    }
+    return new Response(JSON.stringify({ success: true }), {
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  } catch (error) {
+    console.error("[Routes] handleSaveVaultSettings error:", error);
+    return new Response(JSON.stringify({ error: "Failed to save" }), {
+      status: 500,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
   }
 }
 
@@ -7647,6 +8165,10 @@ export async function handleSaveImageGenSettings(
         captioning.openrouter.apiKey = current.captioning?.openrouter?.apiKey ||
           captioning.openrouter.apiKey;
       }
+      if (captioning.custom?.apiKey?.includes("••••")) {
+        captioning.custom.apiKey = current.captioning?.custom?.apiKey ||
+          captioning.custom.apiKey;
+      }
 
       current.captioning = captioning;
       await ctx.updateImageGenSettings(current as ImageGenSettings);
@@ -7673,7 +8195,15 @@ export async function handleSaveImageGenSettings(
       );
     }
 
-    await ctx.updateImageGenSettings(body as ImageGenSettings);
+    // Overlay, not replace: a stale client posting generators without
+    // captioner fields must not wipe the captioner profiles.
+    const current = ctx.getImageGenSettings();
+    await ctx.updateImageGenSettings({
+      ...body,
+      captioners: body.captioners ?? current.captioners,
+      activeCaptionerId: body.activeCaptionerId ?? current.activeCaptionerId,
+      captioningEnabled: body.captioningEnabled ?? current.captioningEnabled,
+    } as ImageGenSettings);
     return new Response(JSON.stringify({ success: true }), {
       headers: {
         "Content-Type": "application/json",
@@ -7749,9 +8279,17 @@ export async function handleSaveImageGenSlot(
         generator.settings.gateway.apiKey = existing.settings.gateway?.apiKey ||
           generator.settings.gateway.apiKey;
       }
-      if (generator.settings.comfyui) {
-        generator.settings.comfyui = existing.settings.comfyui ||
-          generator.settings.comfyui;
+      if (generator.settings.novelai?.apiKey?.includes("••••")) {
+        generator.settings.novelai.apiKey = existing.settings.novelai?.apiKey ||
+          generator.settings.novelai.apiKey;
+      }
+      if (generator.settings.sdwebui?.apiKey?.includes("••••")) {
+        generator.settings.sdwebui.apiKey = existing.settings.sdwebui?.apiKey ||
+          generator.settings.sdwebui.apiKey;
+      }
+      if (generator.settings.comfyui?.apiKey?.includes("••••")) {
+        generator.settings.comfyui.apiKey = existing.settings.comfyui?.apiKey ||
+          generator.settings.comfyui.apiKey;
       }
       if (generator.settings.native) {
         generator.settings.native = existing.settings.native ||
@@ -7781,6 +8319,404 @@ export async function handleSaveImageGenSlot(
           "Access-Control-Allow-Origin": "*",
         },
       },
+    );
+  }
+}
+
+/**
+ * Handle POST /api/image-gen-settings/captioning-test - Caption a tiny
+ * built-in test image through the current (possibly unsaved) captioning
+ * config, so a broken hookup surfaces in Settings instead of silently
+ * failing on chat attachments. Preserves masked keys, mirroring the save.
+ */
+export async function handleTestCaptioningConnection(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const respond = (payload: Record<string, unknown>): Response =>
+    new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+
+  try {
+    const body = await request.json() as {
+      captioning?: CaptioningSettings;
+      captionerId?: string;
+    };
+    const captioning = body.captioning;
+    if (!captioning?.provider) {
+      return respond({
+        success: false,
+        error: "No captioning configuration provided",
+      });
+    }
+
+    // Un-mask keys against the saved config — the rendered form shows
+    // masked secrets; a test must work without re-entering them. With a
+    // captionerId the real keys come from THAT profile; otherwise fall
+    // back to the legacy single config.
+    const genSettings = ctx.getImageGenSettings();
+    const saved = body.captionerId
+      ? genSettings.captioners.find((c) => c.id === body.captionerId)
+        ?.settings
+      : genSettings.captioning;
+    if (captioning.gemini?.apiKey?.includes("••••") && saved?.gemini) {
+      captioning.gemini.apiKey = saved.gemini.apiKey;
+    }
+    if (captioning.openrouter?.apiKey?.includes("••••") && saved?.openrouter) {
+      captioning.openrouter.apiKey = saved.openrouter.apiKey;
+    }
+    if (captioning.custom?.apiKey?.includes("••••") && saved?.custom) {
+      captioning.custom.apiKey = saved.custom.apiKey;
+    }
+
+    const startTime = performance.now();
+    try {
+      const dual = await captionImageDual(
+        CAPTION_TEST_IMAGE_BASE64,
+        "image/png",
+        captioning,
+      );
+      const latency = Math.round(performance.now() - startTime);
+      return respond({
+        success: true,
+        latency,
+        short: dual.short,
+        long: dual.long,
+      });
+    } catch (error) {
+      const latency = Math.round(performance.now() - startTime);
+      const message = error instanceof Error ? error.message : String(error);
+      return respond({ success: false, error: message, latency });
+    }
+  } catch (error) {
+    console.error("[Routes] handleTestCaptioningConnection error:", error);
+    return respond({ success: false, error: "Test request failed" });
+  }
+}
+
+/** A 16×16 solid blue PNG — the captioning test subject. */
+const CAPTION_TEST_IMAGE_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGOwiTpBEmIY1TCqYfhqAACGaV4QF9vLkgAAAABJRU5ErkJggg==";
+
+/**
+ * Handle POST /api/image-gen-settings/test - Generate a tiny test image
+ * through one generator's current (possibly unsaved) config, so a broken
+ * hookup surfaces in Settings instead of mid-conversation. Preserves
+ * existing API keys when masked values are sent, mirroring the slot save.
+ */
+export async function handleTestImageGenConnection(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const respond = (payload: Record<string, unknown>): Response =>
+    new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+
+  try {
+    const body = await request.json() as { generator?: ImageGenConfig };
+    const generator = body.generator;
+    if (!generator?.provider) {
+      return respond({
+        success: false,
+        error: "No generator configuration provided",
+      });
+    }
+
+    // Un-mask API keys against the saved generator — the rendered form
+    // shows masked secrets, and a test must work without re-entering them.
+    const saved = ctx.getImageGenSettings().generators.find((g) =>
+      g.id === generator.id
+    );
+    if (saved) {
+      for (
+        const key of [
+          "openrouter",
+          "gemini",
+          "venice",
+          "nanogpt",
+          "gateway",
+          "novelai",
+          "sdwebui",
+          "comfyui",
+        ] as const
+      ) {
+        const sent = generator.settings[key];
+        const prev = saved.settings[key];
+        if (sent?.apiKey?.includes("••••") && prev?.apiKey) {
+          sent.apiKey = prev.apiKey;
+        }
+      }
+    }
+
+    const startTime = performance.now();
+    try {
+      const result = await runImageGenerator(
+        generator,
+        "a small blue circle on a plain white background",
+      );
+      const latency = Math.round(performance.now() - startTime);
+      return respond({
+        success: true,
+        latency,
+        imageDataUrl: `data:${result.mediaType};base64,${result.imageData}`,
+      });
+    } catch (error) {
+      const latency = Math.round(performance.now() - startTime);
+      const message = error instanceof Error ? error.message : String(error);
+      return respond({ success: false, error: message, latency });
+    }
+  } catch (error) {
+    console.error("[Routes] handleTestImageGenConnection error:", error);
+    return respond({ success: false, error: "Test request failed" });
+  }
+}
+
+/**
+ * Handle POST /api/image-gen-settings/duplicate - Clone a generator
+ * server-side so real credentials never round-trip masked through the
+ * browser. Fresh id + deduplicated " (copy)" name; enabled state copied.
+ */
+export async function handleDuplicateImageGenSlot(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { id?: string };
+    const settings = ctx.getImageGenSettings();
+    const source = settings.generators.find((g) => g.id === body.id);
+    if (!source) {
+      return new Response(
+        JSON.stringify({ error: "Generator not found" }),
+        {
+          status: 404,
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
+        },
+      );
+    }
+
+    const copy = structuredClone(source);
+    copy.id = crypto.randomUUID();
+    let name = `${source.name} (copy)`;
+    for (let n = 2; settings.generators.some((g) => g.name === name); n++) {
+      name = `${source.name} (copy ${n})`;
+    }
+    copy.name = name;
+    settings.generators.push(copy);
+    await ctx.updateImageGenSettings(settings);
+
+    return new Response(
+      JSON.stringify({ success: true, generatorId: copy.id }),
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
+    );
+  } catch (error) {
+    console.error("[Routes] Failed to duplicate image generator:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to duplicate generator" }),
+      {
+        status: 500,
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
+    );
+  }
+}
+
+/**
+ * POST /api/image-gen-settings/captioner — Upsert one captioner profile.
+ * Masked API keys (rendered form values) are replaced with the real keys
+ * from the existing profile with the same id. `activate: true` marks the
+ * profile active in the same save.
+ */
+export async function handleSaveCaptioner(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as {
+      captioner?: CaptionerConfig;
+      activate?: boolean;
+    };
+    const incoming = body.captioner;
+    if (!incoming?.id || !incoming.name?.trim() || !incoming.provider) {
+      return new Response(
+        JSON.stringify({ error: "Captioner id, name, and provider required" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    const settings = ctx.getImageGenSettings();
+    const [preserved] = preserveCaptionerKeys([incoming], settings.captioners);
+    const idx = settings.captioners.findIndex((c) => c.id === incoming.id);
+    if (idx >= 0) settings.captioners[idx] = preserved;
+    else settings.captioners.push(preserved);
+    // First captioner ever created becomes active by itself — a captioner
+    // list with no active pick serves nobody.
+    if (body.activate || settings.activeCaptionerId === null) {
+      settings.activeCaptionerId = preserved.id;
+    }
+    await ctx.updateImageGenSettings(settings);
+    return new Response(JSON.stringify({ success: true }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("[Routes] Failed to save captioner:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to save captioner" }),
+      { status: 500, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/**
+ * POST /api/image-gen-settings/captioner/activate — Set the active
+ * captioner. The active profile feeds every captioning consumer (chat
+ * attachments, Discord, voice camera frames, image tools).
+ */
+export async function handleActivateCaptioner(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { id?: string };
+    const settings = ctx.getImageGenSettings();
+    if (!settings.captioners.some((c) => c.id === body.id)) {
+      return new Response(JSON.stringify({ error: "Captioner not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    settings.activeCaptionerId = body.id!;
+    await ctx.updateImageGenSettings(settings);
+    return new Response(JSON.stringify({ success: true }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("[Routes] Failed to activate captioner:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to activate captioner" }),
+      { status: 500, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/**
+ * POST /api/image-gen-settings/captioner/delete — Remove a captioner
+ * profile. Deleting the active one nulls the active pick; the resolver
+ * falls back to the first remaining profile.
+ */
+export async function handleDeleteCaptioner(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { id?: string };
+    const settings = ctx.getImageGenSettings();
+    const before = settings.captioners.length;
+    settings.captioners = settings.captioners.filter((c) => c.id !== body.id);
+    if (settings.captioners.length === before) {
+      return new Response(JSON.stringify({ error: "Captioner not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (settings.activeCaptionerId === body.id) {
+      settings.activeCaptionerId = null;
+    }
+    await ctx.updateImageGenSettings(settings);
+    return new Response(JSON.stringify({ success: true }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("[Routes] Failed to delete captioner:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to delete captioner" }),
+      { status: 500, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/**
+ * POST /api/image-gen-settings/captioner/duplicate — Clone a captioner
+ * server-side so real credentials never round-trip masked through the
+ * browser (the generator-duplicate pattern).
+ */
+export async function handleDuplicateCaptioner(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { id?: string };
+    const settings = ctx.getImageGenSettings();
+    const source = settings.captioners.find((c) => c.id === body.id);
+    if (!source) {
+      return new Response(JSON.stringify({ error: "Captioner not found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const copy = structuredClone(source);
+    copy.id = crypto.randomUUID();
+    let name = `${source.name} (copy)`;
+    for (let n = 2; settings.captioners.some((c) => c.name === name); n++) {
+      name = `${source.name} (copy ${n})`;
+    }
+    copy.name = name;
+    settings.captioners.push(copy);
+    await ctx.updateImageGenSettings(settings);
+    return new Response(
+      JSON.stringify({ success: true, captionerId: copy.id }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+  } catch (error) {
+    console.error("[Routes] Failed to duplicate captioner:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to duplicate captioner" }),
+      { status: 500, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/**
+ * POST /api/image-gen-settings/captioner/enabled — The global auto-caption
+ * gate (chat attachments, Discord media, voice camera frames). Tool calls
+ * like describe_image work regardless.
+ */
+export async function handleSetCaptioningEnabled(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { enabled?: boolean };
+    const settings = ctx.getImageGenSettings();
+    settings.captioningEnabled = !!body.enabled;
+    await ctx.updateImageGenSettings(settings);
+    return new Response(JSON.stringify({ success: true }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("[Routes] Failed to set captioning enabled:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to save setting" }),
+      { status: 500, headers: { "Content-Type": "application/json" } },
     );
   }
 }
@@ -8083,12 +9019,46 @@ export async function handleServeImageFile(
     "Access-Control-Allow-Origin": "*",
   };
 
+  const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+  const serveWebp = (data: Uint8Array) =>
+    new Response(data.buffer.slice(0, data.byteLength) as ArrayBuffer, {
+      headers: { "Content-Type": "image/webp", ...IMAGE_HEADERS },
+    });
+  const serveThumbFor = async (
+    imageUrlPath: string,
+  ): Promise<Response | null> => {
+    const candidates = thumbCandidates(imageUrlPath, ctx.dataRoot);
+    if (!candidates) return null;
+    for (const p of candidates) {
+      try {
+        return serveWebp(await Deno.readFile(p));
+      } catch { /* try next */ }
+    }
+    // Lazy backfill — the thumb may not exist while its full does.
+    const full = await resolveImageFull(
+      imageUrlPath,
+      ctx.dataRoot,
+      libSettings,
+    );
+    if (full) {
+      for (const p of candidates) {
+        try {
+          await generateThumbnail(full, p);
+          return serveWebp(await Deno.readFile(p));
+        } catch { /* try next */ }
+      }
+    }
+    return null;
+  };
+
   // Thumbnail routes — must be checked before the parent prefix matches.
+  // Client thumb URLs append ".webp" to the full URL (`abc.png.webp`) —
+  // the resolver accepts both that legacy form and the canonical
+  // extension-swapped name.
   const thumbMatch = path.match(
     /^\/(generated-images|chat-attachments)\/thumbs\/(.+)$/,
   );
   if (thumbMatch) {
-    const dirName = thumbMatch[1];
     const thumbFilename = thumbMatch[2];
     if (
       thumbFilename.includes("..") || thumbFilename.includes("/") ||
@@ -8099,44 +9069,90 @@ export async function handleServeImageFile(
     if (!thumbFilename.endsWith(".webp")) {
       return new Response("Not found", { status: 404 });
     }
-
-    const dirPath = `${ctx.dataRoot}/.psycheros/${dirName}`;
-    const thumbPath = `${dirPath}/thumbs/${thumbFilename}`;
-    const sourceFilename = thumbFilename.slice(0, -5); // strip ".webp"
-    const sourcePath = `${dirPath}/${sourceFilename}`;
-
-    try {
-      try {
-        const data = await Deno.readFile(thumbPath);
-        return new Response(data, {
-          headers: { "Content-Type": "image/webp", ...IMAGE_HEADERS },
-        });
-      } catch {
-        // Lazy backfill — generate from source then read.
-        await generateThumbnail(sourcePath, thumbPath);
-        const data = await Deno.readFile(thumbPath);
-        return new Response(data, {
-          headers: { "Content-Type": "image/webp", ...IMAGE_HEADERS },
-        });
-      }
-    } catch {
-      return new Response("Not found", { status: 404 });
-    }
+    // Reconstruct the full-image URL the thumb request derives from.
+    const sourceName = thumbFilename.slice(0, -5); // strip ".webp"
+    const imageUrlPath = `/${thumbMatch[1]}/${sourceName}`;
+    const thumbResp = await serveThumbFor(imageUrlPath);
+    if (thumbResp) return thumbResp;
+    return new Response("Not found", { status: 404 });
   }
 
-  // Map URL paths to filesystem directories
+  // Library fulls: resolve through the decoupled image library, falling
+  // back to the thumbnail when the full is absent (purged upload, moved
+  // library) — degrade, never 404, for the entity's images.
+  if (
+    path.startsWith("/generated-images/") ||
+    path.startsWith("/chat-attachments/")
+  ) {
+    const filename = path.slice(path.indexOf("/", 1) + 1);
+    if (
+      filename.includes("..") || filename.includes("/") ||
+      filename.includes("\\")
+    ) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    const full = await resolveImageFull(path, ctx.dataRoot, libSettings);
+    if (full) {
+      try {
+        const data = await Deno.readFile(full);
+        const ext = full.split(".").pop()?.toLowerCase();
+        const mediaType = ext === "jpg" || ext === "jpeg"
+          ? "image/jpeg"
+          : ext === "webp"
+          ? "image/webp"
+          : ext === "gif"
+          ? "image/gif"
+          : "image/png";
+        return new Response(data, {
+          headers: { "Content-Type": mediaType, ...IMAGE_HEADERS },
+        });
+      } catch { /* fall through to thumb */ }
+    }
+    const thumbResp = await serveThumbFor(path);
+    if (thumbResp) return thumbResp;
+    return new Response("Not found", { status: 404 });
+  }
+
+  // Map URL paths to filesystem directories. The URL prefix and disk dir
+  // match for the first three; avatar-assets serves from .psycheros/avatar
+  // (slice by the matched prefix, not the dir name).
   let dirName: string;
-  if (path.startsWith("/generated-images/")) {
-    dirName = "generated-images";
-  } else if (path.startsWith("/anchors/")) {
+  let urlPrefix: string;
+  if (path.startsWith("/anchors/")) {
     dirName = "anchors";
-  } else if (path.startsWith("/chat-attachments/")) {
-    dirName = "chat-attachments";
+    urlPrefix = "/anchors/";
+  } else if (path.startsWith("/avatar-assets/")) {
+    dirName = "avatar";
+    urlPrefix = "/avatar-assets/";
   } else {
     return new Response("Not found", { status: 404 });
   }
 
-  const filename = path.slice(`/${dirName}/`.length);
+  // Look-scoped avatar assets: /avatar-assets/looks/<key>/<file> — one
+  // extra level (or two for a look's own animations/ pool), still flat
+  // and traversal-guarded per segment.
+  let filename = path.slice(urlPrefix.length);
+  if (dirName === "avatar" && filename.startsWith("looks/")) {
+    const rest = filename.slice("looks/".length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) return new Response("Not found", { status: 404 });
+    const lookKey = rest.slice(0, slash);
+    let file = rest.slice(slash + 1);
+    if (!/^[a-z0-9-]+$/.test(lookKey)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    let subDir = "";
+    if (file.startsWith("animations/")) {
+      subDir = "animations/";
+      file = file.slice("animations/".length);
+    } else if (file.startsWith("specials/")) {
+      // A 3D look's motion specials (the sprite special's twin).
+      subDir = "specials/";
+      file = file.slice("specials/".length);
+    }
+    filename = file;
+    dirName = `avatar/looks/${lookKey}${subDir ? "/" + subDir : ""}`;
+  }
   // Prevent path traversal
   if (
     filename.includes("..") || filename.includes("/") || filename.includes("\\")
@@ -8154,6 +9170,10 @@ export async function handleServeImageFile(
       ? "image/webp"
       : ext === "gif"
       ? "image/gif"
+      : ext === "vrm" || ext === "vrma"
+      ? "model/gltf-binary"
+      : ext === "bvh"
+      ? "text/plain; charset=utf-8"
       : "image/png";
 
     return new Response(data, {
@@ -8198,7 +9218,10 @@ export async function handleUploadChatAttachment(
     const id = crypto.randomUUID();
     const ext = file.name.split(".").pop() || "png";
     const filename = `${id}.${ext}`;
-    const attachmentsDir = `${ctx.dataRoot}/.psycheros/chat-attachments`;
+    // Uploads live in the decoupled image library (uncapped originals);
+    // thumbs on the light side.
+    const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+    const attachmentsDir = uploadsFullsDir(ctx.dataRoot, libSettings);
     await Deno.mkdir(attachmentsDir, { recursive: true });
 
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -8207,7 +9230,7 @@ export async function handleUploadChatAttachment(
     try {
       await generateThumbnail(
         `${attachmentsDir}/${filename}`,
-        `${attachmentsDir}/thumbs/${filename}.webp`,
+        join(thumbsDir(ctx.dataRoot, "uploads"), `${filename}.webp`),
       );
     } catch (thumbError) {
       console.warn("[Routes] Chat attachment thumbnail failed:", thumbError);
@@ -8267,6 +9290,7 @@ export function handleVisionGeneratorsFragment(ctx: RouteContext): Response {
  * Handle GET /fragments/settings/vision/anchors - Anchors tab content.
  */
 export function handleVisionAnchorsFragment(ctx: RouteContext): Response {
+  const anchorsDir = join(ctx.dataRoot, ".psycheros", "anchors");
   const anchors = ctx.db.getRawDb()
     .prepare("SELECT * FROM anchor_images ORDER BY created_at DESC")
     .all<
@@ -8278,7 +9302,10 @@ export function handleVisionAnchorsFragment(ctx: RouteContext): Response {
         file_size: number;
         created_at: string;
       }
-    >();
+    >()
+    // A row outlives its picture when the file is lost; the page then says so
+    // instead of asking for an image that is not there.
+    .map((a) => ({ ...a, hasFile: existsSync(join(anchorsDir, a.filename)) }));
   const html = renderVisionAnchorsTab(anchors);
   return new Response(html, {
     headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -8294,18 +9321,15 @@ export async function handleVisionGalleryFragment(
 ): Promise<Response> {
   let result: GalleryResult;
   try {
-    result = await scanGalleryImages(ctx, 0, 24);
+    result = await scanGalleryImages(ctx);
   } catch (error) {
     console.error("[Routes] Failed to scan gallery images:", error);
     result = {
-      totalSize: 0,
-      generatedCount: 0,
-      userCount: 0,
-      total: 0,
-      offset: 0,
-      limit: 24,
-      hasMore: false,
-      images: [],
+      generated: { images: [], count: 0, usageBytes: 0 },
+      uploads: { images: [], count: 0, usageBytes: 0 },
+      libraryPath: "",
+      libraryPathConfigured: null,
+      libraryReason: "kept",
     };
   }
   const html = renderVisionGalleryTab(result);
@@ -8329,9 +9353,193 @@ export function handleVisionImageGenSlotFragment(
   });
 }
 
+/**
+ * GET /fragments/settings/vision/captioner/:id (or /new) — Captioner
+ * profile editor. Renders masked secrets; Test/Save un-mask server-side.
+ */
+export function handleVisionCaptionerFragment(
+  ctx: RouteContext,
+  id: string | null,
+): Response {
+  const masked = maskImageGenSettings(ctx.getImageGenSettings());
+  const captioner = id
+    ? masked.captioners.find((c) => c.id === id) ?? null
+    : null;
+  if (id && !captioner) {
+    return new Response("Captioner not found", { status: 404 });
+  }
+  const html = renderVisionCaptionerPage(captioner, masked.activeCaptionerId);
+  return new Response(html, {
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
 // =============================================================================
 // Tools Settings API Routes
 // =============================================================================
+
+// =============================================================================
+// MCP Servers (external — the entity as client)
+// =============================================================================
+
+/** Header keys that carry secrets — masked in API responses; saves restore
+ * the real values from the stored config when the masked form comes back. */
+const MCP_SENSITIVE_HEADER_RE = /authorization|token|key|secret/i;
+
+function maskMcpServers(servers: McpServerConfig[]): McpServerConfig[] {
+  return servers.map((s) => ({
+    ...s,
+    transport: s.transport.type === "http" && s.transport.headers
+      ? {
+        ...s.transport,
+        headers: Object.fromEntries(
+          Object.entries(s.transport.headers).map(([k, v]) => [
+            k,
+            MCP_SENSITIVE_HEADER_RE.test(k) ? maskApiKey(v) : v,
+          ]),
+        ),
+      }
+      : s.transport,
+  }));
+}
+
+/** Validate incoming servers, restoring masked header secrets from the
+ * stored config. Throws on invalid entries (caller maps to 400). */
+function mergeMcpServers(
+  incoming: McpServerConfig[],
+  stored: McpServerConfig[],
+): McpServerConfig[] {
+  const storedById = new Map(stored.map((s) => [s.id, s]));
+  return incoming.map((s) => {
+    if (!MCP_SERVER_ID_RE.test(s.id ?? "")) {
+      throw new Error(
+        `Server id "${s.id}" is invalid — lowercase letters, digits, dashes.`,
+      );
+    }
+    if (
+      !s.transport ||
+      (s.transport.type !== "stdio" && s.transport.type !== "http")
+    ) {
+      throw new Error(`Server "${s.id}" needs a stdio or http transport.`);
+    }
+    if (s.transport.type === "stdio" && !s.transport.command?.trim()) {
+      throw new Error(`Server "${s.id}" needs a launch command.`);
+    }
+    if (s.transport.type === "http" && !s.transport.url?.trim()) {
+      throw new Error(`Server "${s.id}" needs a URL.`);
+    }
+    if (s.transport.type === "http" && s.transport.headers) {
+      const prev = storedById.get(s.id);
+      const prevHeaders = prev?.transport.type === "http"
+        ? prev.transport.headers
+        : undefined;
+      if (prevHeaders) {
+        for (const [k, v] of Object.entries(s.transport.headers)) {
+          if (
+            MCP_SENSITIVE_HEADER_RE.test(k) && isMaskedApiKey(v) &&
+            prevHeaders[k]
+          ) {
+            s.transport.headers[k] = prevHeaders[k];
+          }
+        }
+      }
+    }
+    return { ...s, tools: s.tools ?? {} };
+  });
+}
+
+/** Masked settings + live states — shared by the API route and the
+ * Plugins settings fragment. */
+export async function getMcpServersViewModel(
+  ctx: RouteContext,
+): Promise<{
+  servers: ReturnType<typeof maskMcpServers>;
+  states: ReturnType<ReturnType<typeof getMcpServerManager>["states"]>;
+}> {
+  const settings = await loadMcpServersSettings(ctx.dataRoot);
+  return {
+    servers: maskMcpServers(settings.servers),
+    states: getMcpServerManager().states(),
+  };
+}
+
+/** GET /api/mcp-servers — masked settings + live connection states. */
+export async function handleGetMcpServers(
+  ctx: RouteContext,
+): Promise<Response> {
+  return new Response(
+    JSON.stringify(await getMcpServersViewModel(ctx)),
+    { headers: { "Content-Type": "application/json" } },
+  );
+}
+
+/** POST /api/mcp-servers — save the server list and apply (connect /
+ * disconnect / re-sync registered tools). */
+export async function handleSaveMcpServers(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { servers?: McpServerConfig[] };
+    if (!Array.isArray(body.servers)) {
+      return new Response(
+        JSON.stringify({ error: "'servers' array required" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    const stored = await loadMcpServersSettings(ctx.dataRoot);
+    const merged = mergeMcpServers(body.servers, stored.servers);
+    const ids = new Set(merged.map((s) => s.id));
+    if (ids.size !== merged.length) {
+      return new Response(
+        JSON.stringify({ error: "Duplicate server ids." }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    await saveMcpServersSettings(ctx.dataRoot, { servers: merged });
+    await getMcpServerManager().applySettings({ servers: merged });
+    return new Response(
+      JSON.stringify({ success: true }),
+      { headers: { "Content-Type": "application/json" } },
+    );
+  } catch (error) {
+    return new Response(
+      JSON.stringify({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/** POST /api/mcp-servers/test — one-off connect + discovery for a config
+ * (settings UI's "Connect & Browse"). Never touches live connections. */
+export async function handleTestMcpServer(
+  _ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { server?: McpServerConfig };
+    const cfg = body.server;
+    if (!cfg?.transport) {
+      return new Response(
+        JSON.stringify({ error: "'server' with a transport required" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    const result = await getMcpServerManager().probe(cfg);
+    return new Response(JSON.stringify(result), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    return new Response(
+      JSON.stringify({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
 
 /**
  * Handle GET /api/tools-settings - Return current tools settings with all tool metadata.
@@ -8394,6 +9602,51 @@ export function handleGetToolsSettings(ctx: RouteContext): Response {
 /**
  * Handle POST /api/tools-settings - Save and apply tools settings.
  */
+/** POST /api/tools-settings/toggle — switch one built-in tool on or off.
+ * An overlay: every other switch keeps its value. */
+export async function handleToggleTool(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const headers = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+  };
+  const body = await request.json().catch(() => ({})) as {
+    name?: unknown;
+    enabled?: unknown;
+  };
+  const name = typeof body.name === "string"
+    ? body.name.trim().toLowerCase()
+    : "";
+  if (!name || typeof body.enabled !== "boolean") {
+    return new Response(
+      JSON.stringify({
+        error: "A tool name and enabled (true or false) are needed.",
+      }),
+      { status: 400, headers },
+    );
+  }
+  if (!(name in AVAILABLE_TOOLS)) {
+    return new Response(JSON.stringify({ error: "No tool by that name." }), {
+      status: 404,
+      headers,
+    });
+  }
+  await ctx.updateToolSettings({
+    toolOverrides: {
+      ...ctx.getToolSettings().toolOverrides,
+      [name]: body.enabled,
+    },
+  });
+  return new Response(
+    JSON.stringify({ success: true, name, enabled: body.enabled }),
+    {
+      headers,
+    },
+  );
+}
+
 export async function handleSaveToolsSettings(
   ctx: RouteContext,
   request: Request,
@@ -8968,7 +10221,7 @@ function jsonResp(data: unknown, status = 200): Response {
 
 const GENERAL_SETTINGS_PATH = ".psycheros/general-settings.json";
 
-async function loadGeneralSettings(
+export async function loadGeneralSettings(
   dataRoot: string,
 ): Promise<GeneralSettings> {
   try {
@@ -8980,9 +10233,19 @@ async function loadGeneralSettings(
       entityName: saved.entityName || "Assistant",
       userName: saved.userName || "You",
       timezone: saved.timezone ?? "",
+      textScale: saved.textScale ?? 1,
+      lineHeight: saved.lineHeight ?? 1,
+      chatFont: saved.chatFont ?? "default",
     };
   } catch {
-    return { entityName: "Assistant", userName: "You", timezone: "" };
+    return {
+      entityName: "Assistant",
+      userName: "You",
+      timezone: "",
+      textScale: 1,
+      lineHeight: 1,
+      chatFont: "default",
+    };
   }
 }
 
@@ -9012,10 +10275,31 @@ export async function handleSaveGeneralSettings(
     const body = await request.json() as Partial<GeneralSettings>;
     const current = await loadGeneralSettings(ctx.dataRoot);
 
+    const clamp = (v: number, lo: number, hi: number) =>
+      Math.min(Math.max(v, lo), hi);
+    // The uploaded font can only be chosen while its file exists.
+    const requestedFont = typeof body.chatFont === "string"
+      ? body.chatFont
+      : null;
+    const uploaded = requestedFont === "custom"
+      ? await readUploadedFont(ctx.dataRoot)
+      : null;
+    const chatFont = requestedFont !== null &&
+        CHAT_FONTS.some((font) => font.id === requestedFont) &&
+        (requestedFont !== "custom" || uploaded)
+      ? requestedFont
+      : current.chatFont ?? "default";
     const updated: GeneralSettings = {
       entityName: body.entityName || current.entityName,
       userName: body.userName || current.userName,
       timezone: body.timezone !== undefined ? body.timezone : current.timezone,
+      textScale: body.textScale !== undefined
+        ? clamp(Number(body.textScale) || 1, 0.85, 1.5)
+        : current.textScale,
+      lineHeight: body.lineHeight !== undefined
+        ? clamp(Number(body.lineHeight) || 1, 0.8, 1.6)
+        : current.lineHeight,
+      chatFont,
     };
 
     const settingsDir = `${ctx.dataRoot}/.psycheros`;
@@ -9030,6 +10314,12 @@ export async function handleSaveGeneralSettings(
       Deno.env.set("PSYCHEROS_DISPLAY_TZ", updated.timezone);
     } else {
       Deno.env.delete("PSYCHEROS_DISPLAY_TZ");
+    }
+
+    // A timezone change moves schedule evaluation — resync pulse
+    // schedules and the memory-daily cadence into the new zone.
+    if (current.timezone !== updated.timezone) {
+      ctx.onDisplayTimezoneChanged?.(updated.timezone || null);
     }
 
     return new Response(JSON.stringify({ success: true }), {
@@ -9053,14 +10343,179 @@ export async function handleSaveGeneralSettings(
   }
 }
 
+function fontErrorResponse(status: number, error: string): Response {
+  return new Response(JSON.stringify({ error }), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+/** The Theme tab's font controls, as the settings stand now. */
+async function renderChatFontControlsNow(ctx: RouteContext): Promise<string> {
+  const [settings, uploaded] = await Promise.all([
+    loadGeneralSettings(ctx.dataRoot),
+    readUploadedFont(ctx.dataRoot),
+  ]);
+  return renderChatFontControls(
+    {
+      ...settings,
+      chatFont: resolveChatFont(settings.chatFont, !!uploaded).id,
+    },
+    uploaded,
+  );
+}
+
+async function saveChatFontSetting(
+  ctx: RouteContext,
+  chatFont: ChatFontId,
+): Promise<void> {
+  const settingsDir = `${ctx.dataRoot}/.psycheros`;
+  await Deno.mkdir(settingsDir, { recursive: true });
+  await Deno.writeTextFile(
+    `${settingsDir}/general-settings.json`,
+    JSON.stringify(
+      { ...(await loadGeneralSettings(ctx.dataRoot)), chatFont },
+      null,
+      2,
+    ) + "\n",
+  );
+}
+
+/**
+ * Handle POST /api/general-settings/font - Upload the one custom font.
+ *
+ * The file's first bytes decide what it is; its name and declared type do
+ * not. It replaces any earlier upload and becomes the conversation font. The
+ * response is the Theme tab's font controls, re-rendered.
+ *
+ * @param ctx - Route context
+ * @param request - HTTP Request with multipart form data (field "font")
+ * @returns HTTP Response with the font controls as HTML
+ */
+export async function handleUploadChatFont(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const file = (await request.formData()).get("font");
+    if (!(file instanceof File)) {
+      return fontErrorResponse(400, "No file provided");
+    }
+    if (file.size > MAX_UPLOADED_FONT_BYTES) {
+      return fontErrorResponse(400, "File too large. Maximum size: 10MB");
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const format = sniffFontFormat(bytes);
+    if (!format) {
+      return fontErrorResponse(
+        400,
+        "Not a font file. Upload a .ttf, .otf, .woff or .woff2 file.",
+      );
+    }
+    await saveUploadedFont(ctx.dataRoot, bytes, format, file.name);
+    await saveChatFontSetting(ctx, "custom");
+    const html = await renderChatFontControlsNow(ctx);
+    return new Response(html, {
+      status: 201,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  } catch (error) {
+    console.error("[Routes] handleUploadChatFont error:", error);
+    return fontErrorResponse(500, "Upload failed");
+  }
+}
+
+/**
+ * Handle DELETE /api/general-settings/font - Remove the uploaded font. The
+ * conversation falls back to the default font if it was the one in use.
+ *
+ * @param ctx - Route context
+ * @returns HTTP Response with the font controls as HTML
+ */
+export async function handleDeleteChatFont(
+  ctx: RouteContext,
+): Promise<Response> {
+  try {
+    await deleteUploadedFont(ctx.dataRoot);
+    if ((await loadGeneralSettings(ctx.dataRoot)).chatFont === "custom") {
+      await saveChatFontSetting(ctx, "default");
+    }
+    const html = await renderChatFontControlsNow(ctx);
+    return new Response(html, {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  } catch (error) {
+    console.error("[Routes] handleDeleteChatFont error:", error);
+    return fontErrorResponse(500, "Removal failed");
+  }
+}
+
+/**
+ * Handle GET /api/general-settings/font/file - The uploaded font itself,
+ * only ever served as a font.
+ *
+ * @param ctx - Route context
+ * @param url - The request URL; `v` names the file's version when present
+ * @returns HTTP Response with the font file
+ */
+export async function handleServeChatFont(
+  ctx: RouteContext,
+  url: URL,
+): Promise<Response> {
+  const font = await readUploadedFont(ctx.dataRoot);
+  if (!font) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "Content-Type": "text/plain" },
+    });
+  }
+  const bytes = await Deno.readFile(
+    uploadedFontPath(ctx.dataRoot, font.format),
+  ).catch((error: unknown) => {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  });
+  if (!bytes) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "Content-Type": "text/plain" },
+    });
+  }
+  // A request naming the file's current version may cache it for good: a
+  // replaced font is a new URL. Anything else revalidates.
+  const version = url.searchParams.get("v");
+  const current = version !== null && Number(version) === font.version;
+  return new Response(bytes, {
+    headers: {
+      "Content-Type": uploadedFontContentType(font.format),
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": current
+        ? "public, max-age=31536000, immutable"
+        : "no-cache",
+    },
+  });
+}
+
 /**
  * Handle GET /fragments/settings/general - Render the General Settings page.
  */
 export async function handleGeneralSettingsFragment(
   ctx: RouteContext,
 ): Promise<Response> {
-  const settings = await loadGeneralSettings(ctx.dataRoot);
-  const html = renderGeneralSettings(settings);
+  const [settings, uploaded] = await Promise.all([
+    loadGeneralSettings(ctx.dataRoot),
+    readUploadedFont(ctx.dataRoot),
+  ]);
+  const html = renderGeneralSettings(
+    {
+      ...settings,
+      chatFont: resolveChatFont(settings.chatFont, !!uploaded).id,
+    },
+    uploaded,
+  );
   return new Response(html, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
@@ -9467,18 +10922,21 @@ export async function handleUpdateVault(
   const isHtmx = request.headers.get("HX-Request") === "true";
 
   try {
-    const updates: { title?: string; content?: string } = {};
+    const updates: { title?: string; content?: string; tags?: string[] } = {};
 
     if (isHtmx) {
       const formData = await request.formData();
       const title = formData.get("title") as string;
       const content = formData.get("content") as string;
+      const tags = formData.get("tags") as string | null;
       if (title) updates.title = title;
       if (content !== null) updates.content = content;
+      if (tags !== null) updates.tags = parseVaultTagsInput(tags);
     } else {
       const body = await request.json() as Record<string, unknown>;
       if (body.title) updates.title = String(body.title);
       if (body.content !== undefined) updates.content = String(body.content);
+      if (Array.isArray(body.tags)) updates.tags = body.tags.map(String);
     }
 
     const doc = await ctx.vaultManager.updateDocument(id, updates);
@@ -9570,9 +11028,50 @@ export async function handleSearchVault(
 
 /**
  * Handle GET /fragments/settings/vault - Vault management view.
+ * `?q=`/`?tag=` pre-apply filters (deep link / back-nav).
  */
-export function handleVaultFragment(ctx: RouteContext): Response {
-  return vaultHtml(renderVaultView(ctx));
+export async function handleVaultFragment(
+  ctx: RouteContext,
+  url: URL,
+): Promise<Response> {
+  const q = url.searchParams.get("q") ?? "";
+  const tag = url.searchParams.get("tag") ?? "";
+  let docs;
+  if (q || tag) {
+    docs = await ctx.vaultManager?.searchDocuments(q, {
+      tag: tag || undefined,
+    });
+  }
+  return vaultHtml(
+    renderVaultView(ctx, undefined, undefined, { q, tag, docs }),
+  );
+}
+
+/**
+ * Handle GET /fragments/settings/vault/list - just the filtered document
+ * list (the search box and tag chips swap this region so the input keeps
+ * focus while typing).
+ */
+export async function handleVaultListFragment(
+  ctx: RouteContext,
+  url: URL,
+): Promise<Response> {
+  const q = url.searchParams.get("q") ?? "";
+  const tag = url.searchParams.get("tag") ?? "";
+  const docs = await ctx.vaultManager?.searchDocuments(q, {
+    tag: tag || undefined,
+  });
+  return vaultHtml(renderVaultList(docs ?? [], q, tag));
+}
+
+/** Comma-separated tag input → trimmed, deduped, non-empty list. */
+function parseVaultTagsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const t = part.trim();
+    if (t) seen.add(t);
+  }
+  return [...seen];
 }
 
 /**
@@ -9593,56 +11092,17 @@ function renderVaultView(
   ctx: RouteContext,
   statusMsg?: string,
   statusType?: "success" | "error",
+  filter?: { q?: string; tag?: string; docs?: VaultDocument[] },
 ): string {
-  const docs = ctx.vaultManager?.listDocuments() ?? [];
+  const q = filter?.q ?? "";
+  const tag = filter?.tag ?? "";
+  const docs = filter?.docs ?? ctx.vaultManager?.listDocuments() ?? [];
 
   const statusHtml = statusMsg
     ? `<div class="settings-status visible ${statusType}">${
       escapeHtml(statusMsg)
     }</div>`
     : "";
-
-  const docCards = docs.length === 0
-    ? `<div class="vault-empty">No documents in the Data Vault. Upload a file or the entity can create documents using vault.</div>`
-    : docs.map((d) => {
-      const sourceLabel = d.source === "entity" ? "entity" : "upload";
-      const sizeKB = (d.fileSize / 1024).toFixed(1);
-      const date = new Date(d.updatedAt).toLocaleDateString([], {
-        timeZone: Deno.env.get("PSYCHEROS_DISPLAY_TZ") || Deno.env.get("TZ") ||
-          undefined,
-      });
-
-      return `<div class="vault-card" hx-target="#chat" hx-swap="innerHTML">
-        <div class="vault-card-header">
-          <span class="vault-card-title">${escapeHtml(d.title)}</span>
-          <div class="vault-card-meta">
-            <span class="vault-type-badge">${d.fileType.toUpperCase()}</span>
-            <span class="vault-source-badge">${sourceLabel}</span>
-          </div>
-        </div>
-        <div class="vault-card-body">
-          <span>${d.chunkCount} chunks</span>
-          <span>${sizeKB} KB</span>
-          <span>${date}</span>
-        </div>
-        <div class="vault-card-actions">
-          <a class="btn btn--sm" hx-get="/fragments/settings/vault/${d.id}">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            View/Edit
-          </a>
-          <button class="btn btn--sm btn--danger"
-            hx-delete="/api/vault/${d.id}"
-            hx-confirm="Delete this document?"
-            hx-target="#chat"
-            hx-swap="innerHTML"
-            hx-on::after-request="if(event.detail.successful) htmx.ajax('GET','/fragments/settings/vault',{target:'#chat',swap:'innerHTML'})"
-            onclick="event.stopPropagation()">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-            Delete
-          </button>
-        </div>
-      </div>`;
-    }).join("\n");
 
   return `<div class="settings-view">
   <div class="settings-header">
@@ -9664,6 +11124,17 @@ function renderVaultView(
   </div>
   <div class="settings-content" id="settings-content">
     ${statusHtml}
+    <!-- Obsidian integration (docs/design/vault-obsidian.md) -->
+    <div class="llm-fields" style="margin-bottom: var(--sp-4);">
+      <div class="llm-field">
+        <label class="toggle-label">
+          <input type="checkbox" id="vault-obsidian-toggle" role="switch" aria-label="Obsidian integration">
+          <span class="toggle-slider"></span>
+          <span class="toggle-text">Obsidian integration</span>
+        </label>
+        <span class="llm-field-hint" id="vault-obsidian-path" style="display:none;"></span>
+      </div>
+    </div>
     <div class="vault-upload">
       <form hx-post="/api/vault" hx-encoding="multipart/form-data" hx-target="#chat" hx-swap="innerHTML">
         <div class="form-row">
@@ -9684,11 +11155,111 @@ function renderVaultView(
         </div>
       </form>
     </div>
-    <div class="vault-list">
-      ${docCards}
+    <div class="vault-toolbar">
+      <input type="search" id="vault-search-input" name="q" class="input-field" placeholder="Search titles and content…" value="${
+    escapeHtml(q)
+  }" autocomplete="off"
+        hx-get="/fragments/settings/vault/list"
+        hx-trigger="input changed delay:300ms, search"
+        hx-target="#vault-list" hx-swap="innerHTML"
+        hx-include="closest .vault-toolbar" />
+      <input type="hidden" name="tag" value="${escapeHtml(tag)}" />
+    </div>
+    <div id="vault-list">
+      ${renderVaultList(docs, q, tag)}
     </div>
   </div>
 </div>`;
+}
+
+/**
+ * The filtered document list region (swapped into #vault-list by the
+ * search box and tag chips): active-filter chips + document cards.
+ */
+function renderVaultList(
+  docs: VaultDocument[],
+  q: string,
+  tag: string,
+): string {
+  const activeChips = q || tag
+    ? `<div class="vault-filter-row">${
+      q ? `<span class="vault-filter-chip">search: ${escapeHtml(q)}</span>` : ""
+    }${
+      tag
+        ? `<button type="button" class="vault-filter-chip vault-filter-chip--clear"
+            hx-get="/fragments/settings/vault/list"
+            hx-include="#vault-search-input"
+            hx-target="#vault-list" hx-swap="innerHTML">tag: ${
+          escapeHtml(tag)
+        } ×</button>`
+        : ""
+    }</div>`
+    : "";
+
+  const docCards = docs.length === 0
+    ? `<div class="vault-empty">${
+      q || tag
+        ? "No documents match."
+        : "No documents in the Data Vault. Upload a file or the entity can create documents using vault."
+    }</div>`
+    : docs.map((d) => {
+      const sourceLabel = d.source === "entity" ? "entity" : "upload";
+      const sizeKB = (d.fileSize / 1024).toFixed(1);
+      const date = new Date(d.updatedAt).toLocaleDateString([], {
+        timeZone: Deno.env.get("PSYCHEROS_DISPLAY_TZ") ||
+          Deno.env.get("TZ") || undefined,
+      });
+      const tagChips = d.tags.length > 0
+        ? `<div class="vault-card-tags">${
+          d.tags.map((t) =>
+            `<button type="button" class="vault-tag-chip"
+              hx-get="/fragments/settings/vault/list"
+              hx-vals='{"tag":${JSON.stringify(t)}}'
+              hx-include="#vault-search-input"
+              hx-target="#vault-list" hx-swap="innerHTML">${
+              escapeHtml(t)
+            }</button>`
+          ).join("")
+        }</div>`
+        : "";
+
+      return `<div class="vault-card" hx-target="#chat" hx-swap="innerHTML">
+        <div class="vault-card-header">
+          <span class="vault-card-title">${escapeHtml(d.title)}</span>
+          <div class="vault-card-meta">
+            <span class="vault-type-badge">${d.fileType.toUpperCase()}</span>
+            <span class="vault-source-badge">${sourceLabel}</span>
+          </div>
+        </div>
+        <div class="vault-card-body">
+          <span>${d.chunkCount} chunks</span>
+          <span>${sizeKB} KB</span>
+          <span>${date}</span>
+        </div>
+        ${tagChips}
+        <div class="vault-card-actions">
+          <a class="btn btn--sm" hx-get="/fragments/settings/vault/${d.id}">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            View/Edit
+          </a>
+          <button class="btn btn--sm btn--danger"
+            hx-delete="/api/vault/${d.id}"
+            hx-confirm="Delete this document?"
+            hx-target="#chat"
+            hx-swap="innerHTML"
+            hx-on::after-request="if(event.detail.successful) htmx.ajax('GET','/fragments/settings/vault',{target:'#chat',swap:'innerHTML'})"
+            onclick="event.stopPropagation()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            Delete
+          </button>
+        </div>
+      </div>`;
+    }).join("\n");
+
+  return `${activeChips}
+    <div class="vault-list">
+      ${docCards}
+    </div>`;
 }
 
 async function renderVaultDetailView(
@@ -9736,7 +11307,10 @@ async function renderVaultDetailView(
   }
 
   const renderedContent = contentText ? renderMarkdown(contentText) : "";
-  const canView = doc.fileType === "md" || doc.fileType === "txt" || isEditable;
+  // Content editing is md/txt/entity-only (binary formats can't round-trip
+  // through a textarea); title and tags are editable on EVERY document.
+  const canEditContent = doc.fileType === "md" || doc.fileType === "txt" ||
+    isEditable;
   const showLoadError = loadError
     ? `<div class="settings-status visible error" style="margin-bottom:var(--sp-3)">${
       escapeHtml(loadError)
@@ -9760,7 +11334,7 @@ async function renderVaultDetailView(
         <p class="settings-desc">
           ${doc.fileType.toUpperCase()} | ${doc.chunkCount} chunks | ${
     (doc.fileSize / 1024).toFixed(1)
-  } KB | ${doc.source}
+  } KB | ${doc.source}${doc.tags.length > 0 ? ` | ${doc.tags.join(", ")}` : ""}
         </p>
       </div>
     </div>
@@ -9772,19 +11346,12 @@ async function renderVaultDetailView(
         <span class="settings-editor-filename">${
     escapeHtml(doc.filename)
   }</span>
-        ${
-    canView
-      ? `
         <div class="vault-view-toggle" style="margin-left:auto;display:flex;gap:var(--sp-1)">
           <button type="button" class="btn btn--sm vault-toggle-btn vault-toggle-btn--active" onclick="this.classList.add('vault-toggle-btn--active');this.nextElementSibling.classList.remove('vault-toggle-btn--active');document.getElementById('vault-view-mode').style.display='';document.getElementById('vault-edit-mode').style.display='none'">View</button>
           <button type="button" class="btn btn--sm vault-toggle-btn" onclick="this.classList.add('vault-toggle-btn--active');this.previousElementSibling.classList.remove('vault-toggle-btn--active');document.getElementById('vault-edit-mode').style.display='';document.getElementById('vault-view-mode').style.display='none'">Edit</button>
-        </div>`
-      : ""
-  }
+        </div>
       </div>
-      <div id="vault-view-mode" class="vault-view-content" style="${
-    canView ? "" : "display:none"
-  }">
+      <div id="vault-view-mode" class="vault-view-content">
         ${
     contentText
       ? `<div class="assistant-text">${renderedContent}</div>`
@@ -9797,12 +11364,23 @@ async function renderVaultDetailView(
             <label>Title</label>
             <input type="text" name="title" value="${escapeHtml(doc.title)}" />
           </div>
-          <div class="form-group">
+          <div class="form-group" style="margin-bottom:var(--sp-3)">
+            <label>Tags</label>
+            <input type="text" name="tags" value="${
+    escapeHtml(doc.tags.join(", "))
+  }" placeholder="comma-separated" />
+            <p class="settings-note">Comma-separated. Clear the field to remove all tags.</p>
+          </div>
+          ${
+    canEditContent
+      ? `<div class="form-group">
             <label>Content</label>
             <textarea name="content" class="settings-textarea" rows="20">${
-    escapeHtml(contentText)
-  }</textarea>
-          </div>
+        escapeHtml(contentText)
+      }</textarea>
+          </div>`
+      : ""
+  }
           <div class="settings-editor-actions">
             <button type="submit" class="btn btn--primary">Save Changes</button>
             <a class="btn btn--ghost" hx-get="/fragments/settings/vault" hx-target="#chat" hx-swap="innerHTML">Cancel</a>
@@ -9982,6 +11560,89 @@ export async function handlePushVapidKey(
       },
     );
   }
+}
+
+// =============================================================================
+// Desktop Notification Routes
+// =============================================================================
+
+/**
+ * GET /api/notifications/settings — notification toggle state.
+ */
+export async function handleGetNotificationSettings(
+  ctx: RouteContext,
+): Promise<Response> {
+  const settings = await loadNotificationSettings(ctx.dataRoot);
+  return new Response(JSON.stringify(settings), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+/**
+ * POST /api/notifications/settings — persist { enabled, showPreview }.
+ */
+export async function handleSaveNotificationSettings(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as {
+      enabled?: boolean;
+      showPreview?: boolean;
+    };
+    const settings = await loadNotificationSettings(ctx.dataRoot);
+    if (typeof body.enabled === "boolean") settings.enabled = body.enabled;
+    if (typeof body.showPreview === "boolean") {
+      settings.showPreview = body.showPreview;
+    }
+    await saveNotificationSettings(ctx.dataRoot, settings);
+    return new Response(JSON.stringify({ success: true, ...settings }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  } catch (error) {
+    console.error(
+      "[Notifications] Settings save error:",
+      error instanceof Error ? error.message : String(error),
+    );
+    return new Response(
+      JSON.stringify({ error: "Failed to save notification settings" }),
+      {
+        status: 500,
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
+    );
+  }
+}
+
+/**
+ * POST /api/notifications/test — push a test notification through the full
+ * Web Push chain and report what happened.
+ */
+export async function handleNotificationTest(
+  ctx: RouteContext,
+): Promise<Response> {
+  const result = await sendTestNotification(
+    ctx.dataRoot,
+    ctx.db.getRawDb(),
+  );
+  return new Response(JSON.stringify(result), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
 }
 
 // =============================================================================
@@ -10561,43 +12222,55 @@ export async function handleEmbedMemories(
 // =============================================================================
 
 export interface GalleryImage {
+  /** Thumb filename (`<uuid>_full.webp` / `leaf.jpg.webp`). */
   filename: string;
-  path: string;
-  category: "generated" | "user";
-  size: number;
+  /** Display URL — resolves through the serving chain (full, else thumb). */
   url: string;
   createdAt: string;
+  /** True when the full-size file is absent (purged / moved library). */
+  purged: boolean;
+  /** Full-size bytes (0 when purged). */
+  size: number;
   prompt?: string;
   generator?: string;
   description?: string;
 }
 
-export interface GalleryResult {
-  totalSize: number;
-  generatedCount: number;
-  userCount: number;
-  total: number;
-  offset: number;
-  limit: number;
-  hasMore: boolean;
+export interface GallerySection {
   images: GalleryImage[];
+  count: number;
+  /** Bytes of the section's full-size library dir. */
+  usageBytes: number;
+}
+
+export interface GalleryResult {
+  generated: GallerySection;
+  uploads: GallerySection;
+  /** The RESOLVED library root (verify results; never pre-filled into
+   * the settings input — absolute paths with home dirs don't belong in
+   * screenshots). */
+  libraryPath: string;
+  /** The CONFIGURED path, null when the library sits at the default
+   * location — the settings input shows this, empty when null. */
+  libraryPathConfigured: string | null;
+  /** "kept" unless a container would discard the wanted location, in which
+   * case the library sits under `.psycheros` (image-library/persistence.ts). */
+  libraryReason: LibraryLocationReason;
 }
 
 /**
- * Scan generated-images and chat-attachments directories, cross-referencing
- * with messages table for metadata (prompt, generator, date).
+ * The GALLERY reads THUMBS as the source of truth (light side) — entries
+ * survive fulls being purged or living in a decoupled external library.
+ * Metadata (prompt/generator/dates) cross-references the messages table.
+ * design: docs/design/image-library.md.
  */
-const GALLERY_IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif"];
 const GALLERY_CACHE_TTL_MS = 60_000;
 
 interface GalleryCacheEntry {
-  genDirMtime: number | null;
-  attDirMtime: number | null;
+  genThumbsMtime: number | null;
+  upThumbsMtime: number | null;
   generatedAt: number;
-  allImages: GalleryImage[];
-  totalSize: number;
-  generatedCount: number;
-  userCount: number;
+  result: GalleryResult;
 }
 
 let galleryCache: GalleryCacheEntry | null = null;
@@ -10710,12 +12383,15 @@ async function dirMtime(path: string): Promise<number | null> {
 
 async function buildGalleryIndex(
   ctx: RouteContext,
-  genDirMtime: number | null,
-  attDirMtime: number | null,
+  genThumbsMtime: number | null,
+  upThumbsMtime: number | null,
 ): Promise<GalleryCacheEntry> {
-  const genDir = `${ctx.dataRoot}/.psycheros/generated-images`;
-  const attDir = `${ctx.dataRoot}/.psycheros/chat-attachments`;
+  const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+  const genThumbsDir = thumbsDir(ctx.dataRoot, "generated");
+  const upThumbsDir = thumbsDir(ctx.dataRoot, "uploads");
 
+  // Metadata cross-reference, keyed by stem so legacy (`uuid.png`) and
+  // current (`uuid_full.png`) message references both match a thumb.
   const genRows = ctx.db.getRawDb()
     .prepare(
       `SELECT content, created_at, metadata FROM messages
@@ -10723,7 +12399,12 @@ async function buildGalleryIndex(
        ORDER BY created_at ASC`,
     )
     .all<{ content: string; created_at: string; metadata: string | null }>();
-  const genMeta = buildGenMetaMap(genRows);
+  const genMeta = new Map(
+    [...buildGenMetaMap(genRows)].map(([k, v]) => [
+      k.replace(/\.[^.]+$/, "").replace(/_full$/, ""),
+      v,
+    ]),
+  );
 
   const attRows = ctx.db.getRawDb()
     .prepare(
@@ -10734,148 +12415,181 @@ async function buildGalleryIndex(
     .all<{ content: string; created_at: string }>();
   const attMeta = buildAttDateMap(attRows);
 
-  const allImages: GalleryImage[] = [];
-  let totalSize = 0;
-  let generatedCount = 0;
-  let userCount = 0;
-
-  try {
-    for await (const entry of Deno.readDir(genDir)) {
-      if (!entry.isFile) continue;
-      const ext = entry.name.split(".").pop()?.toLowerCase();
-      if (!GALLERY_IMAGE_EXTENSIONS.includes(ext || "")) continue;
-
-      let stat: Deno.FileInfo;
-      try {
-        stat = await Deno.stat(`${genDir}/${entry.name}`);
-      } catch {
-        continue;
+  const generated: GalleryImage[] = [];
+  const uploads: GalleryImage[] = [];
+  // Fulls presence sets (purged badges + resolvable display URLs).
+  const listFiles = async (dir: string): Promise<string[]> => {
+    const names: string[] = [];
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (entry.isFile) names.push(entry.name);
       }
+    } catch { /* absent */ }
+    return names;
+  };
+  const [genFulls, upFulls] = await Promise.all([
+    listFiles(generatedFullsDir(ctx.dataRoot, libSettings)),
+    listFiles(uploadsFullsDir(ctx.dataRoot, libSettings)),
+  ]);
+  const genFullByStem = new Map(
+    genFulls.map((f) => [f.replace(/\.[^.]+$/, "").replace(/_full$/, ""), f]),
+  );
+  const upFullByName = new Set(upFulls);
 
-      const meta = genMeta.get(entry.name);
-      const createdAt = meta?.createdAt ||
-        stat.birthtime?.toISOString() || stat.mtime?.toISOString() || "";
-
-      allImages.push({
-        filename: entry.name,
-        path: `/generated-images/${entry.name}`,
-        category: "generated",
-        size: stat.size,
-        url: `/generated-images/${entry.name}`,
-        createdAt,
-        prompt: meta?.prompt,
-        generator: meta?.generator,
-        description: meta?.description,
-      });
-      totalSize += stat.size;
-      generatedCount++;
+  // The index is the UNION of thumbs and fulls — most legacy images have
+  // no thumb yet (they were lazy), and purged uploads have no full. A
+  // listed-but-thumbless entry lazy-backfills its thumbnail on the
+  // browser's first request (the thumb route generates from the full).
+  const genSeen = new Set<string>();
+  const pushGenerated = (stem: string, createdAt: string, size = 0) => {
+    if (genSeen.has(stem)) return;
+    genSeen.add(stem);
+    const meta = genMeta.get(stem);
+    const full = genFullByStem.get(stem);
+    generated.push({
+      filename: stem + "_full.webp",
+      url: full
+        ? `/generated-images/${full}`
+        : `/generated-images/${stem}_full.webp`,
+      createdAt: meta?.createdAt || createdAt,
+      purged: !full,
+      size,
+      prompt: meta?.prompt,
+      generator: meta?.generator,
+      description: meta?.description,
+    });
+  };
+  try {
+    for await (const entry of Deno.readDir(genThumbsDir)) {
+      if (!entry.isFile || !entry.name.endsWith(".webp")) continue;
+      const stem = entry.name.replace(/\.webp$/, "").replace(/_full$/, "");
+      let mtime = "";
+      try {
+        const stat = await Deno.stat(join(genThumbsDir, entry.name));
+        mtime = stat.birthtime?.toISOString() || stat.mtime?.toISOString() ||
+          "";
+      } catch { /* raced */ }
+      pushGenerated(stem, mtime);
     }
-  } catch {
-    // Directory doesn't exist yet
+  } catch { /* dir absent */ }
+  for (const [stem, full] of genFullByStem) {
+    let mtime = "";
+    let size = 0;
+    try {
+      const stat = await Deno.stat(
+        join(generatedFullsDir(ctx.dataRoot, libSettings), full),
+      );
+      mtime = stat.birthtime?.toISOString() || stat.mtime?.toISOString() || "";
+      size = stat.size;
+    } catch { /* raced */ }
+    pushGenerated(stem, mtime, size);
   }
 
+  const upSeen = new Set<string>();
+  const pushUpload = (fullName: string, createdAt: string, size = 0) => {
+    if (upSeen.has(fullName)) return;
+    upSeen.add(fullName);
+    uploads.push({
+      filename: fullName + ".webp",
+      url: `/chat-attachments/${fullName}`,
+      createdAt: attMeta.get(fullName) || createdAt,
+      purged: !upFullByName.has(fullName),
+      size,
+    });
+  };
   try {
-    for await (const entry of Deno.readDir(attDir)) {
-      if (!entry.isFile) continue;
-      const ext = entry.name.split(".").pop()?.toLowerCase();
-      if (!GALLERY_IMAGE_EXTENSIONS.includes(ext || "")) continue;
-
-      let stat: Deno.FileInfo;
+    for await (const entry of Deno.readDir(upThumbsDir)) {
+      if (!entry.isFile || !entry.name.endsWith(".webp")) continue;
+      const fullName = entry.name.replace(/\.webp$/, "");
+      let mtime = "";
       try {
-        stat = await Deno.stat(`${attDir}/${entry.name}`);
-      } catch {
-        continue;
-      }
-
-      const createdAt = attMeta.get(entry.name) ||
-        stat.birthtime?.toISOString() || stat.mtime?.toISOString() || "";
-
-      allImages.push({
-        filename: entry.name,
-        path: `/chat-attachments/${entry.name}`,
-        category: "user",
-        size: stat.size,
-        url: `/chat-attachments/${entry.name}`,
-        createdAt,
-      });
-      totalSize += stat.size;
-      userCount++;
+        const stat = await Deno.stat(join(upThumbsDir, entry.name));
+        mtime = stat.birthtime?.toISOString() || stat.mtime?.toISOString() ||
+          "";
+      } catch { /* raced */ }
+      pushUpload(fullName, mtime);
     }
-  } catch {
-    // Directory doesn't exist yet
+  } catch { /* dir absent */ }
+  for (const fullName of upFullByName) {
+    let mtime = "";
+    let size = 0;
+    try {
+      const stat = await Deno.stat(
+        join(uploadsFullsDir(ctx.dataRoot, libSettings), fullName),
+      );
+      mtime = stat.birthtime?.toISOString() || stat.mtime?.toISOString() || "";
+      size = stat.size;
+    } catch { /* raced */ }
+    pushUpload(fullName, mtime, size);
   }
 
-  allImages.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  generated.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  uploads.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+  const [generatedUsage, uploadsUsage] = await Promise.all([
+    dirSizeBytes(generatedFullsDir(ctx.dataRoot, libSettings)),
+    dirSizeBytes(uploadsFullsDir(ctx.dataRoot, libSettings)),
+  ]);
+
+  const result: GalleryResult = {
+    generated: {
+      images: generated,
+      count: generated.length,
+      usageBytes: generatedUsage,
+    },
+    uploads: {
+      images: uploads,
+      count: uploads.length,
+      usageBytes: uploadsUsage,
+    },
+    libraryPath: libraryRoot(ctx.dataRoot, libSettings),
+    libraryPathConfigured: libSettings.libraryPath,
+    libraryReason: libraryLocation(ctx.dataRoot, libSettings).reason,
+  };
   return {
-    genDirMtime,
-    attDirMtime,
+    genThumbsMtime,
+    upThumbsMtime,
     generatedAt: Date.now(),
-    allImages,
-    totalSize,
-    generatedCount,
-    userCount,
+    result,
   };
 }
 
 async function getCachedGalleryIndex(
   ctx: RouteContext,
 ): Promise<GalleryCacheEntry> {
-  const genDir = `${ctx.dataRoot}/.psycheros/generated-images`;
-  const attDir = `${ctx.dataRoot}/.psycheros/chat-attachments`;
-  const genMtime = await dirMtime(genDir);
-  const attMtime = await dirMtime(attDir);
+  const genMtime = await dirMtime(thumbsDir(ctx.dataRoot, "generated"));
+  const upMtime = await dirMtime(thumbsDir(ctx.dataRoot, "uploads"));
 
   if (
     galleryCache &&
-    galleryCache.genDirMtime === genMtime &&
-    galleryCache.attDirMtime === attMtime &&
+    galleryCache.genThumbsMtime === genMtime &&
+    galleryCache.upThumbsMtime === upMtime &&
     Date.now() - galleryCache.generatedAt < GALLERY_CACHE_TTL_MS
   ) {
     return galleryCache;
   }
 
-  galleryCache = await buildGalleryIndex(ctx, genMtime, attMtime);
+  galleryCache = await buildGalleryIndex(ctx, genMtime, upMtime);
   return galleryCache;
 }
 
 /**
- * Scan generated-images and chat-attachments directories, cross-referencing
- * with messages table for metadata (prompt, generator, date). Results are
- * cached with directory-mtime + TTL invalidation.
+ * List gallery images from the thumbnail source of truth, cross-referencing
+ * the messages table for metadata. Cached on thumbs-dir mtimes + TTL.
  */
-async function scanGalleryImages(
-  ctx: RouteContext,
-  offset: number,
-  limit: number,
-): Promise<GalleryResult> {
-  const index = await getCachedGalleryIndex(ctx);
-  const paginated = index.allImages.slice(offset, offset + limit);
-  return {
-    totalSize: index.totalSize,
-    generatedCount: index.generatedCount,
-    userCount: index.userCount,
-    total: index.allImages.length,
-    offset,
-    limit,
-    hasMore: offset + limit < index.allImages.length,
-    images: paginated,
-  };
+async function scanGalleryImages(ctx: RouteContext): Promise<GalleryResult> {
+  return (await getCachedGalleryIndex(ctx)).result;
 }
 
 /**
- * Handle GET /api/gallery/images - List images with pagination (JSON API).
+ * Handle GET /api/gallery/images - List gallery images (JSON API).
  */
 export async function handleGalleryImages(
   ctx: RouteContext,
-  request: Request,
+  _request: Request,
 ): Promise<Response> {
-  const url = new URL(request.url);
-  const offset = parseInt(url.searchParams.get("offset") || "0");
-  const limit = Math.min(parseInt(url.searchParams.get("limit") || "24"), 96);
-
   try {
-    const result = await scanGalleryImages(ctx, offset, limit);
+    const result = await scanGalleryImages(ctx);
     return new Response(JSON.stringify(result), {
       headers: {
         "Content-Type": "application/json",
@@ -10895,6 +12609,135 @@ export async function handleGalleryImages(
       },
     );
   }
+}
+
+/**
+ * Handle POST /api/gallery/purge-uploads — delete ALL upload full-size
+ * files (thumbnails survive on the light side; conversations degrade to
+ * thumbnails). The gallery's Uploads section button.
+ */
+export async function handlePurgeUploadFulls(
+  ctx: RouteContext,
+): Promise<Response> {
+  try {
+    const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+    const dir = uploadsFullsDir(ctx.dataRoot, libSettings);
+    let purged = 0;
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (!entry.isFile) continue;
+        try {
+          await Deno.remove(join(dir, entry.name));
+          purged++;
+        } catch { /* raced */ }
+      }
+    } catch { /* dir absent */ }
+    galleryCache = null; // purge badges must refresh
+    console.log(`[Gallery] purged ${purged} upload full(s)`);
+    return new Response(JSON.stringify({ success: true, purged }), {
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  } catch (error) {
+    console.error("[Routes] Failed to purge upload fulls:", error);
+    return new Response(
+      JSON.stringify({ error: "Failed to purge upload fulls" }),
+      {
+        status: 500,
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
+    );
+  }
+}
+
+/**
+ * Handle GET /api/image-library-settings — the library path, purge window,
+ * and a disk-usage summary.
+ */
+export async function handleGetImageLibrarySettings(
+  ctx: RouteContext,
+): Promise<Response> {
+  const settings = await loadImageLibrarySettings(ctx.dataRoot);
+  return new Response(
+    JSON.stringify({
+      settings,
+      libraryPath: libraryRoot(ctx.dataRoot, settings),
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
+}
+
+/**
+ * Handle POST /api/image-library-settings — save the library path / purge
+ * window. The library path only affects where NEW fulls land and where
+ * resolution looks — existing files don't move (the operator moves them,
+ * then points the setting; Verify confirms).
+ */
+export async function handleSaveImageLibrarySettings(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as {
+      libraryPath?: string | null;
+      uploadPurgeDays?: number;
+    };
+    const settings = await loadImageLibrarySettings(ctx.dataRoot);
+    if (body.libraryPath !== undefined) {
+      settings.libraryPath =
+        typeof body.libraryPath === "string" && body.libraryPath.trim()
+          ? body.libraryPath.trim()
+          : null;
+    }
+    const wanted = decideLibraryLocation(
+      ctx.dataRoot,
+      settings.libraryPath,
+      readMountTable(),
+    );
+    if (wanted.reason === "configured-not-kept") {
+      throw new Error(
+        "That folder is not kept by this container, so images saved there would be lost on a rebuild. Choose a folder on a mounted drive, or leave it blank.",
+      );
+    }
+    if (typeof body.uploadPurgeDays === "number" && body.uploadPurgeDays >= 0) {
+      settings.uploadPurgeDays = Math.floor(body.uploadPurgeDays);
+    }
+    await saveImageLibrarySettings(ctx.dataRoot, settings);
+    galleryCache = null;
+    return new Response(JSON.stringify({ success: true }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    return new Response(
+      JSON.stringify({
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+  }
+}
+
+/**
+ * Handle POST /api/image-library/verify — pair every thumbnail against a
+ * resolvable full ("N of M found; K thumbnail-only"). The re-couple check.
+ */
+export async function handleVerifyImageLibrary(
+  ctx: RouteContext,
+): Promise<Response> {
+  const settings = await loadImageLibrarySettings(ctx.dataRoot);
+  const result = await verifyLibrary(ctx.dataRoot, settings);
+  return new Response(
+    JSON.stringify({
+      ...result,
+      libraryPath: libraryRoot(ctx.dataRoot, settings),
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
 }
 
 /**
@@ -12004,65 +13847,268 @@ export async function handleDeleteEventRule(
 }
 
 // =============================================================================
-// Voice Chat Routes
+// Voice Routes — Settings > Audio: voices, listening, calls, clips
 // =============================================================================
 
-/**
- * GET /api/voice/settings — Retrieve voice settings (masked).
- */
-export function handleGetVoiceSettings(ctx: RouteContext): Response {
-  const settings = ctx.getVoiceSettings();
-  return new Response(
-    JSON.stringify(maskVoiceSettings(settings)),
-    { headers: { "Content-Type": "application/json" } },
-  );
+const VOICE_JSON_HEADERS = {
+  "Content-Type": "application/json",
+  "Access-Control-Allow-Origin": "*",
+};
+
+function voiceJson(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: VOICE_JSON_HEADERS,
+  });
 }
 
 /**
- * POST /api/voice/settings — Save voice settings.
+ * GET /api/voice/settings — the settings with every API key masked.
+ */
+export function handleGetVoiceSettings(ctx: RouteContext): Response {
+  return voiceJson(maskVoiceSettings(ctx.getVoiceSettings()));
+}
+
+/**
+ * POST /api/voice/settings — an overlay: the switches and the call
+ * settings. A field that is present replaces its value; one that is absent
+ * keeps it. Voices and listening profiles have their own routes, so no
+ * save carries every key — a whole-object post from the browser raced the
+ * keep-alive job's write and a push-to-talk save made mid-call.
  */
 export async function handleSaveVoiceSettings(
   ctx: RouteContext,
   request: Request,
 ): Promise<Response> {
   try {
-    const settings = (await request.json()) as VoiceSettings;
-    await ctx.updateVoiceSettings(settings);
-    return new Response(
-      JSON.stringify({ success: true }),
-      { headers: { "Content-Type": "application/json" } },
-    );
+    const patch =
+      (await request.json().catch(() => ({}))) as VoiceSettingsPatch;
+    const next = applyVoiceSettingsPatch(ctx.getVoiceSettings(), patch);
+    await ctx.updateVoiceSettings(next);
+    return voiceJson({
+      success: true,
+      enabled: next.enabled,
+      calls: next.calls,
+    });
   } catch (error) {
     console.error("[Routes] Failed to save voice settings:", error);
-    return new Response(
-      JSON.stringify({ error: "Failed to save settings" }),
-      { status: 500, headers: { "Content-Type": "application/json" } },
+    return voiceJson({ error: "Failed to save settings" }, 500);
+  }
+}
+
+/** A profile from a save: normalised, and with a masked API key replaced
+ * by the stored one (matched by id). A new profile cannot bring a mask. */
+function incomingProfile<T extends { id: string }>(
+  raw: unknown,
+  stored: T[],
+  what: string,
+  normalize: (profile: Partial<T>) => T,
+): T {
+  const profile = normalize(
+    (raw && typeof raw === "object" ? raw : {}) as Partial<T>,
+  );
+  return restoreProfileKeys(
+    profile,
+    stored.find((entry) => entry.id === profile.id),
+    what,
+  );
+}
+
+/** POST /api/voice/voice — add or replace one voice. */
+export async function handleSaveVoice(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { voice?: unknown };
+    const voice = incomingProfile(
+      body.voice,
+      ctx.getVoiceSettings().voices,
+      "voice",
+      normalizeVoice,
     );
+    await ctx.updateVoiceSettings(upsertVoice(ctx.getVoiceSettings(), voice));
+    return voiceJson({ success: true, id: voice.id });
+  } catch (error) {
+    return voiceJson({
+      error: error instanceof Error
+        ? error.message
+        : "The voice could not be saved.",
+    }, 400);
+  }
+}
+
+/** POST /api/voice/voice/delete — remove one voice. */
+export async function handleDeleteVoice(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const body = await request.json().catch(() => ({})) as { id?: string };
+  if (!body.id) return voiceJson({ error: "No voice was named." }, 400);
+  await ctx.updateVoiceSettings(removeVoice(ctx.getVoiceSettings(), body.id));
+  return voiceJson({ success: true });
+}
+
+/** POST /api/voice/listening — add or replace one listening service. */
+export async function handleSaveListening(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { listening?: unknown };
+    const profile = incomingProfile(
+      body.listening,
+      ctx.getVoiceSettings().listening,
+      "listening service",
+      normalizeListening,
+    );
+    await ctx.updateVoiceSettings(
+      upsertListening(ctx.getVoiceSettings(), profile),
+    );
+    return voiceJson({ success: true, id: profile.id });
+  } catch (error) {
+    return voiceJson({
+      error: error instanceof Error
+        ? error.message
+        : "The listening service could not be saved.",
+    }, 400);
+  }
+}
+
+/** POST /api/voice/listening/delete — remove one listening service. */
+export async function handleDeleteListening(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const body = await request.json().catch(() => ({})) as { id?: string };
+  if (!body.id) {
+    return voiceJson({ error: "No listening service was named." }, 400);
+  }
+  await ctx.updateVoiceSettings(
+    removeListening(ctx.getVoiceSettings(), body.id),
+  );
+  return voiceJson({ success: true });
+}
+
+function copyName(name: string, taken: string[]): string {
+  let copy = `${name} (copy)`;
+  for (let n = 2; taken.includes(copy); n++) copy = `${name} (copy ${n})`;
+  return copy;
+}
+
+/**
+ * POST /api/voice/settings/duplicate — copy a voice or a listening service
+ * server-side, so real keys never take a masked round trip through the
+ * browser. Fresh id, " (copy)" name.
+ */
+export async function handleDuplicateVoiceProfile(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { kind?: string; id?: string };
+    const settings = ctx.getVoiceSettings();
+    if (body.kind === "listening") {
+      const source = settings.listening.find((p) => p.id === body.id);
+      if (!source) {
+        return voiceJson({ error: "Listening service not found" }, 404);
+      }
+      const copy: SttProfile = {
+        ...structuredClone(source),
+        id: crypto.randomUUID(),
+        name: copyName(source.name, settings.listening.map((p) => p.name)),
+      };
+      await ctx.updateVoiceSettings(upsertListening(settings, copy));
+      return voiceJson({ success: true, id: copy.id });
+    }
+    const source = settings.voices.find((v) => v.id === body.id);
+    if (!source) return voiceJson({ error: "Voice not found" }, 404);
+    const copy: TtsProfile = {
+      ...structuredClone(source),
+      id: crypto.randomUUID(),
+      name: copyName(source.name, settings.voices.map((v) => v.name)),
+    };
+    delete copy.lastKeepAlive;
+    await ctx.updateVoiceSettings(upsertVoice(settings, copy));
+    return voiceJson({ success: true, id: copy.id });
+  } catch (error) {
+    console.error("[Routes] Failed to duplicate:", error);
+    return voiceJson({ error: "Failed to duplicate" }, 500);
   }
 }
 
 /**
- * GET /api/voice/status — Get voice subsystem status.
+ * GET /api/voice/status — voice calls at a glance: whether they are on,
+ * what a call speaks and hears with, and whether that is set up.
  */
 export function handleGetVoiceStatus(ctx: RouteContext): Response {
   const settings = ctx.getVoiceSettings();
-  const sessionManager = getVoiceSessionManager();
+  const voice = callVoice(settings);
+  const hearing = callListening(settings);
+  return voiceJson({
+    enabled: settings.enabled,
+    ready: ttsConfigured(voice) && !!hearing && listeningConfigured(hearing),
+    voiceId: voice?.id ?? null,
+    voiceName: voice?.name ?? "",
+    listeningId: hearing?.id ?? null,
+    listeningName: hearing?.name ?? "",
+    activeSessions: getVoiceSessionManager().activeSessionCount,
+    sttProvider: hearing?.provider ?? "none",
+    ttsProvider: voice?.provider ?? "none",
+  });
+}
 
-  // Include active profile's STT/TTS providers for diagnostics.
-  const profile =
-    settings.profiles.find((p) => p.id === settings.activeProfileId) ??
-      settings.profiles[0];
-
-  return new Response(
-    JSON.stringify({
-      enabled: settings.enabled,
-      activeProfileId: settings.activeProfileId,
-      activeSessions: sessionManager.activeSessionCount,
-      sttProvider: profile?.providerSettings.stt.provider ?? "unknown",
-      ttsProvider: profile?.providerSettings.tts.provider ?? "unknown",
-    }),
-    { headers: { "Content-Type": "application/json" } },
-  );
+/**
+ * Live-frame vision resolution for voice calls (single-frame video): the
+ * same gate the chat attachment path uses. The active LLM profile's
+ * multimodal toggle routes native pixels (transient — the frame rides the
+ * one LLM call and is dropped); otherwise the vision-captioning settings
+ * produce a caption marker; with neither configured, a bare marker still
+ * tells the entity a frame was shared it couldn't see.
+ */
+function makeVoiceFrameResolver(
+  ctx: RouteContext,
+  multimodal: boolean,
+): VoiceFrameResolver {
+  return async (jpegBase64: string) => {
+    if (multimodal) {
+      return {
+        visionImages: [{
+          type: "image_url",
+          image_url: { url: `data:image/jpeg;base64,${jpegBase64}` },
+        }],
+        marker: "[video call — single live frame]",
+      };
+    }
+    // Live video frames may name their own captioner (a cheaper/faster
+    // profile for calls); read the voice settings LIVE so a mid-call
+    // change applies from the next frame.
+    const captioning = getCaptioningFor(
+      ctx.getImageGenSettings(),
+      ctx.getVoiceSettings().cameraFramesCaptionerId,
+    );
+    if (captioning?.enabled) {
+      try {
+        const caption = await captionImageDual(
+          jpegBase64,
+          "image/jpeg",
+          captioning,
+          // Frame-aware captioning: the captioner must not describe a
+          // static photo — this is one moment of an ongoing live call.
+          "This is a single still frame from the user's live camera during a voice call. Describe the person, their setting, and anything they appear to be showing, in present tense.",
+        );
+        return {
+          marker: `[video call — single live frame | seeing: ${caption.long}]`,
+        };
+      } catch (err) {
+        console.warn(
+          "[Voice] live frame captioning failed — keeping bare marker:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    return { marker: "[video call — single live frame]" };
+  };
 }
 
 /**
@@ -12075,7 +14121,6 @@ export function handleVoiceWebSocket(
 ): Response {
   const url = new URL(request.url);
   const conversationId = url.searchParams.get("conversationId");
-  const profileId = url.searchParams.get("profileId");
 
   if (!conversationId) {
     return new Response(
@@ -12093,9 +14138,10 @@ export function handleVoiceWebSocket(
     );
   }
 
-  const profile = settings.profiles.find((p) => p.id === profileId) ??
-    settings.profiles.find((p) => p.enabled) ??
-    settings.profiles[0];
+  // What the Calls tab says a call runs on: its voice and the service
+  // that hears. A pick that no longer exists falls back to the first of
+  // its kind, so a deleted profile never leaves a call without one.
+  const profile = composeCallProfile(settings);
 
   if (!profile) {
     return new Response(
@@ -12167,11 +14213,17 @@ export function handleVoiceWebSocket(
         lovenseSettings: ctx.getLovenseSettings(),
         buttplugSettings: ctx.getButtplugSettings(),
         imageGenSettings: ctx.getImageGenSettings(),
+        voiceSettings: ctx.getVoiceSettings(),
         bleSettings: ctx.getBLESettings(),
         deviceStatusCache: ctx.getDeviceStatusCache(),
+        buildAvatarStanza: (conversationId) =>
+          buildAvatarStanza(conversationId),
+        buildSceneStanza: (conversationId) => buildSceneStanza(conversationId),
         contextLength: profile.contextWindowSize ||
           activeProfile?.contextLength,
+        contextStyle: activeProfile?.contextStyle,
         maxTokens: activeProfile?.maxTokens,
+        fluxModeNote: standardFluxBlock(ctx.fluxSettings, conversationId),
       },
     );
 
@@ -12211,7 +14263,7 @@ export function handleVoiceWebSocket(
       ? { ...profile, idleTimeoutSeconds: 0 }
       : profile;
 
-    const result = sessionManager.createSession(
+    const result = await sessionManager.createSession(
       conversationId,
       profile.id,
       socket,
@@ -12220,9 +14272,27 @@ export function handleVoiceWebSocket(
       voiceSuffix,
       false,
       fluxTurn,
+      ctx.dataRoot,
     );
 
+    if ("session" in result) {
+      // Single-frame video: wire the vision gate so live camera frames
+      // resolve per the SAME profile toggle + captioning settings the
+      // chat attachment path reads.
+      result.session.pipeline.visionResolver = makeVoiceFrameResolver(
+        ctx,
+        !!activeProfile.multimodal,
+      );
+    }
     if ("error" in result) {
+      // Zombie-window signature: a prior session for this conversation
+      // exists but its socket is dead/silent (proxy hasn't reaped it yet).
+      // Without this line the rejection is invisible in the journal.
+      const existing = sessionManager.getSessionByConversation(conversationId);
+      console.warn(
+        `[Voice] Session refused for conversation ${conversationId}: ${result.error}` +
+          (existing ? ` (held by session ${existing.id})` : ""),
+      );
       socket.send(JSON.stringify({ type: "error", message: result.error }));
       socket.close();
     }
@@ -12237,38 +14307,77 @@ function getVoiceSessionManager() {
 }
 
 /**
- * GET /fragments/settings/voice — Voice profile hub.
+ * GET /fragments/settings/voice/<tab> — one tab of the Audio settings:
+ * profiles (the default), calls, or clips.
  */
-export function handleVoiceSettingsHubFragment(ctx: RouteContext): Response {
+export async function handleAudioSettingsFragment(
+  ctx: RouteContext,
+  tab: "profiles" | "calls" | "clips",
+  shell = false,
+): Promise<Response> {
   const settings = ctx.getVoiceSettings();
-  const html = renderVoiceProfileHub(maskVoiceSettings(settings));
+  const active = ctx.getActiveLLMProfile();
+  const html = renderAudioSettingsPage({
+    settings: maskVoiceSettings(settings),
+    tab,
+    captioners: maskImageGenSettings(ctx.getImageGenSettings()).captioners.map((
+      c,
+    ) => ({ id: c.id, name: c.name })),
+    clips: {
+      audio: await loadAudioSettings(ctx.dataRoot),
+      usage: await audioUsage(ctx.dataRoot),
+      mainModelTakesAudio: active?.acceptsAudio === true,
+      mainModelName: active?.name ?? "",
+      // The audio_clip tool's own switch, as Settings > Tools holds it.
+      clipTool: ctx.getToolSettings().toolOverrides["audio_clip"] ?? true,
+    },
+  }, shell);
+  return new Response(html, {
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+/** GET /fragments/settings/voice/new and /voice/:id — a voice's page. */
+export function handleVoiceEditFragment(
+  ctx: RouteContext,
+  voiceId: string | null,
+): Response {
+  const settings = ctx.getVoiceSettings();
+  const voice = voiceId === null
+    ? null
+    : settings.voices.find((v) => v.id === voiceId);
+  if (voiceId !== null && !voice) {
+    return new Response("Voice not found", { status: 404 });
+  }
+  const html = renderVoiceEditPage(
+    voice
+      ? maskVoiceSettings({ ...settings, voices: [voice] }).voices[0]
+      : null,
+  );
   return new Response(html, {
     headers: { "Content-Type": "text/html; charset=utf-8" },
   });
 }
 
 /**
- * GET /fragments/settings/voice/:id — Edit voice profile.
- * GET /fragments/settings/voice/new — New voice profile.
+ * GET /fragments/settings/voice/listening/new and /listening/:id — a
+ * listening service's page.
  */
-export function handleVoiceProfileEditFragment(
+export function handleListeningEditFragment(
   ctx: RouteContext,
-  profileId: string | null,
+  listeningId: string | null,
 ): Response {
   const settings = ctx.getVoiceSettings();
-  const isNew = profileId === null;
-  const profile = isNew
+  const profile = listeningId === null
     ? null
-    : settings.profiles.find((p) => p.id === profileId) || null;
-  if (!isNew && !profile) {
-    return new Response("Profile not found", { status: 404 });
+    : settings.listening.find((p) => p.id === listeningId);
+  if (listeningId !== null && !profile) {
+    return new Response("Listening service not found", { status: 404 });
   }
-  const html = renderVoiceProfileEdit(
+  const html = renderListeningEditPage(
     profile
-      ? maskVoiceSettings({ ...settings, profiles: [profile] }).profiles[0]
+      ? maskVoiceSettings({ ...settings, listening: [profile] }).listening[0]
       : null,
-    isNew,
-    settings.activeProfileId,
   );
   return new Response(html, {
     headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -12283,16 +14392,18 @@ export function handleVoiceCallFragment(
   if (!settings.enabled) {
     return new Response("Voice chat is not enabled", { status: 403 });
   }
-  const profile =
-    settings.profiles.find((p) => p.id === settings.activeProfileId) ??
-      settings.profiles.find((p) => p.enabled) ?? settings.profiles[0];
+  const profile = composeCallProfile(settings);
   if (!profile) {
-    return new Response("No voice profile configured", { status: 400 });
+    return new Response(
+      "Voice calls are not set up — add a voice and something that can hear a call under Settings → Audio",
+      { status: 400 },
+    );
   }
   const html = renderVoiceCallView(
     conversationId,
     profile,
     settings.pttKeys ?? ["Space"],
+    settings.cameraFramesEnabled ?? false,
     settings.voiceChatDebug ?? false,
   );
   return new Response(html, {
@@ -12328,7 +14439,7 @@ export async function callTTS(
     const s = tts.minimax!;
     if (isMaskedApiKey(s.apiKey)) {
       throw new Error(
-        "Minimax API key looks masked — re-enter the real key in Settings → Voice",
+        "Minimax API key looks masked — re-enter the real key in Settings → Audio",
       );
     }
     const resp = await fetch("https://api.minimax.io/v1/t2a_v2", {
@@ -12452,33 +14563,171 @@ export async function callTTS(
 }
 
 /**
- * POST /api/voice/test-tts — Test TTS connection.
- * Accepts { profileId?: string } to test a specific profile, or uses active profile.
- * Returns audio bytes on success, JSON error on failure.
+ * Whether the voice calls use can speak — gates read-aloud buttons in
+ * rendered message rows.
+ */
+function hasTtsConfigured(ctx: RouteContext): boolean {
+  return ttsConfigured(callVoice(ctx.getVoiceSettings()));
+}
+
+/**
+ * POST /api/voice/read-aloud — synthesize a stored message through the
+ * active voice profile's TTS and return WAV bytes for one-shot playback.
+ * Body: { messageId: string }. Text prep matches the voice pipeline
+ * (strip image/timestamp markers, punctuation normalization).
+ */
+export async function handleReadAloud(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const jsonHeaders = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+  };
+  try {
+    const body = await request.json() as { messageId?: string };
+    if (!body.messageId) {
+      return new Response(
+        JSON.stringify({ error: "messageId is required" }),
+        { status: 400, headers: jsonHeaders },
+      );
+    }
+    const message = ctx.db.getMessageById(body.messageId);
+    if (!message || !message.content?.trim()) {
+      return new Response(
+        JSON.stringify({ error: "Message not found or empty" }),
+        { status: 404, headers: jsonHeaders },
+      );
+    }
+
+    // Read aloud in the voice calls use.
+    const voice = callVoice(ctx.getVoiceSettings());
+    if (!ttsConfigured(voice)) {
+      return new Response(
+        JSON.stringify({
+          error: "No voice is set up — add one under Settings → Audio",
+        }),
+        { status: 400, headers: jsonHeaders },
+      );
+    }
+    const profile = ttsOnly(voice);
+
+    // Same prep as the voice pipeline, plus transcript-only artifacts the
+    // pipeline never sees ([IMAGE:...] markers from image-bearing replies).
+    const withoutImages = message.content.replace(/\[IMAGE:\{.*?\}\]/g, " ");
+    const spoken = applyTTSPronunciation(
+      prepareSpeechText(withoutImages, profile).trim(),
+      profile,
+    );
+    if (!spoken) {
+      return new Response(
+        JSON.stringify({ error: "Nothing speakable in that message" }),
+        { status: 400, headers: jsonHeaders },
+      );
+    }
+
+    // Pull the FIRST frame before committing to the stream: provider
+    // failures (including the 10s header-phase timeout) then surface as a
+    // JSON error the client can toast, instead of a broken audio stream.
+    const tts = streamTTS(spoken, profile);
+    let first: IteratorResult<Uint8Array>;
+    try {
+      first = await tts.next();
+    } catch (e) {
+      const friendly = e instanceof Error && e.name === "AbortError"
+        ? "TTS took too long to respond — the engine may be busy with another request. Try again in a moment."
+        : e instanceof Error
+        ? e.message
+        : "Read-aloud failed";
+      return new Response(
+        JSON.stringify({ error: friendly }),
+        { status: 502, headers: jsonHeaders },
+      );
+    }
+    if (first.done) {
+      return new Response(
+        JSON.stringify({ error: "TTS produced no audio" }),
+        { status: 502, headers: jsonHeaders },
+      );
+    }
+
+    // Stream the provider-agnostic PCM (24kHz mono 16-bit) as it arrives —
+    // playback starts while the rest still synthesizes. Client disconnect
+    // (request.signal / failed enqueue) breaks the loop so an abandoned
+    // long message stops holding the engine.
+    const pcmStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          controller.enqueue(first.value);
+          for (;;) {
+            if (request.signal.aborted) break;
+            const { done, value } = await tts.next();
+            if (done) break;
+            controller.enqueue(value);
+          }
+          try {
+            controller.close();
+          } catch { /* client already gone */ }
+        } catch {
+          // enqueue throws once the client disconnected — nothing to do
+        }
+      },
+    });
+
+    return new Response(pcmStream, {
+      headers: {
+        "Content-Type": "audio/pcm;rate=24000",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  } catch (error) {
+    console.error(
+      "[Routes] read-aloud error:",
+      error instanceof Error ? error.message : String(error),
+    );
+    // The synthesis fetch's 10s header-phase timeout surfaces as a bare
+    // AbortError ("The signal has been aborted") — translate for humans.
+    const friendly = error instanceof Error && error.name === "AbortError"
+      ? "TTS took too long to respond — the engine may be busy with another request. Try again in a moment."
+      : error instanceof Error
+      ? error.message
+      : "Read-aloud failed";
+    return new Response(
+      JSON.stringify({ error: friendly }),
+      { status: 500, headers: jsonHeaders },
+    );
+  }
+}
+
+/**
+ * POST /api/voice/test-tts — speak a line with the voice in the form, so
+ * Test tests what is on screen; a masked key means the saved one. With no
+ * voice in the body, the voice calls use. Returns audio bytes, or JSON
+ * with `success: false` when the service refuses.
  */
 export async function handleTestTTSConnection(
   ctx: RouteContext,
   request: Request,
 ): Promise<Response> {
   try {
-    let profileId: string | undefined;
-
+    let body: { voice?: unknown } = {};
     try {
-      const body = await request.json() as { profileId?: string } | undefined;
-      if (body) profileId = body.profileId;
-    } catch { /* no body */ }
+      body = await request.json() as { voice?: unknown };
+    } catch { /* no body: the voice calls use */ }
 
     const settings = ctx.getVoiceSettings();
-    const profile = profileId
-      ? settings.profiles.find((p) => p.id === profileId)
-      : settings.profiles.find((p) => p.id === settings.activeProfileId);
-
-    if (!profile) {
-      return new Response(
-        JSON.stringify({ success: false, error: "No voice profile found" }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+    const voice = body.voice === undefined
+      ? callVoice(settings)
+      : incomingProfile(body.voice, settings.voices, "voice", normalizeVoice);
+    if (!ttsConfigured(voice)) {
+      return voiceJson({
+        success: false,
+        error:
+          "This voice is not set up yet — it needs its service's settings.",
+      });
     }
+    const profile = ttsOnly(voice);
 
     const startTime = performance.now();
     const { audio, contentType } = await callTTS(profile);
@@ -12490,7 +14739,7 @@ export async function handleTestTTSConnection(
         "Content-Type": contentType,
         "Content-Length": String(audio.length),
         "X-TTS-Latency": String(latency),
-        "X-TTS-Provider": profile.providerSettings.tts.provider,
+        "X-TTS-Provider": voice.provider,
       },
     });
   } catch (error) {
@@ -12501,5 +14750,44 @@ export async function handleTestTTSConnection(
       }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     );
+  }
+}
+
+/**
+ * POST /api/voice/test-listening — one real request with the listening
+ * service in the form; a masked key means the saved one. `{ success,
+ * detail }` either way.
+ */
+export async function handleTestListening(
+  ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  try {
+    const body = await request.json() as { listening?: unknown };
+    const profile = incomingProfile(
+      body.listening,
+      ctx.getVoiceSettings().listening,
+      "listening service",
+      normalizeListening,
+    );
+    if (profile.provider === "browser") {
+      return voiceJson({
+        success: true,
+        detail:
+          "Browser speech recognition has nothing to test — it runs in the browser during a call.",
+      });
+    }
+    if (!listeningConfigured(profile)) {
+      return voiceJson({
+        success: false,
+        detail: "This listening service is not set up yet.",
+      });
+    }
+    return voiceJson(await testListeningProfile(profile));
+  } catch (error) {
+    return voiceJson({
+      success: false,
+      detail: error instanceof Error ? error.message : String(error),
+    });
   }
 }

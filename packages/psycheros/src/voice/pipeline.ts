@@ -29,15 +29,27 @@
  */
 
 import type { EntityTurn } from "../entity/loop.ts";
+import type { ChatImageUrlPart } from "../llm/types.ts";
 import type { VoiceProfile } from "../llm/voice-settings.ts";
 import {
   applySTTCorrections,
   applyTTSPronunciation,
   normalizePunctuationForSpeech,
+  prepareSpeechText,
   stripTTag,
 } from "./pronunciation.ts";
 import { streamTTS } from "./tts.ts";
+
+/** Voice-chat debug log gate (the global VoiceSettings flag — surfaced by
+ * updateVoiceSettings on every settings load). When on, the TTS dispatch
+ * path journals its steps: a wedged turn then names its own layer. */
+let ttsDebugEnabled = false;
+export function setTtsDebugEnabled(on: boolean): void {
+  ttsDebugEnabled = on;
+}
+import { emitReplyAudio, pcm16ToWav } from "./events.ts";
 import { transcribe } from "./stt.ts";
+import type { ToolCall, ToolResult } from "../types.ts";
 
 export type WalkieTalkieState =
   | "idle"
@@ -47,18 +59,72 @@ export type WalkieTalkieState =
 
 export type WalkieTalkieEvent =
   | { type: "state"; state: WalkieTalkieState }
-  | { type: "transcript"; role: "user" | "assistant"; text: string }
+  | {
+    type: "transcript";
+    role: "user" | "assistant";
+    text: string;
+    /** The turn's tool calls (assistant rows only) — rendered as the
+     * same tool cards a reload shows. */
+    toolCalls?: ToolCall[];
+    /** Tool results keyed for renderMessage's pairing map. */
+    toolResults?: ToolResult[];
+    /** Original wording for DISPLAY — `text` is TTS-normalized (emphasis
+     * stripped, dashes → commas) and reads wrong in the chat. */
+    displayText?: string;
+    /** The turn's accumulated thinking — live rows render the same
+     * collapsed section a reload does. */
+    thinking?: string;
+  }
   | { type: "audio"; data: Uint8Array }
   | { type: "pulse_start"; name: string }
   | { type: "spontaneous_start" }
   | { type: "tool_start"; toolName: string; toolCallId: string }
-  | { type: "tool_end"; toolCallId: string }
+  | {
+    type: "tool_end";
+    toolCallId: string;
+    /** The call + its result — live chat rows render the card when the
+     * tool COMPLETES (chronological, matching reload's intermediate row). */
+    toolCall?: ToolCall;
+    result?: ToolResult;
+  }
   | { type: "error"; message: string };
 
 /** Maximum chars to accumulate before flushing a sentence to TTS. */
 const MAX_SENTENCE_CHARS = 200;
 /** Sentence boundary characters trigger an immediate flush. */
 const SENTENCE_BOUNDARY = /[.!?。\n]/;
+
+/**
+ * A stashed live-camera frame, one-and-done: the browser captures a JPEG
+ * at utterance end and sends it just before the turn-trigger message
+ * (user_silence / ptt_end / transcript). The next user turn consumes it;
+ * it is never persisted anywhere.
+ */
+export interface VoiceFrameResolution {
+  /** Native vision content part for multimodal profiles (transient). */
+  visionImages?: ChatImageUrlPart[];
+  /** Marker prepended to the user message — the transcript's record. */
+  marker?: string;
+}
+
+/** Resolves a base64 JPEG into transient pixels and/or a caption marker.
+ * Built by the WS route from the active LLM profile + captioning settings
+ * (the same vision gate the chat attachment path uses). */
+export type VoiceFrameResolver = (
+  jpegBase64: string,
+) => Promise<VoiceFrameResolution>;
+
+/** Stashed frames older than this are dropped at consume time. Covers the
+ * case where a turn never processes (empty STT result) and the frame would
+ * otherwise ride the NEXT utterance, long after the moment it captured. */
+const USER_FRAME_TTL_MS = 15_000;
+
+/** The live-frame marker prepended to the persisted user message — the
+ * transcript's permanent record of each shared frame (pixels are
+ * transient). Display surfaces strip it (LIVE_FRAME_MARKER_RE) so the
+ * chat never shows the caption text; the entity's context keeps it. */
+const LIVE_FRAME_MARKER = "[video call — single live frame]";
+export const LIVE_FRAME_MARKER_RE = /^\[video call[^\]]*\]\s*/;
 
 export interface WalkieTalkieSessionOptions {
   profile: VoiceProfile;
@@ -94,6 +160,21 @@ export class WalkieTalkieSession {
     | undefined;
   private conversationId: string;
   private systemPromptSuffix: string;
+  /**
+   * Live STT language for this call (mid-call switching via the action
+   * drawer's Voice row). Null = the profile's own language settings.
+   * "auto" = omit the language parameter (Whisper-family auto-detect).
+   */
+  sttLanguage: string | null = null;
+  /**
+   * Live-frame vision resolution (single-frame video). Set by the WS route
+   * at session creation; null on sessions where no resolver was wired —
+   * stashed frames then ride as marker-only.
+   */
+  visionResolver: VoiceFrameResolver | null = null;
+  /** Latest browser-captured camera frame, awaiting the user turn that
+   * follows it. Consumed (cleared) by the next user turn; TTL-guarded. */
+  private pendingUserFrame: { base64: string; at: number } | null = null;
   private _state: WalkieTalkieState = "idle";
   private audioBuffer: Uint8Array[] = [];
   private eventHandler: ((event: WalkieTalkieEvent) => void) | null = null;
@@ -192,7 +273,11 @@ export class WalkieTalkieSession {
       console.log(
         `[Voice:debug] processAudioTurn — sending ${audio.byteLength} bytes (${audioSeconds}s) to ${this.profile.providerSettings.stt.provider}`,
       );
-      const { text: rawText } = await transcribe(audio, this.profile);
+      const { text: rawText } = await transcribe(
+        audio,
+        this.profile,
+        this.sttLanguage ?? undefined,
+      );
       console.log(
         `[Voice:debug] STT returned ${rawText.length} chars: ${
           rawText.slice(0, 200)
@@ -205,6 +290,14 @@ export class WalkieTalkieSession {
       }
       await this.runEntityTurn(text);
     } catch (err) {
+      // Journaled in the daemon log — STT failures were once visible only
+      // as a clipped status line on iOS, leaving nothing greppable.
+      console.error(
+        `[Voice] STT failed (${this.profile.providerSettings.stt.provider}${
+          this.sttLanguage ? `, lang ${this.sttLanguage}` : ""
+        }):`,
+        err,
+      );
       this.emit({
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -247,6 +340,14 @@ export class WalkieTalkieSession {
     try {
       await this.runEntityTurn(text);
     } catch (err) {
+      // Journaled in the daemon log — STT failures were once visible only
+      // as a clipped status line on iOS, leaving nothing greppable.
+      console.error(
+        `[Voice] STT failed (${this.profile.providerSettings.stt.provider}${
+          this.sttLanguage ? `, lang ${this.sttLanguage}` : ""
+        }):`,
+        err,
+      );
       this.emit({
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -275,6 +376,7 @@ export class WalkieTalkieSession {
       pulseId: string;
       pulseName: string;
       skipStickyDecrement?: boolean;
+      skipTriggerScan?: boolean;
     },
   ): Promise<void> {
     if (this._stopped) return;
@@ -294,6 +396,14 @@ export class WalkieTalkieSession {
     try {
       await this.runEntityTurn(promptText, pulseMeta);
     } catch (err) {
+      // Journaled in the daemon log — STT failures were once visible only
+      // as a clipped status line on iOS, leaving nothing greppable.
+      console.error(
+        `[Voice] STT failed (${this.profile.providerSettings.stt.provider}${
+          this.sttLanguage ? `, lang ${this.sttLanguage}` : ""
+        }):`,
+        err,
+      );
       this.emit({
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -341,7 +451,7 @@ export class WalkieTalkieSession {
       );
       return;
     }
-    const cleanedFull = normalizePunctuationForSpeech(stripTTag(text)).trim();
+    const cleanedFull = prepareSpeechText(text, this.profile).trim();
     if (!cleanedFull) return;
 
     this.currentTurnAbort = new AbortController();
@@ -450,6 +560,21 @@ export class WalkieTalkieSession {
     this.audioBuffer = [];
   }
 
+  /** Stash the latest live-camera frame (base64 JPEG). Last-write-wins —
+   * only the frame captured at the utterance's end should ride the turn. */
+  stashUserFrame(base64: string): void {
+    this.pendingUserFrame = { base64, at: Date.now() };
+  }
+
+  /** Take the stashed frame if one is fresh, clearing the slot either way. */
+  private consumeUserFrame(): string | null {
+    const frame = this.pendingUserFrame;
+    this.pendingUserFrame = null;
+    if (!frame) return null;
+    if (Date.now() - frame.at > USER_FRAME_TTL_MS) return null;
+    return frame.base64;
+  }
+
   /** Current size of the recording buffer in bytes (diagnostic). */
   audioBufferLength(): number {
     return this.audioBuffer.reduce((n, a) => n + a.length, 0);
@@ -498,11 +623,44 @@ export class WalkieTalkieSession {
       pulseId: string;
       pulseName: string;
       skipStickyDecrement?: boolean;
+      skipTriggerScan?: boolean;
     },
   ): Promise<void> {
+    // Live-camera frame (single-frame video): consume the frame the
+    // browser sent at this utterance's end and resolve it through the
+    // vision gate — pixels transient, marker persisted (the chat
+    // attachment discipline). Pulse turns never consume a user frame:
+    // a Pulse draining between stash and the user's own turn must not
+    // eat their capture. Frame loss must never kill the voice turn.
+    let turnVisionImages: ChatImageUrlPart[] | undefined;
+    const frameBase64 = pulseOptions ? null : this.consumeUserFrame();
+    if (frameBase64) {
+      try {
+        const resolved = this.visionResolver
+          ? await this.visionResolver(frameBase64)
+          : { marker: LIVE_FRAME_MARKER };
+        turnVisionImages = resolved.visionImages;
+        if (resolved.marker) {
+          userText = `${resolved.marker} ${userText}`;
+        }
+      } catch (frameErr) {
+        console.error(
+          "[Voice:pipeline] live frame resolution failed — continuing without it:",
+          frameErr instanceof Error ? frameErr.message : String(frameErr),
+        );
+      }
+    }
+
     // Emit the user-side transcript for browser UI display. EntityTurn
-    // persists the same text (with prefix) to the DB.
-    this.emit({ type: "transcript", role: "user", text: userText });
+    // persists the same text (with prefix) to the DB. displayText drops
+    // the live-frame marker — the call view and chat rows never show the
+    // caption; the entity's context and history keep it.
+    this.emit({
+      type: "transcript",
+      role: "user",
+      text: userText,
+      displayText: userText.replace(LIVE_FRAME_MARKER_RE, "").trim(),
+    });
 
     const signal = this.currentTurnAbort?.signal;
     let fullResponse = "";
@@ -516,10 +674,23 @@ export class WalkieTalkieSession {
     // (it only ever existed inside this pipeline).
     let ttsFailed = false;
     let ttsNotified = false;
+    this.turnPcm = [];
+    this.turnPcmBytes = 0;
+    this.turnToolCalls = [];
+    this.turnToolResults = [];
+    this.turnThinking = "";
 
+    const debugTts = ttsDebugEnabled;
     const flushSentence = async () => {
       const text = sentenceBuffer;
       sentenceBuffer = "";
+      if (debugTts) {
+        console.log(
+          `[Voice:debug] flushSentence: ${text.length} chars${
+            ttsFailed ? " (TTS already failed — skipping)" : ""
+          }`,
+        );
+      }
       if (!text.trim()) return;
       // First TTS failure already logged — don't hammer a broken TTS
       // endpoint with the rest of the reply. Keep draining so the
@@ -528,7 +699,7 @@ export class WalkieTalkieSession {
       // Order matters: strip <t> tags first (they wrap content we want to
       // preserve), then normalize punctuation (em/en dashes → commas, etc.),
       // then apply user pronunciation substitutions.
-      const cleaned = normalizePunctuationForSpeech(stripTTag(text));
+      const cleaned = prepareSpeechText(text, this.profile);
       if (!cleaned.trim()) return;
       const spokenText = applyTTSPronunciation(cleaned, this.profile);
       // One retry per sentence: transient provider drops ("error
@@ -540,14 +711,19 @@ export class WalkieTalkieSession {
       // anything played; a mid-stream drop after audio degrades to
       // text.
       let emittedChunks = 0;
+      const synthStart = Date.now();
+      let firstFrameAt = 0;
       const speakOnce = async () => {
         for await (const chunk of streamTTS(spokenText, this.profile)) {
           if (signal?.aborted) return;
           if (!firstFrameSent) {
             firstFrameSent = true;
+            firstFrameAt = Date.now();
             this.setState("speaking");
           }
           emittedChunks++;
+          this.turnPcm.push(chunk);
+          this.turnPcmBytes += chunk.byteLength;
           this.emit({ type: "audio", data: chunk });
         }
       };
@@ -565,6 +741,13 @@ export class WalkieTalkieSession {
             first instanceof Error ? first.message : String(first),
           );
           await speakOnce();
+        }
+        if (debugTts) {
+          console.log(
+            `[Voice:debug] streamTTS done: ${emittedChunks} frames, first frame ${
+              firstFrameAt ? firstFrameAt - synthStart + "ms" : "never"
+            }`,
+          );
         }
       } catch (ttsErr) {
         console.error(
@@ -615,6 +798,13 @@ export class WalkieTalkieSession {
           this.setState("idle");
           return;
         }
+        if (debugTts) {
+          console.log(
+            `[Voice:debug] fluxTurn returned ${
+              fluxReply === null ? "null (classic path)" : "string"
+            }`,
+          );
+        }
         if (typeof fluxReply === "string") {
           if (fluxReply.trim()) {
             sentenceBuffer = fluxReply;
@@ -629,6 +819,7 @@ export class WalkieTalkieSession {
         voiceMode: true,
         systemPromptSuffix: this.systemPromptSuffix,
         messagePrefix: "[Voice Chat] ",
+        ...(turnVisionImages ? { visionImages: turnVisionImages } : {}),
         ...(pulseOptions ?? {}),
       });
 
@@ -644,6 +835,7 @@ export class WalkieTalkieSession {
         // message_id, image_generated, dom_update) are ignored —
         // EntityTurn handles persistence internally.
         if (event.type === "tool_call") {
+          this.turnToolCalls.push(event.toolCall);
           this.emit({
             type: "tool_start",
             toolName: event.toolCall.function.name,
@@ -652,14 +844,24 @@ export class WalkieTalkieSession {
           continue;
         }
         if (event.type === "tool_result") {
+          this.turnToolResults.push(event.result);
+          const call = this.turnToolCalls.find(
+            (c) => c.id === event.result.toolCallId,
+          );
           this.emit({
             type: "tool_end",
             toolCallId: event.result.toolCallId,
+            toolCall: call,
+            result: event.result,
           });
           continue;
         }
         if (event.type === "status" && event.status.error) {
           this.emit({ type: "error", message: event.status.error });
+          continue;
+        }
+        if (event.type === "thinking") {
+          this.turnThinking += event.content;
           continue;
         }
         if (event.type !== "content") continue;
@@ -715,10 +917,33 @@ export class WalkieTalkieSession {
         type: "transcript",
         role: "assistant",
         text: cleanedResponse,
+        displayText: stripTTag(fullResponse).trim(),
+        thinking: this.turnThinking || undefined,
+      });
+    }
+    if (this.turnPcmBytes > 0) {
+      const pcm = new Uint8Array(this.turnPcmBytes);
+      let at = 0;
+      for (const chunk of this.turnPcm) {
+        pcm.set(chunk, at);
+        at += chunk.byteLength;
+      }
+      emitReplyAudio({
+        conversationId: this.conversationId,
+        wav: pcm16ToWav(pcm),
+        text: cleanedResponse,
       });
     }
     this.setState("idle");
   }
+
+  /** The current turn's synthesized audio, for reply-audio consumers
+   * (see events.ts) — reset at each turn, drained at finish. */
+  private turnPcm: Uint8Array[] = [];
+  private turnPcmBytes = 0;
+  private turnToolCalls: ToolCall[] = [];
+  private turnToolResults: ToolResult[] = [];
+  private turnThinking = "";
 
   public setState(state: WalkieTalkieState): void {
     if (this._stopped) return;

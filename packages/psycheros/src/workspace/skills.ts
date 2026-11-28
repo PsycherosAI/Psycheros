@@ -34,15 +34,14 @@ export const WORKSPACE_SKILLS: SkillFile[] = [
     name: "psycheros-modify-entity-data",
     content: `---
 name: psycheros-modify-entity-data
-description: Modify a message, memory, or identity file via the sanctioned write_entity_data tool — never direct DB access
+description: Modify messages via the sanctioned write_entity_data tool; read messages, identity files, and memories — never direct DB access
 ---
 
 ## When to use me
 
 Use when asked to:
 - Edit a specific message's content (fix a typo, update wording, change formatting)
-- Modify a memory
-- Update an identity file
+- Look something up in a message, an identity file, or a memory (reading is always fine — see the read table)
 - Delete a message (soft-delete — message stays in conversation flow but content is archived)
 - Restore a previously-deleted message
 - Flag a message as glitched/corrupted (or clear that flag)
@@ -79,8 +78,13 @@ Long companion conversations can have hundreds of messages. Pulling 200 messages
 | Get recent context (default) | \`type:"messages", conversation_id:"<id>"\` | 25 messages, ~12K tokens — use when you genuinely need a broad view |
 | Find a message that mentions specific text | \`type:"message_search", query:"<text>"\` | Returns 20 hits with 300-char snippets — *don't* list-and-filter |
 | Read a known message by ID | \`type:"message", query:"<id>"\` | Single message, full content |
+| See which memories exist | \`type:"memory"\` (optional \`granularity\`, \`limit\`) | Dates only — small |
+| Search memories for something | \`type:"memory", query:"<text>"\` (or \`grep:true\` + \`query\` for a text search) | 10 hits with clipped excerpts |
+| Read one memory in full | \`type:"memory", date:"YYYY-MM-DD"\` (optional \`granularity\`) | One memory |
 
 **Default \`limit\` is 25.** Raise it only when you genuinely need a broad window (review tasks, summarization). Lower it (\`limit:1\` or \`limit:5\`) for targeted lookups. Never use listing as a way to scan history — that's what \`message_search\` is for.
+
+**Memories and identity files are read-only here.** \`write_entity_data\` changes messages only — it can't modify a memory or an identity file, so don't propose it for those. If a memory needs changing, say so through \`ask_origin_conversation\`.
 
 Load \`references/entity-data-surfaces.md\` for the full surface map and cross-surface hazards. Load \`references/timestamp-snowball-case-study.md\` for a concrete example of why cross-surface propagation matters.
 `,
@@ -219,7 +223,7 @@ The fix required cleaning the memories themselves via entity-core's tools, separ
 **The message-tools layer cannot and should not reach across to entity-core's memory store.** That's a different surface with different tools. The right separation:
 
 - \`write_entity_data\` for message operations in the Psycheros DB (Surface 2).
-- Entity-core MCP tools (\`memory_update\`, \`memory_delete\`) for memory operations (Surface 1).
+- Nothing here for memory operations: entity-core's \`memory_update\` / \`memory_delete\` aren't reachable from the workspace, and \`write_entity_data\` applies to messages only. Memories can be read (\`read_entity_data\` with \`type:"memory"\`); one that needs changing is raised through \`ask_origin_conversation\`.
 
 **"Validate at write time to prevent bad extraction" is 80% of the fix.** The remaining 20% (content already extracted) is an entity-core tooling problem, not a message-tools problem.
 

@@ -108,6 +108,9 @@ COPY packages/plugin-api /app/packages/plugin-api/
 # entity-flux is a runtime import of the harness (Flux integration) —
 # the full source rides along, not just the workspace config.
 COPY packages/entity-flux /app/packages/entity-flux/
+# The documentation site's pages — the handbook skill (src/skills/handbook.ts)
+# builds the entity's user-facing guides from them at every start.
+COPY site/src/content/docs /app/site/src/content/docs
 
 # Entrypoint script — co-located with the psycheros package
 RUN chmod +x /app/packages/psycheros/entrypoint.sh

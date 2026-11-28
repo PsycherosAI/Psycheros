@@ -59,7 +59,7 @@ export interface Message {
 
 /**
  * Sidecar metadata stored on tool-result messages. The `image` shape is
- * populated by `generate_image`.
+ * populated by `generate_image`; the `audio` shape by `audio_clip`.
  */
 export interface MessageMetadata {
   image?: {
@@ -71,6 +71,15 @@ export interface MessageMetadata {
     generatorName: string;
     description?: string;
     shortDescription?: string;
+  };
+  audio?: {
+    /** URL path for the player (e.g. "/audio/entity/<id>.wav") */
+    path: string;
+    /** Path relative to .psycheros/ */
+    filePath: string;
+    /** The words spoken in the clip. */
+    text: string;
+    durationMs: number;
   };
   /**
    * Tombstone metadata — populated when a message is soft-deleted. The
@@ -395,6 +404,9 @@ export interface PulseRow {
   enabled: boolean;
   triggerType: "cron" | "inactivity" | "webhook" | "filesystem";
   cronExpression: string | null;
+  /** IANA zone the cronExpression is local wall-clock in; null = legacy
+   * UTC-shifted cron (saved before timezone-aware scheduling). */
+  scheduleTimezone: string | null;
   intervalSeconds: number | null;
   randomIntervalMin: number | null;
   randomIntervalMax: number | null;
@@ -465,6 +477,9 @@ export interface CreatePulseInput {
   enabled?: boolean;
   triggerType?: "cron" | "inactivity" | "webhook" | "filesystem";
   cronExpression?: string | null;
+  /** IANA zone the cronExpression is local wall-clock in. Set going
+   * forward on create; null = legacy UTC-shifted cron semantics. */
+  scheduleTimezone?: string | null;
   intervalSeconds?: number | null;
   randomIntervalMin?: number | null;
   randomIntervalMax?: number | null;
@@ -488,6 +503,9 @@ export interface UpdatePulseInput {
   enabled?: boolean;
   triggerType?: "cron" | "inactivity" | "webhook" | "filesystem";
   cronExpression?: string | null;
+  /** IANA zone the cronExpression is local wall-clock in. Set going
+   * forward on create; null = legacy UTC-shifted cron semantics. */
+  scheduleTimezone?: string | null;
   intervalSeconds?: number | null;
   randomIntervalMin?: number | null;
   randomIntervalMax?: number | null;
@@ -605,6 +623,18 @@ export interface WorkspaceSession {
    * OS sandbox). Undefined for plain scratch sessions.
    */
   workdir?: string;
+  /**
+   * Follow-up questions the entity asked the finished session (`clarify`) and
+   * the answers, oldest first. The session's own output stays the deliverable;
+   * these are kept beside it.
+   */
+  clarifications?: WorkspaceClarification[];
+}
+
+export interface WorkspaceClarification {
+  question: string;
+  answer: string;
+  createdAt: string;
 }
 
 /**

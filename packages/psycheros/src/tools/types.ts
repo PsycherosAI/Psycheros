@@ -64,6 +64,9 @@ export interface ToolVisibilityContext {
   conversationId: string;
   /** Database client for conversation/session lookups */
   db: DBClient;
+  /** The turn config — optional: surfaces building contexts without one
+   * leave config-reading predicates to fall back gracefully. */
+  config?: EntityConfig;
 }
 
 /**

@@ -91,6 +91,7 @@ async function transcribeDeepgram(
   audio: Uint8Array,
   settings: DeepgramSTTSettings,
   boostWords: string[],
+  languageOverride?: string,
 ): Promise<TranscriptionResult> {
   ensureRealKey("Deepgram STT", settings.apiKey);
   const params = new URLSearchParams({
@@ -100,7 +101,10 @@ async function transcribeDeepgram(
     // silently rewrites the user's actual words as asterisks. Off, always.
     profanity_filter: "false",
   });
-  if (settings.language) params.set("language", settings.language);
+  const language = languageOverride ?? settings.language;
+  // "auto" means omit the parameter — Whisper-family auto-detects; Deepgram
+  // falls back to its English default (its "multi" mode is en/es only).
+  if (language && language !== "auto") params.set("language", language);
   if (boostWords.length) params.set("keywords", boostWords.join(","));
 
   const resp = await fetch(`https://api.deepgram.com/v1/listen?${params}`, {
@@ -129,17 +133,35 @@ async function transcribeDeepgram(
   return { text: alt.transcript.trim(), confidence: alt.confidence };
 }
 
+/**
+ * Normalize a pasted STT base URL. Users paste both the API base
+ * (`https://api.openai.com/v1`) and the full endpoint
+ * (`…/v1/audio/transcriptions`) — strip the endpoint suffix and trailing
+ * slashes so both forms work (the OpenRouter paste-the-full-endpoint
+ * lesson).
+ */
+export function normalizeSttBaseUrl(raw: string): string {
+  return raw.trim()
+    .replace(/\/+$/, "")
+    .replace(/\/audio\/transcriptions\/?$/i, "");
+}
+
 async function transcribeOpenAICompatible(
   audio: Uint8Array,
   settings: OpenAISTTSettings | CustomSTTSettings,
+  languageOverride?: string,
 ): Promise<TranscriptionResult> {
   ensureRealKey("STT", settings.apiKey);
-  const baseUrl = settings.baseUrl.replace(/\/+$/, "");
+  const baseUrl = normalizeSttBaseUrl(settings.baseUrl);
   const form = new FormData();
   const file = new Blob([asArrayBuffer(audio)], { type: "audio/wav" });
   form.append("file", file, "voice.wav");
   form.append("model", settings.model);
-  if (settings.language) form.append("language", settings.language);
+  const language = languageOverride ?? settings.language;
+  // Omitted language = provider auto-detect (per utterance).
+  if (language && language !== "auto") {
+    form.append("language", language);
+  }
 
   const headers: Record<string, string> = {};
   if (settings.apiKey) headers["Authorization"] = `Bearer ${settings.apiKey}`;
@@ -167,10 +189,15 @@ async function transcribeOpenAICompatible(
  * Provider selection comes from `profile.providerSettings.stt.provider`.
  * The `browser` provider never reaches this function — text arrives
  * pre-transcribed from the browser via a separate code path.
+ *
+ * `languageOverride` is the session's live language (mid-call switching
+ * from the action drawer) — when set it replaces the profile's language;
+ * "auto" omits the parameter entirely (Whisper-family auto-detect).
  */
 export async function transcribe(
   audio: Uint8Array,
   profile: VoiceProfile,
+  languageOverride?: string,
 ): Promise<TranscriptionResult> {
   const wav = pcm16ToWav(audio);
   const stt = profile.providerSettings.stt;
@@ -180,17 +207,17 @@ export async function transcribe(
 
   if (stt.provider === "deepgram") {
     if (!stt.deepgram) throw new Error("Deepgram STT settings missing");
-    return transcribeDeepgram(wav, stt.deepgram, boostWords);
+    return transcribeDeepgram(wav, stt.deepgram, boostWords, languageOverride);
   }
 
   if (stt.provider === "openai") {
     if (!stt.openai) throw new Error("OpenAI STT settings missing");
-    return transcribeOpenAICompatible(wav, stt.openai);
+    return transcribeOpenAICompatible(wav, stt.openai, languageOverride);
   }
 
   if (stt.provider === "custom") {
     if (!stt.custom) throw new Error("Custom STT settings missing");
-    return transcribeOpenAICompatible(wav, stt.custom);
+    return transcribeOpenAICompatible(wav, stt.custom, languageOverride);
   }
 
   throw new Error(`Unsupported server-side STT provider: ${stt.provider}`);

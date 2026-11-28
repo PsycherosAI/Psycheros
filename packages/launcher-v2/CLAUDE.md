@@ -325,14 +325,15 @@ instead of a frozen chat window.
 
 ## Cross-platform considerations
 
-| Platform | Supervisor           | Sudo needed?              | Logs                                                          |
-| -------- | -------------------- | ------------------------- | ------------------------------------------------------------- |
-| macOS    | launchd (user agent) | Never                     | Files at `<data>/logs/daemon.*.log`                           |
-| Linux    | systemd user unit    | Once, for `enable-linger` | `journalctl --user -u psycheros`                              |
-| Windows  | Task Scheduler       | Never (user-level task)   | Flat files at `<data>/logs/daemon.*.log` (via runner sidecar) |
+| Platform | Supervisor                               | Sudo needed?              | Logs                                                          |
+| -------- | ---------------------------------------- | ------------------------- | ------------------------------------------------------------- |
+| macOS    | launchd (user agent)                     | Never                     | Files at `<data>/logs/daemon.*.log`                           |
+| Linux    | systemd user unit (stub — not built yet) | Once, for `enable-linger` | `journalctl --user -u psycheros`                              |
+| Windows  | Task Scheduler                           | Never (user-level task)   | Flat files at `<data>/logs/daemon.*.log` (via runner sidecar) |
 
-The launchd impl is the reference. Other OSes follow the same trait contract but
-the under-the-hood mechanics differ — see per-OS module doc comments and
+The launchd impl is the reference and Windows follows it; the Linux row is the
+design the stub will meet. Other OSes follow the same trait contract but the
+under-the-hood mechanics differ — see per-OS module doc comments and
 [`docs/supervisors.md`](docs/supervisors.md) for the full picture.
 
 ## Deep references

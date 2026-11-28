@@ -1,58 +1,85 @@
 /**
- * Workspace Summary Distiller
+ * What a workspace session's result says to the entity.
  *
- * Compresses an OpenCode session transcript into a short summary (≤500 tokens)
- * for the entity's main context. The noisy details stay in the workspace; only
- * the summary flows back.
- *
- * Uses the worker LLM profile (per CLAUDE.md — worker is for lightweight tasks
- * like title generation and now workspace summaries).
+ * The entity's context is for its conversation, not for a workspace's
+ * technical output. What flows back — in a tool result or in the completion
+ * Pulse — is the key information; the full output is read on request
+ * (`output`). OpenCode's final message stands in for a summary only when it
+ * is shorter than one would be.
  */
 
 import type { ChatMessage } from "../llm/types.ts";
 import type { LLMClient } from "../llm/client.ts";
+import { createWorkerClient } from "../llm/mod.ts";
 import type { OpenCodeRunResult } from "./session.ts";
 
 const SUMMARY_SYSTEM_PROMPT =
-  `You are distilling a workspace session transcript into a short summary.
-The entity who spawned this workspace will see only your summary in their main context — the noisy details stay in the workspace.
+  `You are reporting the result of a workspace session to the entity that delegated it. The entity is busy in a conversation with its user; your text is all it will see of the session, and it should never have to skip past detail to learn how things stand.
 
-Produce a summary that lets the entity answer: what was accomplished, what artifacts or files were produced, what's the next step if any.
+Write one or two sentences. They say what came of the work and what, if anything, the entity needs to do next:
+- When something had to be fixed, built or found: say it was done (or quote the error if it failed) and name what changed.
+- When the entity or its user must act — a decision, a value, a path to pass on — quote exactly that, nothing more.
+- When the result is itself a longer text (an explanation, a draft, a report, a file), say only that it is done and stored. Never list the topics it covers or reproduce passages; the entity reads the text itself when it needs it.
 
-Format:
-- One paragraph (2-4 sentences) of outcome description.
-- Optionally a bulleted list of artifacts/files/links produced.
-- Optionally a one-line "next step" if there's a clear one.
+Examples:
+  Fixed the failing import in src/llm/client.ts; the tests pass. Nothing further needed.
+  Done — the 200-word explanation you asked for is written.
+  It failed: npm test exits 1 on two snapshot tests (expected output drifted after the rename). Nothing was changed.
 
-Keep it under 500 tokens. Be specific and concrete. Don't include chat-style narration of the workspace's process — just the result.`;
+A line saying that the full text is stored and how to read it is added after yours — don't write that part yourself, and don't say how long the text is.
+
+Leave out how the work was done: steps, tool calls, logs, code, intermediate output, and remarks about rules the workspace followed. 500 tokens is an absolute ceiling for exceptional cases — a list of several items that each need action — never a target. Plain text.`;
 
 /**
- * Distill a workspace session result into a short summary for main context.
- * Falls back to the run's finalText if the LLM is unavailable.
+ * A final message no longer than this is the result itself: shorter than the
+ * summary that would replace it.
+ */
+export const SHORT_OUTPUT_CHARS = 500;
+
+/**
+ * An answer the entity asked for is handed over whole, in a tool result, up
+ * to this many characters (~3k tokens). Past it the result carries the first
+ * page and the way to the rest.
+ */
+export const WHOLE_OUTPUT_CHARS = 12_000;
+
+/** How much of a stored output one page of the workspace `output` action returns. */
+export const OUTPUT_PAGE_CHARS = 6_000;
+export const OUTPUT_PAGE_MAX_CHARS = 12_000;
+
+/**
+ * With no model to distil, how much of the output a result quotes before
+ * pointing at the stored text. The whole message used to come back.
+ */
+export const FALLBACK_HEAD_CHARS = 1_500;
+
+/** How much of a session's transcript the distiller is given. */
+const DISTILLER_INPUT_CHARS = 48_000;
+
+/**
+ * Distill a workspace session result into what the entity needs to proceed.
+ * Without a model the final message is returned whole (the legacy fallback —
+ * `resultForEntity` does not use it; it pages instead).
  */
 export async function distillSummary(
   run: OpenCodeRunResult,
   llm: LLMClient | null,
 ): Promise<string> {
-  // Build the transcript excerpt we'll ask the LLM to summarize.
-  const transcript = buildTranscriptExcerpt(run);
+  return (await distill(run, llm)) ?? run.finalText ??
+    (run.ok
+      ? "Workspace session completed."
+      : `Workspace session failed: ${run.error ?? "unknown error"}`);
+}
 
-  // Fallback path: no LLM available, use finalText (whole) or a generic
-  // placeholder. Never truncated — a cut-off fallback is worse than a long
-  // one.
-  if (!llm) {
-    if (run.finalText) {
-      return run.finalText;
-    }
-    return run.ok
-      ? "Workspace session completed. (Summary distillation unavailable — no worker LLM configured.)"
-      : `Workspace session failed: ${run.error ?? "unknown error"}`;
-  }
-
+async function distill(
+  run: OpenCodeRunResult,
+  llm: LLMClient | null,
+): Promise<string | null> {
+  if (!llm) return null;
   try {
     const messages: ChatMessage[] = [
       { role: "system", content: SUMMARY_SYSTEM_PROMPT },
-      { role: "user", content: transcript },
+      { role: "user", content: buildTranscriptExcerpt(run) },
     ];
     let text = "";
     for await (const chunk of llm.chatStream(messages)) {
@@ -65,18 +92,108 @@ export async function distillSummary(
   } catch (err) {
     console.error("[workspace] summary distillation failed:", err);
   }
-
-  // LLM call failed — fall back.
-  return run.finalText ??
-    (run.ok
-      ? "Workspace session completed."
-      : `Workspace session failed: ${run.error ?? "unknown error"}`);
+  return null;
 }
 
 /**
- * Build the transcript excerpt the LLM summarizes from. We don't pass the
- * entire raw event stream — that could be huge. Instead we extract the
- * meaningful narrative: assistant messages and tool-call summaries.
+ * A finished run as the entity reads it — in a tool result or a completion
+ * Pulse, the same text either way. The key information, never the output
+ * whole and never cut off mid-thought:
+ *
+ * - a final message shorter than a summary is the result itself;
+ * - otherwise what the model distils, and where the full output is;
+ * - with no model to distil (none configured, or its call failed), the start
+ *   of the output and where the rest is — the whole message used to come
+ *   back here, and that is what filled the entity's context.
+ *
+ * The note about a failed run is part of the text; callers add their own
+ * header.
+ */
+export async function resultForEntity(
+  run: OpenCodeRunResult,
+  sessionId: string,
+  worker: LLMClient | null,
+): Promise<string> {
+  const note = run.ok
+    ? ""
+    : `\n\n(Note: the workspace reported a failure: ${
+      run.error ?? "unknown error"
+    })`;
+  const output = run.finalText ?? "";
+  if (!output) return "The workspace produced no final message." + note;
+  if (output.length <= SHORT_OUTPUT_CHARS) return output + note;
+  const stored = storedOutputNote(sessionId, { length: output.length });
+  const summary = await distill(run, worker);
+  if (summary) return `${summary}\n\n${stored}` + note;
+  const page = pageOutput(output, 0, FALLBACK_HEAD_CHARS);
+  return `(No summary model is configured, so this is the first ${page.text.length} characters of the output rather than its key points.)\n\n${page.text}\n\n${stored}` +
+    note;
+}
+
+/**
+ * The workspace's worker model, or null when there is none to use: the
+ * supplied one first, else the env-keyed worker client (it throws when the
+ * ZAI_* variables are unset). The workspace used to build that client alone,
+ * so for anyone who configured a model through the UI no result was ever
+ * distilled and no write proposal was reflected on.
+ */
+export function workerFrom(
+  factory?: () => LLMClient | null,
+): LLMClient | null {
+  try {
+    return factory?.() ?? createWorkerClient();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One page of a stored output. `from` is where the page starts (an offset
+ * past the end gives an empty page); `nextOffset` is absent on the last page.
+ */
+export function pageOutput(
+  text: string,
+  offset: number,
+  limit: number,
+): { text: string; total: number; from: number; nextOffset?: number } {
+  const total = text.length;
+  const from = Math.max(0, Math.min(Math.trunc(offset) || 0, total));
+  const size = Math.max(
+    1,
+    Math.min(Math.trunc(limit) || OUTPUT_PAGE_CHARS, OUTPUT_PAGE_MAX_CHARS),
+  );
+  const end = Math.min(from + size, total);
+  return {
+    text: text.slice(from, end),
+    total,
+    from,
+    ...(end < total ? { nextOffset: end } : {}),
+  };
+}
+
+/**
+ * Where the rest of a result is, as a result phrases it. `clarification`
+ * names a stored answer instead of the session's output.
+ */
+export function storedOutputNote(
+  sessionId: string,
+  options: { what?: string; clarification?: number; length?: number } = {},
+): string {
+  const what = options.what ?? "The full output";
+  const size = options.length !== undefined
+    ? ` (${options.length} characters)`
+    : "";
+  const which = options.clarification !== undefined
+    ? `, clarification: ${options.clarification}`
+    : "";
+  return `${what}${size} is stored: workspace action "output", session_id "${sessionId}"${which}, offset 0. Resuming the session does not retrieve it.`;
+}
+
+/**
+ * Build the transcript excerpt the model distils from. Not the entire raw
+ * event stream — that could be huge — but the meaningful narrative: assistant
+ * messages and tool-call summaries. A long one is given as its start and its
+ * end, so a big session still gets a summary instead of a failed call.
  */
 function buildTranscriptExcerpt(run: OpenCodeRunResult): string {
   const lines: string[] = [];
@@ -94,7 +211,15 @@ function buildTranscriptExcerpt(run: OpenCodeRunResult): string {
       : "(Workspace produced no extractable output.)";
   }
 
-  return lines.join("\n\n");
+  const transcript = lines.join("\n\n");
+  if (transcript.length <= DISTILLER_INPUT_CHARS) return transcript;
+
+  const head = Math.floor(DISTILLER_INPUT_CHARS / 4);
+  const tail = DISTILLER_INPUT_CHARS - head;
+  const omitted = transcript.length - head - tail;
+  return `${
+    transcript.slice(0, head)
+  }\n\n[… ${omitted} characters omitted …]\n\n${transcript.slice(-tail)}`;
 }
 
 /**

@@ -30,11 +30,14 @@ import {
   renderLogEntries,
 } from "./admin-templates.ts";
 import { getActiveProfile } from "../llm/settings.ts";
+import { importBundle, type ImportProgressEvent } from "./entity-data.ts";
 import {
-  exportEntityData,
-  importEntityData,
-  type ImportProgressEvent,
-} from "./entity-data.ts";
+  bundleFilename,
+  EXPORT_PARTS,
+  exportBundle,
+  type ExportParts,
+  measureParts,
+} from "./entity-export.ts";
 import { getEmbedder } from "../rag/embedder.ts";
 import { serializeVector } from "../db/vector.ts";
 
@@ -42,6 +45,7 @@ const HTML_HEADERS = { "Content-Type": "text/html; charset=utf-8" };
 const JSON_HEADERS = { "Content-Type": "application/json" };
 const VALID_LEVELS = new Set<LogLevel>(["debug", "info", "warn", "error"]);
 
+/** `<entity>-<kind>-<timestamp>.zip` — the entity's name when one is set. */
 /**
  * GET /fragments/admin — Admin hub with sub-navigation.
  */
@@ -510,29 +514,85 @@ export function handleAdminEntityDataFragment(_ctx: RouteContext): Response {
   return new Response(renderAdminEntityData(), { headers: HTML_HEADERS });
 }
 
+/** The page a browser download gets when entity-core could not be reached:
+ * a download cannot show JSON, so it shows this and offers the rest. */
+function entityCoreUnavailablePage(url: string, error: string): Response {
+  const safe = (text: string) =>
+    text.replace(
+      /[&<>"]/g,
+      (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!),
+    );
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Export not started — Psycheros</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111; color: #eee;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 24px; box-sizing: border-box; }
+  main { max-width: 34rem; }
+  h1 { font-size: 1.25rem; margin: 0 0 12px; }
+  p { margin: 0 0 12px; color: #bbb; }
+  code { font-size: 13px; color: #999; word-break: break-word; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  a.button { display: inline-block; padding: 10px 16px; border-radius: 8px; background: #8b5cf6; color: #fff;
+    text-decoration: none; font-weight: 600; }
+  a.secondary { background: #2a2a2a; color: #ddd; }
+  @media (prefers-color-scheme: light) { body { background: #fafafa; color: #111; } p { color: #444; } code { color: #666; } a.secondary { background: #eee; color: #222; } }
+</style></head>
+<body><main>
+  <h1>The export did not start</h1>
+  <p>entity-core could not be reached, so identity, memories and the knowledge graph would be missing from the archive.</p>
+  <p><code>${safe(error)}</code></p>
+  <p>You can fix the connection and try again from Psycheros, or download the rest now. The archive's name will say it was made without entity-core.</p>
+  <div class="actions">
+    <a class="button" href="${
+    safe(url)
+  }&amp;partial=1" download>Download without entity-core</a>
+    <a class="button secondary" href="javascript:window.close()">Close this tab</a>
+  </div>
+</main></body></html>`;
+  return new Response(html, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 /**
- * POST /api/admin/entity-data/export — Export entity data as a zip download.
+ * /api/admin/entity-data/export?parts=entity,media,settings[&partial=1]
  *
- * If entity-core data is unavailable (MCP not connected, crashed, or
- * disabled), returns a JSON error with `partial: true` so the frontend can
- * offer a Psycheros-only export as a fallback.
- *
- * Query param `?partial=1` skips entity-core entirely and returns the zip
- * with Psycheros-only data.
+ * One archive holding the asked-for parts, written as a stream. Without
+ * `parts` it is the entity part alone, which is what the launcher's backup
+ * asks for. When entity-core's data cannot be collected, POST answers with a
+ * JSON offer instead of a zip (the launcher's contract) and GET — a browser
+ * download, which cannot show JSON — with a small page that offers the
+ * archive without entity-core. `partial=1` takes it without that data.
  */
 export async function handleAdminEntityDataExport(
   ctx: RouteContext,
+  parts: ExportParts,
   skipEntityCore = false,
+  method: "POST" | "GET" = "POST",
 ): Promise<Response> {
   try {
-    const result = await exportEntityData(ctx, { skipEntityCore });
+    const bundle = await exportBundle(ctx, parts, { skipEntityCore });
 
-    if (result.entityCoreError && !skipEntityCore) {
+    if (bundle.entityCoreError && !skipEntityCore) {
+      if (method === "GET") {
+        // Commas, encoded: a "+" in a query value reads as a space.
+        const asked = encodeURIComponent(
+          EXPORT_PARTS.filter((part) => parts[part]).join(","),
+        );
+        return entityCoreUnavailablePage(
+          `/api/admin/entity-data/export?parts=${asked}`,
+          bundle.entityCoreError,
+        );
+      }
       return new Response(
         JSON.stringify({
           success: false,
           partial: true,
-          error: result.entityCoreError,
+          error: bundle.entityCoreError,
           message:
             "Entity-core data could not be collected. Identity, memories, and knowledge graph will NOT be included. You can export Psycheros-only data, or cancel to fix the issue.",
         }),
@@ -540,31 +600,36 @@ export async function handleAdminEntityDataExport(
       );
     }
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(
-      0,
-      19,
-    );
-
-    let entityName = "entity";
-    try {
-      const raw = await Deno.readTextFile(
-        join(ctx.dataRoot, ".psycheros/general-settings.json"),
-      );
-      const saved = JSON.parse(raw) as { entityName?: string };
-      if (saved.entityName) {
-        entityName = saved.entityName.toLowerCase().replace(/\s+/g, "-");
-      }
-    } catch {
-      // Settings file missing or malformed — fall back to default name
-    }
-
-    return new Response(result.zipBytes.buffer as ArrayBuffer, {
+    const filename = await bundleFilename(ctx, parts, skipEntityCore);
+    return new Response(bundle.stream, {
       headers: {
         "Content-Type": "application/zip",
-        "Content-Disposition":
-          `attachment; filename="${entityName}-export-${timestamp}.zip"`,
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Cache-Control": "no-store",
       },
     });
+  } catch (error) {
+    return new Response(
+      JSON.stringify({
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      { headers: JSON_HEADERS },
+    );
+  }
+}
+
+/** GET /api/admin/entity-data/export/sizes — what each part would hold. */
+export async function handleAdminEntityDataExportSizes(
+  ctx: RouteContext,
+): Promise<Response> {
+  try {
+    return new Response(
+      JSON.stringify({ success: true, parts: await measureParts(ctx) }),
+      {
+        headers: JSON_HEADERS,
+      },
+    );
   } catch (error) {
     return new Response(
       JSON.stringify({
@@ -586,29 +651,38 @@ export async function handleAdminEntityDataExport(
  */
 export function handleAdminEntityDataImport(
   ctx: RouteContext,
-  body: Uint8Array,
+  request: Request,
 ): Response {
   const stream = new ReadableStream({
     start(controller) {
-      // Progress callback passed to importEntityData().
+      // Progress callback passed to importBundle().
       // Also yields to the event loop so /health stays responsive.
       const onProgress = async (event: ImportProgressEvent) => {
         emit(controller, event);
         await new Promise<void>((r) => setTimeout(r, 0));
       };
 
-      importEntityData(ctx, body, onProgress)
-        .then((result) => {
+      (async () => {
+        // The upload lands in a file first: an archive with the media part
+        // runs to gigabytes and is read one entry at a time.
+        const dir = await Deno.makeTempDir({ prefix: "psycheros-import-" });
+        try {
+          if (!request.body) throw new Error("No file was uploaded.");
+          const path = join(dir, "upload.zip");
+          const sink = await Deno.open(path, { write: true, create: true });
+          await request.body.pipeTo(sink.writable);
+          const result = await importBundle(ctx, path, onProgress);
           emit(controller, { phase: "done", ...result });
-          closeQuietly(controller);
-        })
-        .catch((error) => {
+        } catch (error) {
           emit(controller, {
             phase: "error",
             error: error instanceof Error ? error.message : String(error),
           });
+        } finally {
+          await Deno.remove(dir, { recursive: true }).catch(() => {});
           closeQuietly(controller);
-        });
+        }
+      })();
     },
   });
 
@@ -1036,7 +1110,10 @@ export async function handleAdminEntityDataRestoreConversations(
 
 /**
  * Merge incoming daily memory content with existing content.
- * Deduplicates by [chat:id] tag — bullets referencing the same chat are skipped.
+ * Deduplicates by [chat:id] tag — a bullet naming a chat the file already
+ * holds is skipped. The file on disk is the whole of that state: an upload's
+ * bullets all name their own session, and registering them against each
+ * other kept only a session's first.
  * Bullets without a chat ID are always appended (cannot deduplicate).
  * Preserves the existing title line.
  */
@@ -1062,7 +1139,6 @@ function mergeDailyMemoryContent(existing: string, incoming: string): string {
     const chatIds = [...bullet.matchAll(/\[chat:([^\]]+)\]/g)].map((m) => m[1]);
     if (chatIds.length === 0 || !chatIds.some((id) => seenChatIds.has(id))) {
       existingBullets.push(bullet);
-      for (const id of chatIds) seenChatIds.add(id);
     }
   }
 

@@ -1,0 +1,110 @@
+/**
+ * The stage layer — the scene backdrop of a conversation (the avatar
+ * underlay discipline).
+ *
+ * Layering: theme background (body .bg-layer) → stage layer → avatar
+ * pane → conversation panel. The stage layer sits inside .chat-wrap
+ * BEFORE the avatar pane in the DOM — both absolute at z-index 0, so DOM
+ * order puts the body over the backdrop. .chat gets z-indexed whenever a
+ * scene is live (body.stage-on — mirroring body.avatar-on) so the panel
+ * reads over the stage.
+ *
+ * Readability is the FROSTED CONVERSATION, not a blurred backdrop (a
+ * global-blur inheritance shipped for a day — it read as distance, not
+ * depth, and was replaced): when the Stage-level toggle is on and a scene
+ * shows, stage.js sets body.stage-glass and the conversation panel takes
+ * a BLUR-ONLY frost — --glass-blur, never the tinted --glass-bg (the
+ * theme's tinted glass mode stays the theme's own). #chat out-specifies
+ * the avatar's column override, which makes the panel transparent by
+ * design — the explicit stage toggle wins when the backdrop is a busy
+ * scene.
+ *
+ * Scene changes crossfade between the two .stage-bg layers (stage.js
+ * preloads the incoming image before swapping); the live layer also
+ * drifts Ken Burns-style (below) — reduced-motion users get neither.
+ */
+
+.stage-layer[hidden] {
+  display: none;
+}
+
+.stage-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+body.stage-on .chat {
+  position: relative;
+  z-index: 1;
+}
+
+.stage-layer .stage-bg {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  opacity: 0;
+  transition: opacity 700ms ease;
+}
+
+body.stage-on.stage-glass #chat {
+  /* Blur + an OPTIONAL slight tint, both dial-owned: stage.js sets
+     --stage-glass-blur (px) and --stage-glass-tint (%). The tint leans on
+     the theme's own --c-bg via color-mix — dark themes tint dark, light
+     themes light — never the theme's --glass-bg (an ~85% opaque wash,
+     right for chrome, a wall over a scene). */
+  background: color-mix(
+    in srgb,
+    var(--c-bg) var(--stage-glass-tint, 30%),
+    transparent
+  );
+  backdrop-filter: blur(var(--stage-glass-blur, 3px));
+  -webkit-backdrop-filter: blur(var(--stage-glass-blur, 3px));
+}
+
+.stage-layer .stage-bg.stage-bg--live {
+  opacity: 1;
+  /* The genie-snap: every scene ARRIVAL settles — a 3s slow PUSH-IN
+     (zoom in, owner's spec), then holds. Default-on by design (owner:
+     "when the genie snaps his fingers and puts them in a scenario —
+     that's the vibe"); reduced-motion disables it. */
+  animation: stage-settle 3s ease-out forwards;
+}
+
+/* Continuous drift — the per-scene opt-in (stage.js adds the class from
+   the scene's drift flag; default off, motion-sickness ruling). The
+   comma-chain starts the drift the moment the settle lands: drift sits
+   in its 3s delay while settle owns the transform, then takes over
+   exactly where settle finished — seamless handoff. */
+.stage-layer .stage-bg.stage-bg--live.stage-bg--drift {
+  animation: stage-settle 3s ease-out forwards,
+    stage-drift 40s ease-in-out 3s infinite alternate;
+}
+
+@keyframes stage-settle {
+  from {
+    transform: scale(1) translate(0, 0);
+  }
+  to {
+    transform: scale(1.08) translate(-0.6%, -0.4%);
+  }
+}
+
+@keyframes stage-drift {
+  from {
+    transform: scale(1.08) translate(-0.6%, -0.4%);
+  }
+  to {
+    transform: scale(1.18) translate(-2%, -1.4%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-layer .stage-bg {
+    transition: none;
+    animation: none;
+  }
+}

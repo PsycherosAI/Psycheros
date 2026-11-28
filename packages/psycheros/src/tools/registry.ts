@@ -44,16 +44,21 @@ import { bleDeviceTool } from "./ble-device.ts";
 import { generateImageTool } from "./generate-image.ts";
 // Image captioning tool
 import { describeImageTool } from "./describe-image.ts";
+// Audio clip tool (the entity's own spoken clip in the conversation)
+import { audioClipTool } from "./audio-clip.ts";
 // Look closer tool (disabled — purposeless without context fading;
 // describe_image covers re-examination. Kept for repurposing.)
 // import { lookCloserTool } from "./look-closer.ts";
 import { skillTool } from "./skill.ts";
+// Avatar embodiment agency (emote / move / change)
+import { avatarTool } from "./avatar.ts";
+// Scene staging agency (set the shared place of a conversation)
+import { sceneTool } from "./scene.ts";
 // Conversation peek tool
 import { conversationPeekTool } from "./conversation-peek.ts";
 // Flux modulation tools (nervous system agency)
-import { payAttentionTool } from "./pay_attention.ts";
+import { mindfulnessTool } from "./mindfulness.ts";
 import { sleepTool } from "./posture.ts";
-import { tuneAttentionTool } from "./tune_attention.ts";
 import { manageMessageTool } from "./manage-message.ts";
 // Workspace tool (sub-agent coding/research sessions via OpenCode)
 import { workspaceTool } from "./workspace.ts";
@@ -107,21 +112,38 @@ export const AVAILABLE_TOOLS: Record<string, Tool> = {
   // Image generation tool
   generate_image: generateImageTool,
   describe_image: describeImageTool,
+  // Audio clip tool
+  audio_clip: audioClipTool,
   // look_closer: lookCloserTool,
   // Conversation peek
   conversation_peek: conversationPeekTool,
   // Flux modulation tools (conscious → subconscious, modulation bus)
-  pay_attention: payAttentionTool,
+  mindfulness: mindfulnessTool,
   sleep: sleepTool,
-  tune_attention: tuneAttentionTool,
   // Entity skills (on-demand procedure loading)
   skill: skillTool,
+  // Avatar embodiment agency (emote / move / change)
+  avatar: avatarTool,
+  // Scene staging agency (set the shared place)
+  scene: sceneTool,
   // Message management (soft-delete + glitch flag)
   manage_message: manageMessageTool,
   // Workspace faculty (sub-agent OpenCode sessions)
   workspace: workspaceTool,
   // Ask user (engaged workspace escalation — standalone tool for reliability)
   ask_user: askUserTool,
+};
+
+/**
+ * Tool names that no longer exist, with where each one went. A model
+ * recalling one from old session history gets the directions, not a
+ * bare unknown-tool error.
+ */
+const RETIRED_TOOLS: Record<string, string> = {
+  pay_attention: 'It is now `mindfulness` with action "focus".',
+  tune_attention: 'It is now `mindfulness` with action "tune".',
+  end_flux_state:
+    'It is now `last_resort` with action "end_flux_state", and only while my Flux State runs.',
 };
 
 /**
@@ -153,14 +175,25 @@ export class ToolRegistry {
    * @param tool - The tool to register
    * @throws Error if a tool with the same name is already registered
    */
-  register(tool: Tool): void {
+  register(tool: Tool, opts?: { allowReplace?: boolean }): void {
     const name = tool.definition.function.name;
 
-    if (this.tools.has(name)) {
+    if (this.tools.has(name) && !opts?.allowReplace) {
       throw new Error(`Tool '${name}' is already registered`);
     }
 
     this.tools.set(name, tool);
+  }
+
+  /** Remove a dynamically-registered tool (MCP servers re-sync their
+   * tool sets when connections or opt-ins change). False if absent. */
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
+  /** Every registered tool name (used to find stale dynamic tools). */
+  listToolNames(): string[] {
+    return Array.from(this.tools.keys());
   }
 
   /**
@@ -211,10 +244,12 @@ export class ToolRegistry {
     if (!tool) {
       const availableTools = Array.from(this.tools.keys()).join(", ") ||
         "(none)";
+      const retired = RETIRED_TOOLS[toolName];
       return {
         toolCallId: toolCall.id,
-        content:
-          `Error: Unknown tool '${toolName}'. Available tools: ${availableTools}`,
+        content: retired
+          ? `Error: '${toolName}' is gone. ${retired}`
+          : `Error: Unknown tool '${toolName}'. Available tools: ${availableTools}`,
         isError: true,
       };
     }
@@ -222,11 +257,12 @@ export class ToolRegistry {
     // `visibleIn` gates advertising AND execution. The model can emit a call
     // for a tool it remembers from another context (e.g. manage_message from
     // a workspace conversation) even though it was never offered in this one
-    // — refuse it here, symmetric with the getDefinitions filter.
-    if (
-      tool.visibleIn &&
-      !tool.visibleIn({ conversationId: ctx.conversationId, db: ctx.db })
-    ) {
+    // — refuse it here, symmetric with the getDefinitions filter. The FULL
+    // executor context, config included: a predicate rebuilt without config
+    // saw "no generators" on generator-configured installs and refused a
+    // tool the definitions path had just advertised (the scene tool on
+    // scene-less installs — refused on the entity's first scene call).
+    if (tool.visibleIn && !tool.visibleIn(ctx)) {
       return {
         toolCallId: toolCall.id,
         content:

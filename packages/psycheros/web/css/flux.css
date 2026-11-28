@@ -547,3 +547,23 @@
     padding: 8px 10px;
   }
 }
+
+/* Health-strip chips are toggles: disabled organs render dimmed with no
+   dot (distinct from an unhealthy red/amber dot), live organs keep their
+   dot. The flip glyph is motion-vision's browser-camera control. */
+.organ-health-item {
+  cursor: pointer;
+}
+.organ-health-item.organ-off {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.organ-flip {
+  display: inline-block;
+  padding: 0 2px;
+  color: var(--c-fg-muted);
+  font-weight: bold;
+}
+.organ-flip:hover {
+  color: var(--c-accent);
+}

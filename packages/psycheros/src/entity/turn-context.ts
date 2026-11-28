@@ -182,9 +182,9 @@ export function buildDynamicBlock(inputs: DynamicBlockInputs): string {
 
   // RAG layer — lorebook, vault, memories, chat, graph
   if (inputs.lorebookContent?.trim()) {
-    sections.push(`<lorebook>
+    sections.push(`<context_notes>
 ${inputs.lorebookContent}
-</lorebook>`);
+</context_notes>`);
   }
   if (inputs.vaultContent?.trim()) {
     sections.push(`<vault>
@@ -233,7 +233,7 @@ ${inputs.pluginContent}
   }
 
   // Mode block — LAST, closest to generation (callers carry their own
-  // tags: <flux_state>, <flux_mode>, Discord channel context, etc.)
+  // tags: <flux_state>, Discord channel context, etc.)
   if (inputs.modeContent?.trim()) {
     sections.push(inputs.modeContent);
   }
@@ -246,7 +246,7 @@ ${inputs.pluginContent}
 // =============================================================================
 
 /** XML-escape a string for SA markup. */
-function escapeXml(str: string): string {
+export function escapeXml(str: string): string {
   return str
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -256,6 +256,18 @@ function escapeXml(str: string): string {
 }
 
 /** Format connected devices for the SA block. */
+/** How long ago a moment was, in the few words a person would use. */
+function timeSince(then: number, now: number = Date.now()): string {
+  const seconds = Math.max(0, Math.round((now - then) / 1000));
+  if (seconds < 15) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.round(hours / 24)}d ago`;
+}
+
 function formatConnectedDevices(
   snapshot: import("../server/device-cache.ts").DeviceCacheSnapshot,
   lovenseSettings?: import("../llm/lovense-settings.ts").LovenseSettings,
@@ -312,6 +324,21 @@ function formatConnectedDevices(
     parts.push("  </home>");
   }
 
+  // Bluetooth devices: the ones a bridge app reports and the ones the
+  // browser gateway holds. Name, type and when each was last heard from.
+  if (snapshot.bleDevices.length > 0) {
+    const devices = snapshot.bleDevices
+      .map((d) => {
+        const type = d.type ? ` type="${escapeXml(d.type)}"` : "";
+        const seen = d.lastSeen ? ` last_seen="${timeSince(d.lastSeen)}"` : "";
+        return `    <device name="${escapeXml(d.name)}"${type}${seen} />`;
+      })
+      .join("\n");
+    parts.push("  <ble>");
+    parts.push(devices);
+    parts.push("  </ble>");
+  }
+
   if (parts.length === 0) return undefined;
 
   let result = `  <connected_devices>\n${
@@ -360,6 +387,12 @@ export interface SituationalAwarenessDeps {
   lovenseSettings?: import("../llm/lovense-settings.ts").LovenseSettings;
   buttplugSettings?: import("../llm/buttplug-settings.ts").ButtplugSettings;
   bleSettings?: Parameters<typeof formatWearableData>[1];
+  /** The `<avatar>` stanza (buildAvatarStanza) — undefined when the avatar
+   * system is disabled; the stanza carries its own display-collapse. */
+  avatarStanza?: string;
+  /** The `<scene>` stanza (buildSceneStanza) — undefined when nothing is
+   * staged; rides regardless of the avatar system's state. */
+  sceneStanza?: string;
 }
 
 /** Build the situational-awareness block (Live State). Undefined when
@@ -378,7 +411,7 @@ export function buildSituationalAwareness(
 
   if (
     deps.lastInteraction || deps.deviceType || deps.conversation ||
-    deviceSection
+    deviceSection || deps.avatarStanza || deps.sceneStanza
   ) {
     const parts: string[] = ["<situational_awareness>"];
     parts.push(
@@ -407,6 +440,12 @@ export function buildSituationalAwareness(
     }
     if (deps.deviceType) {
       parts.push(`  <user_device>${deps.deviceType}</user_device>`);
+    }
+    if (deps.avatarStanza) {
+      parts.push(deps.avatarStanza);
+    }
+    if (deps.sceneStanza) {
+      parts.push(deps.sceneStanza);
     }
     if (deviceSection) {
       parts.push(deviceSection);

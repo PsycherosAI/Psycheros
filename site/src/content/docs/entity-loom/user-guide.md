@@ -7,6 +7,11 @@ package Psycheros can use. It parses exports from ChatGPT, Claude, SillyTavern,
 Kindroid, and Letta, then generates daily summaries, picks out significant
 memories, and builds a knowledge graph. Everything runs in your browser.
 
+**Importing from an unsupported platform?** Hand the
+[Loom Standard Import Format](/Psycheros/guides/loom-standard-format/) to a
+coding agent along with your platform's raw export — the agent produces a single
+JSON file that Entity Loom ingests directly.
+
 ## What you need before you start
 
 1. **An API key** — Entity Loom uses an AI model to generate memory summaries
@@ -51,8 +56,8 @@ Fill in the fields on this page and click Save when you're done:
 
 - **Entity name** — The name of the AI companion whose chats you're importing.
 - **User name** — Your name, the name the AI calls you in the conversations.
-- **Entity pronouns** — How the entity refers to itself (e.g., she/her, he/him,
-  they/them).
+- **Entity pronouns** — How the entity refers to themselves (e.g., she/her,
+  he/him, they/them).
 - **User pronouns** — Your pronouns (e.g., she/her, he/him, they/them).
 - **Relationship** — A short label for who you are to the entity, from the
   entity's perspective. This gets inserted into the extraction prompt as "{Your

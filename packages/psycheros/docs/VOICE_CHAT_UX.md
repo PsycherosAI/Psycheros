@@ -25,7 +25,7 @@ conditions.
 Browser (Web Speech API or PCM capture)
   ──WebSocket──→ Psycheros (:3000)
                    STT (server-side) → LLM (streaming) → TTS (streaming)
-                   audio frames back to browser as Int16 PCM 16kHz
+                   audio frames back to browser as Int16 PCM 24kHz
 ```
 
 **Key design decisions:**
@@ -45,19 +45,24 @@ Browser (Web Speech API or PCM capture)
   send — useful for users who stutter, think before speaking, or are in noisy
   environments). Key bindings accept keyboard codes, mouse buttons, and
   MediaSession actions for Bluetooth headsets.
-- **Saveable voice profiles** — follows the `ImageGenSettings` pattern. Each
-  `VoiceProfile` has TTS/STT provider config, TTS pronunciation, STT
-  corrections, custom instructions, audio effects, context window size, VAD
-  threshold (`vadThreshold`), end-of-turn silence (`endOfTurnSilence`),
-  browser-STT phrase debounce (`phraseDebounceMs`), STT debug toggle
-  (`sttDebug`), idle timeout, reasoning-disable toggle, voice effect preset
-  (`voiceEffect`). Storage: `.psycheros/voice-settings.json`.
+- **Voices, listening services and one set of call settings** (2026-11-26) —
+  Settings > Audio has three tabs. _Profiles_ holds voices (one speech service
+  each, with pronunciation, keep-alive, voice effect and the two speech toggles)
+  and listening services (one service that turns sound into words, with
+  corrections and call languages). _Calls_ says which voice a call speaks with,
+  which listening service hears, and holds the call behaviour: custom
+  instructions, context window size, VAD threshold (`vadThreshold`), end-of-turn
+  silence (`endOfTurnSilence`), browser-STT phrase debounce
+  (`phraseDebounceMs`), STT debug toggle (`sttDebug`), idle timeout and the
+  reasoning-disable toggle. A call still receives ONE `VoiceProfile`, composed
+  at read time by `composeCallProfile`; the bundled profiles saved before the
+  split are migrated at load. Storage: `.psycheros/voice-settings.json`.
 - **Phone-call UI** — dedicated overlay, not embedded in the chat. After a call
   ends, the transcript is persisted as regular messages prefixed `[Voice Chat]`
   via `db.addMessage` under the per-conversation write lock — so the text
   conversation can continue naturally with the voice exchange as context.
 - **Independent context window** — voice mode uses its own rolling context
-  window (default 64k tokens) from the voice profile, not the text LLM profile's
+  window (default 64k tokens) from the call settings, not the text LLM profile's
   setting.
 - **Reuses EntityTurn infrastructure** — voice mode constructs an `EntityTurn`
   with the same `EntityConfig` as text chat (`handleChat` in `routes.ts`) and
@@ -67,22 +72,22 @@ Browser (Web Speech API or PCM capture)
   graph context, image-gen descriptions, context snapshots, metrics. No bespoke
   system message — single source of truth.
 - **Voice-specific `ProcessOptions`** — `voiceMode: true`, `systemPromptSuffix`
-  (VOICE CHAT MODE note + per-profile custom instructions),
+  (VOICE CHAT MODE note + the call settings' custom instructions),
   `messagePrefix:
   "[Voice Chat] "` (prepended to persisted messages so voice
   attribution is visible in history; parrot-emitted copies stripped before
   persist, same pattern as `<t>` tag handling). Tools are enabled for voice
   turns — the entity can call any tool during a voice call; pass
   `disableTools: true` explicitly to suppress tools for a specific voice turn.
-- **TTS pronunciation + STT corrections** — both are per-profile string
-  substitution maps applied at different pipeline stages. Pronunciation rewrites
-  LLM output before TTS (e.g. "Psycheros" → "sy-KEH-ros"). Corrections rewrite
-  STT output before the LLM sees it (e.g. "sih keh ros" → "Psycheros"). Same
-  matching rules (word-boundary, case-insensitive, preserves leading
-  capitalization).
-- **Reasoning disable** — profiles can opt out of LLM thinking tokens
-  (`disableReasoning: true`, the default for latency). Passed to the LLM client
-  as `thinkingEnabled: false`.
+- **TTS pronunciation + STT corrections** — string substitution maps on the
+  voice and on the listening service, applied at different pipeline stages.
+  Pronunciation rewrites LLM output before TTS (e.g. "Psycheros" →
+  "sy-KEH-ros"). Corrections rewrite STT output before the LLM sees it (e.g.
+  "sih keh ros" → "Psycheros"). Same matching rules (word-boundary,
+  case-insensitive, preserves leading capitalization).
+- **Reasoning disable** — calls can opt out of LLM thinking tokens
+  (`disableReasoning: true`, the default for latency; Calls tab, Advanced).
+  Passed to the LLM client as `thinkingEnabled: false`.
 - **Streaming TTS playback** — LLM tokens accumulate into a sentence buffer. At
   sentence boundaries (`.`, `!`, `?`, newline) or 200 chars, the buffer is
   flushed: `<t>` tags stripped, TTS pronunciation applied, then streamed to the
@@ -93,11 +98,11 @@ Browser (Web Speech API or PCM capture)
   message path as browser STT, so all infrastructure works unchanged. Stops
   `MediaStreamTrack`s on entry so the browser releases the hardware mic;
   re-acquires on exit (server-side STT only).
-- **Voice effects** — `VoiceProfile.voiceEffect` field applies a Web Audio
-  filter chain between `playbackGain` and destination. Six presets: `none`,
-  `comms` (sci-fi intercom), `robot` (ring mod), `telephone` (bandpass), `deep`
-  (lowpass + bass), `cavern` (feedback delay). All cheap (1–3 nodes each).
-  Per-profile "Test Effect" button in Audio settings.
+- **Voice effects** — the voice's `voiceEffect` field applies a Web Audio filter
+  chain between `playbackGain` and destination. Six presets: `none`, `comms`
+  (sci-fi intercom), `robot` (ring mod), `telephone` (bandpass), `deep`
+  (lowpass + bass), `cavern` (feedback delay). All cheap (1–3 nodes each). "Test
+  Effect" button on the voice's page.
 
 **Module layout:**
 
@@ -112,8 +117,12 @@ Browser (Web Speech API or PCM capture)
   Wraps PCM in a WAV header before upload. Browser-native STT never reaches this
   module — text arrives pre-transcribed.
 - `src/voice/tts.ts` — streaming TTS providers (MiniMax, ElevenLabs, OpenAI,
-  custom). All output is normalized to Int16 PCM 16kHz mono so the browser's
-  playback queue can consume frames directly.
+  custom). All output is normalized to Int16 PCM 24kHz mono so the browser's
+  playback queue can consume frames directly. Sources at other rates go through
+  a band-limited (windowed-sinc) resampler — raw PCM streams carry no rate
+  metadata, so the source rate resolves from a Content-Type `rate=` hint, then
+  the profile's `pcmSampleRate` setting, then a 24000 Hz default. WAV/MP3
+  responses read the rate from the file.
 - `src/voice/pronunciation.ts` — `applyTTSPronunciation`, `applySTTCorrections`,
   `stripTimestamps`, `stripTTag`.
 - `src/voice/mod.ts` — barrel.
@@ -146,6 +155,8 @@ WebSocket):
 Browser → Daemon:   { type: "ptt_start" } | { type: "ptt_end" }
                    { type: "user_silence" }   (browser VAD ended speech)
                    { type: "transcript", text }  (browser-native STT result)
+                   { type: "user_frame", data }  (base64 JPEG — live camera
+                     frame, sent just before the turn trigger; one-and-done)
                    { type: "mute" } | { type: "unmute" }
                    { type: "end_call" } | { type: "ping" }
                    Binary: Int16 PCM 16kHz mono frames (server-side STT only)
@@ -154,8 +165,24 @@ Daemon → Browser:   { type: "state", state: "idle" | "recording" | "processing
                    { type: "transcript", role, text }
                    { type: "session_ended" }
                    { type: "error", message } | { type: "pong" }
-                   Binary: Int16 PCM 16kHz mono TTS frames
+                   { type: "keepalive" }   (every 20s, unsolicited — proxy idle insurance)
+                   Binary: Int16 PCM 24kHz mono TTS frames
 ```
+
+**Proxy keepalive (2026-11-17, bidirectional 2026-11-18):** web installs behind
+proxies (Cloudflare ~100s idle, nginx variants) reap silent sockets. The
+browser's own 25s ping can't fire while its main thread is frozen — a frozen or
+briefly-hung tab used to lose the call to a proxy timeout, then hit the
+"Conversation already in a voice session" zombie window until the proxy closed
+(the rejection is journaled now). The daemon pushes `{type:"keepalive"}` every
+20s on active sessions: outbound traffic resets every hop's idle timer, and the
+browser answers each push with `{type:"pong"}` — a client that acknowledges
+nothing for 60s (half-open socket: network transition, no FIN) is reaped with a
+journaled reason and the conversation lock releases; a client that thaws inside
+the window keeps its call. TTS synthesis fetches time out at 10s (header phase)
+— a hung provider degrades to a text-only reply instead of wedging the call.
+Related: when `voiceChatDebug` is on, every `voiceDebug()` line also POSTs to
+`/api/voice/log` — crash breadcrumbs that survive the tab.
 
 **Server wiring:** voice settings load in `Server.init()`, voice routes
 registered in `handleAPIRoute()`, cleanup in `Server.stop()`.
@@ -237,6 +264,14 @@ These are easy to break by accident. Each was a real bug.
   mid-call, the loop is already running. Without a `pttEnabled` check inside
   `check()` (plus clearing any pending `silenceTimer`), VAD keeps firing
   `user_silence` mid-hold and ends the turn early.
+- **Mid-call PTT toggles must reach the SERVER, not just the browser.** The
+  toggle button sends `{ type: "ptt_mode_changed", pttMode }` on the voice WS;
+  the session manager updates `session.pttMode` (and clears a stale `pttHolding`
+  when leaving PTT). Before this existed, the client-side toggle crashed on a
+  stale variable name (`ws`, not `voiceWs`) — and even the intended message used
+  the wrong field (`event:` instead of `type:`) with no server handler, so the
+  server-side audio gate kept the call-start mode: continuous audio accepted
+  during PTT, voice silently dropped when PTT was toggled off.
 - **Browser STT `onend` must restart recognition when still holding PTT.**
   Chrome's internal VAD fires `onend` after a silence. In PTT mode, if
   `pttHolding` is still true, restart recognition (immediately on desktop, 300ms
@@ -262,23 +297,23 @@ Classic voice is a walkie-talkie: you wake someone, talk, hang up. A Flux-hosted
 call is a different object — an open mic into a mind that's already awake and
 living. The contract (owner-ruled):
 
-- **One mouth.** During a Flux-hosted call, the Ego's spoken voice is his only
+- **One mouth.** During a Flux-hosted call, the Ego's spoken voice is their only
   output channel. A wake while the user is speaking or a turn is in flight is
-  HELD — the trigger rides his context as an ambient briefing (the caller's
-  untinted timeline degrade path) and he weaves it into his next spoken turn by
-  choice. Nothing generates in parallel, nothing posts invisible text behind the
-  overlay.
+  HELD — the trigger rides their context as an ambient briefing (the caller's
+  untinted timeline degrade path) and they weave it into their next spoken turn
+  by choice. Nothing generates in parallel, nothing posts invisible text behind
+  the overlay.
 - **The door decides when it opens.** In quiet (nobody talking, nothing in
   flight), a wake that passes the Familiarity door generates and SPEAKS
   unprompted — spontaneous speech, pushed to the call as a server-initiated WS
   message. All trigger classes, one rule; only the Ego is ever TTS'd. This is
-  the walk-with-a-headset shape: presence is warm background, he speaks when
+  the walk-with-a-headset shape: presence is warm background, they speak when
   something true happens.
-- **He wins races.** Spontaneous speech in flight completes. A PTT press during
+- **They win races.** Spontaneous speech in flight completes. A PTT press during
   it defers (the hold arms at idle with a clean buffer), and a browser-STT
   transcript that lands mid-speech queues like a Pulse turn instead of dropping.
 - **Pre-speech earcon.** A quiet ascending C5→E5 figure (`spontaneous_start`
-  event) plays before his audio — the only rising cue in the vocabulary,
+  event) plays before their audio — the only rising cue in the vocabulary,
   doubling as first-frame TTS latency cover.
 - **No idle death.** Flux-hosted calls run with `idleTimeoutSeconds: 0` — quiet
   is when spontaneous speech happens. Classic calls keep the profile setting (0
@@ -325,6 +360,99 @@ handle legacy data and LLM parrots that slip through.
 | Mic access                    | One consumer at a time — `getUserMedia` blocks `SpeechRecognition`                   | Multiple consumers OK                |
 | SpeechRecognition reliability | Quirky (see Chrome Android section)                                                  | Standard                             |
 
+## Read-aloud (message speaker button)
+
+Assistant message rows (not user/Pulse rows, not the Discord view) carry a
+speaker action button next to edit: `POST /api/voice/read-aloud
+{messageId}`
+streams the stored message through the ACTIVE voice profile's TTS as progressive
+PCM (24kHz mono 16-bit, `audio/pcm;rate=24000`) — playback starts on the FIRST
+frame while the rest still synthesizes, the same streaming shape voice calls
+drink from. The client schedules chunks on a private AudioContext
+(self-contained; never touches the call pipeline's graph). Text prep matches the
+voice pipeline (`prepareSpeechText` + pronunciation rewrites) plus image-marker
+stripping. Clicking the active message's button stops playback AND cancels the
+synthesis stream — the server watches `request.signal` and stops draining the
+engine on disconnect (a long message otherwise holds a serialized engine for its
+full synthesis time). The first frame is pulled server-side BEFORE the stream
+commits so provider failures (including the 10s header-phase timeout) return a
+toastable JSON error instead of a broken audio stream.
+
+## Vocal emotes + emoji (per voice profile)
+
+Bracketed performance tags (`[laughs]`, `[whispers]`) pass TTS text prep
+(`prepareSpeechText`) untouched — whether they're PERFORMED is between the
+entity's writing and the provider. The tag-capable set as of 2026-11: ElevenLabs
+v3/v4 (natural-language tags), MiniMax speech-2.8+ (~19 interjection tags;
+speech-02 has none), Chatterbox (paralinguistic tags), Omnivoice (tag-aware
+chunking). Kokoro and Pocket TTS have no tag support.
+
+Two per-profile toggles in Settings → Voice (both default off):
+
+- **Vocal emotes** (`ttsVocalEmotes`) — converts asterisk-wrapped VOCAL SOUND
+  actions (`*laughs*`, `*cries*`, `*sighs*` — see `VOCAL_EMOTE_WORDS` in
+  pronunciation.ts) to bracket tags so tag-capable providers perform them.
+  Vocabulary-gated on purpose: converting a non-vocal action (`*nods*`) would
+  make tag-aware engines SKIP the tag — the beat vanishes from the audio instead
+  of being spoken — and narration-length actions
+  (`*puts my arms around you and hugs you*`) must stay spoken words. Extend the
+  vocabulary as providers document more sounds; it's the convergence list across
+  the tag-capable engines.
+- **Pass emojis** (`ttsPassEmojis`) — emoji are stripped from spoken text by
+  default (most engines ignore them, some read their names, local models can
+  garble). Enable only for a provider documented to use them for emotion
+  control. Display text is never touched.
+
+Both apply everywhere TTS text is prepared — calls, spontaneous speech,
+read-aloud — via the shared `prepareSpeechText` seam. The persisted transcript
+keeps emojis and the entity's original markers; only the synthesis input
+changes.
+
+## Live camera frames (single-frame video)
+
+A global Voice setting (`cameraFramesEnabled`, default off) adds a per-call
+camera button (🎥) to the voice overlay. While lit, the browser holds a
+video-only `getUserMedia` stream (`audio: false` always — the mic belongs to the
+capture path or, in browser STT mode, to `SpeechRecognition`) and shows a
+FaceTime-style self-view bubble. A JPEG frame (≤512px long edge, quality 0.65)
+is captured at each utterance's end and sent as `{ type: "user_frame", data }`
+just before the turn trigger (`user_silence` / `ptt_end` / `transcript`) — WS
+ordering guarantees it lands before the turn processes. 512px keeps faces
+readable while trimming the per-utterance image-token cost (vision tokens scale
+with pixels).
+
+Server-side the frame is **one-and-done**: the pipeline stashes it, the next
+user turn consumes and clears it (TTL 15s; Pulse turns never eat a user frame),
+and `makeVoiceFrameResolver` (routes.ts) runs the SAME vision gate as chat
+attachments — multimodal profiles get transient pixels (a `visionImages` content
+part on that one LLM call, never persisted); text-only profiles get a caption
+via the vision-captioning settings (the captioner is TOLD it is one still frame
+from a live call camera, so it doesn't describe a static photo); neither
+configured degrades to a bare marker. The marker —
+`[video call — single live frame]` (optionally `| seeing: <caption>`) — prepends
+the STORED user message: the entity's context and history keep the frame's
+record, but display never shows it — the transcript event carries a
+`displayText` with the marker stripped, and `renderMessage` strips it at read
+time (`LIVE_FRAME_MARKER_RE`). Nothing is ever written to chat attachments or
+the gallery.
+
+Front/back camera switching ("look at me" vs "look at what I'm seeing"): tapping
+the self-view bubble cycles `facingMode` when more than one video input exists
+(post-permission `enumerateDevices`); a single-webcam desktop gets no switch
+affordance. The front camera is mirrored in the preview only — captured frames
+are never mirrored.
+
+**One camera, one owner (browser eyes yield).** Flux's browser-sourced
+motion-vision holds the camera continuously (`startFluxEyes` in psycheros.js,
+frames over `/api/flux/eyes`) — and phones allow a single camera consumer at a
+time. The call camera wins: `toggleVoiceCamera` claims its state synchronously
+(the flux-eyes acquisition-race lesson) and calls
+`window.PsycherosFluxEyes.yield()` before `getUserMedia`; `updateFluxEyes` won't
+restart the eyes while `globalThis.isVoiceCameraActive()` is true. When the call
+camera goes dark (toggle off or call end), the 5s reconciliation poll restarts
+the eyes naturally. The organ treats the frame drought as "app backgrounded" and
+simply waits — no server-side change.
+
 ## Known gotchas
 
 - **Voice FAB visibility depends on `#messages`.** The floating call button
@@ -356,13 +484,19 @@ handle legacy data and LLM parrots that slip through.
   static intermittently on Mac especially. `alignChunks()` in `voice/tts.ts` is
   the shared helper — apply it to any new TTS provider's raw byte stream. The
   browser side (`queueAudioFrame` in `web/js/voice.js`) also carries odd bytes
-  across WebSocket frames via `pendingBytes` as defense-in-depth. Reset on
-  cleanup AND on idle-when-playback-empty (mid-sentence aborts can leave a stale
-  byte).
+  **Playback takeover seam:** an avatar source whose impl declares
+  `takesOverVoicePlayback: true` (a performed pipeline — its takes carry the
+  audio) suppresses raw TTS frames client-side (`voice.js` consults
+  `window.PsycherosAvatar.ownsVoicePlayback()` before queueing). Daemon-side,
+  the pipeline accumulates each turn's synthesized PCM and emits the completed
+  utterance as PCM16 WAV to in-process subscribers (`onReplyAudio`,
+  `src/voice/events.ts`) — generic seams, no pipeline knowledge here. across
+  WebSocket frames via `pendingBytes` as defense-in-depth. Reset on cleanup AND
+  on idle-when-playback-empty (mid-sentence aborts can leave a stale byte).
 - **Test TTS plays a different format than live voice.** `callTTS` in
   `server/routes.ts` deliberately requests default-format audio (MP3 for
   ElevenLabs, MiniMax, OpenAI) so the browser can decode a single blob — fine
-  for a one-shot button click. Live voice uses raw PCM (16kHz Int16) for
+  for a one-shot button click. Live voice uses raw PCM (24kHz Int16) for
   streaming latency. So "Test TTS works but live voice sounds like static" is
   the signature of a streaming-PCM alignment bug, not a provider-config bug.
 - **Mic access requires a secure origin.** Browsers silently refuse
@@ -418,7 +552,7 @@ handle legacy data and LLM parrots that slip through.
   guard, state would jump `speaking` → `recording`, `isEntityMidResponse()`
   would return false on the next `user_silence`, and `processAudioTurn` would
   run `setState("processing")` on top of the in-flight turn — firing the "sent"
-  tone mid-speaking and potentially having the entity respond to its own echo.
+  tone mid-speaking and potentially having the entity respond to their own echo.
 
 ## Open work
 

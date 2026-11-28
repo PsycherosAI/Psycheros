@@ -10,7 +10,7 @@
   ],
   "nodeModulesDir": "auto",
   "tasks": {
-    "test": "deno test -A packages/psycheros/tests/ packages/entity-core/tests/ packages/plugin-api/tests/ packages/entity-shell/tests/ packages/entity-flux/tests/",
+    "test": "ZAI_API_KEY= deno test -A packages/psycheros/tests/ packages/entity-core/tests/ packages/plugin-api/tests/ packages/entity-shell/tests/ packages/entity-flux/tests/",
     "fmt": "deno fmt",
     "fmt:check": "deno fmt --check"
   },

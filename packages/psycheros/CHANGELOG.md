@@ -4,6 +4,80 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-11-28
+
+### Added
+
+- **User-made avatars.** 2D sprite sets, 3D VRM models, or fully custom
+  pipelines via plugin. Moods show on their face and in how they move, idle
+  animations keep them alive, lipsync follows their voice, special emotes are
+  things they perform on purpose, and each conversation can wear its own look
+  from the wardrobe.
+- **Scenes & staging.** Places with their own lighting — rigs, presets, and a
+  custom light library; scenes the entity can paint themselves; import/export
+  packs; slow camera drift so staged shots feel alive.
+- **Live camera frames in voice calls.** A live camera view joins the call.
+- **Audio clips.** The entity can send audio clips and files.
+- **MCP client.** The entity can use external MCP servers as tools.
+
+### Changed
+
+- Worker model failover — a failing worker model hands the job back to the main
+  model.
+- Secure remote access toggle — put an HTTPS front (Tailscale) on your instance
+  with one switch.
+- New image providers — NovelAI, SD-WebUI, and ComfyUI (custom ComfyUI workflows
+  included), plus multiple captioner profiles with test buttons and custom
+  captioning endpoints.
+- A standalone image library, with its own export.
+- Data Vault — search, tags, document dates in RAG, and optional Obsidian
+  integration.
+- Entity export — exports in parts, so big entities stay manageable.
+- Workspace — runs on OpenCode 2, with follow-up questions to finished sessions
+  and read-only memory access.
+- Flux — your custom instructions ride along with Flux turns, plus new organ
+  tools and chip toggles.
+- Conversation fonts — pick one, or upload your own.
+- Interface text size and line height, applied live.
+- Settings cards ordered by how often you reach them, with profile duplicate and
+  set-active buttons.
+- Action drawer LLM quick-switch, and honest row names (Voice Call, Connection).
+- Settings and the Knowledge Graph fit a phone screen.
+- Frosted-conversation blur and tint dials; VN spacing knobs drive line height
+  too.
+- Chat read-aloud, with vocal emotes.
+- Desktop notifications, opt-in, with a test button.
+- DST-aware scheduling and a better timezone picker.
+- Lorebook triggers only fire on your words.
+- Per-profile reasoning effort, and a "use the model's default sampling"
+  connection switch.
+- Bluetooth devices show in the awareness block; wrap-around cron ranges parse
+  again; every vault document is taggable from its page.
+
+### Fixed
+
+- **Voice & calls** — calls no longer drop on web installs; a crashed call
+  doesn't block redial; call layout stops squishing; quiet audio isn't
+  misdetected as MP3.
+- **Workspace** — waiting-on-approval steps aren't killed as hung; cancel stops
+  and says so; session states tell the truth.
+- **Memory & entity data** — imports keep every memory bullet; rerolls stop
+  clobbering neighboring writers; restored exports keep what the entity sees;
+  the graph editor can save the Self node.
+- **Data Vault** — vault chunks survive the migration and store again.
+- **Avatars & mood** — VRM mount crashes fixed; crossfades don't ghost or
+  bounce; mood emotes actually fire and stop latching; lipsync and TTS audio
+  quality fixed.
+- **Flux** — saving settings no longer multiplies the corroboration window by
+  60,000; a deleted pulse can't take the daemon down; organ timers can't leak
+  into ghost probing.
+- **LLM & providers** — models that refuse tools-with-reasoning get reasoning
+  off; Test Connection sends exactly what you configured; Gemini image
+  generation retries transient failures.
+- **Settings & UI** — no more console errors on settings pages; the export
+  downloads in every browser; the gallery view is restored; Discord times use
+  your timezone; anchors mark missing pictures.
+
 ## [1.0.2] - 2026-10-26
 
 > **⚠ SECURITY — a global internet security issue affects older Deno versions.
@@ -1215,7 +1289,7 @@ Plugin authors should expect breaking changes._
 - Each image generator's entry in the entity's image-gen context block now
   includes an anchor-capability tag (`accepts anchor images` or
   `text-to-image only (no anchor support)` for Venice) so the entity can pick
-  the right generator when it needs image references.
+  the right generator when they need image references.
 - `is_voice` column on messages for authoritative voice attribution — messages
   spoken via voice chat are tagged at write time.
 
@@ -1261,7 +1335,7 @@ Plugin authors should expect breaking changes._
 - `memory_recall` tool with two-phase design: search mode runs semantic and grep
   matching in parallel to return a compact hit list with titles and previews;
   read mode fetches specific memories in full. The entity only pulls full
-  content for memories it actually needs.
+  content for memories they actually need.
 
 ## [0.6.2] - 2026-06-09
 
@@ -1647,8 +1721,8 @@ Plugin authors should expect breaking changes._
 - Channel auto-scroll restored after clearing Discord context.
 - Entity-core MCP subprocess argv is built as a proper array instead of a
   space-joined string (fixes paths with spaces on Windows).
-- Entity now knows its own Discord user ID and mention tag in channel context,
-  so it can recognize when it's been pinged.
+- Entity now knows their own Discord user ID and mention tag in channel context,
+  so they can recognize when they've been pinged.
 - Discord Hub channel picker no longer gets stuck on "Loading servers…" after
   navigating back from a channel view.
 - Discord Hub channel picker shows a retry link after 10 seconds if servers

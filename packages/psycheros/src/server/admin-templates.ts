@@ -749,14 +749,28 @@ export function renderAdminEntityData(): string {
   return `<div class="admin-actions">
 
   <div class="admin-section">
-    <h3 class="admin-section-title">Export Entity Data</h3>
+    <h3 class="admin-section-title">Export</h3>
     <p class="admin-action-desc">
-      Exports all entity data (identity, memories, knowledge graph, conversations,
-      lorebooks, vault documents, images, and trusted local plugins) as a zip
-      file. Entity-core data is fetched via MCP; Psycheros data is exported
-      directly. Plugin code can access my filesystem, network, services, and
-      local secrets available after restart.
+      One zip with the parts you pick, and a file name that says what is inside.
+      Keep it somewhere other than this machine.
     </p>
+    <div class="admin-export-parts">
+      <label class="toggle-label">
+        <input type="checkbox" id="admin-export-part-entity" role="switch" checked onchange="window.adminExportPartsChanged()">
+        <span class="toggle-slider"></span>
+        <span class="toggle-text"><strong>Entity</strong> — identity, memories, conversations, lorebooks, the Data Vault, thumbnails, plugins and skills. <span class="admin-part-size" id="admin-export-size-entity"></span></span>
+      </label>
+      <label class="toggle-label">
+        <input type="checkbox" id="admin-export-part-media" role="switch" onchange="window.adminExportPartsChanged()">
+        <span class="toggle-slider"></span>
+        <span class="toggle-text"><strong>Media</strong> — the big files: full-size pictures, the avatar's looks, scenes and sound clips. <span class="admin-part-size" id="admin-export-size-media"></span></span>
+      </label>
+      <label class="toggle-label">
+        <input type="checkbox" id="admin-export-part-settings" role="switch" onchange="window.adminExportPartsChanged()">
+        <span class="toggle-slider"></span>
+        <span class="toggle-text"><strong>Settings</strong> — every settings file, API keys and bot tokens included, plus the theme's backgrounds and font. <span class="admin-part-size" id="admin-export-size-settings"></span></span>
+      </label>
+    </div>
     <div class="admin-action-form">
       <button id="admin-export-btn" class="admin-action-btn" onclick="window.adminExportEntity()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -764,42 +778,35 @@ export function renderAdminEntityData(): string {
           <polyline points="7 10 12 15 17 10"/>
           <line x1="12" y1="15" x2="12" y2="3"/>
         </svg>
-        Export Entity
+        Export
       </button>
     </div>
   </div>
 
   <div class="admin-section">
-    <h3 class="admin-section-title">Psycheros Instance Transfer</h3>
+    <h3 class="admin-section-title">Import</h3>
     <p class="admin-action-desc">
-      Transfer data from another Psycheros instance. Use the <strong>Full Overwrite</strong>
-      to restore everything from a Psycheros export zip, or <strong>Restore Conversations</strong>
-      to merge conversation history from a standalone conversations.json file.
-      Restored plugins are executable local code and take effect after I restart.
+      Bring back an archive made by Export. The entity part replaces what is
+      here now (entity-core takes a snapshot first). Media is added: a file
+      with the same name is replaced, nothing is deleted. Settings files are
+      replaced too, with the old ones kept under .psycheros/backups, and take
+      effect after a restart. An export zip from an earlier version restores as
+      the entity part alone. Restored plugins are executable local code.
     </p>
-
-    <div class="admin-section">
-      <h3 class="admin-section-title">Full Overwrite</h3>
-      <p class="admin-action-desc">
-        Performs a <strong>full overwrite</strong> of all entity data from a Psycheros
-        entity zip file. A snapshot is taken before overwriting entity-core data.
-        After import, stale RAG indexes are cleared and will be rebuilt on next access.
-        The import requires MCP to be connected for entity-core data. Restored
-        plugins are executable local code and take effect after I restart.
-      </p>
-      <div class="admin-action-form">
-        <div class="admin-action-fields">
-          <label class="admin-action-label" for="admin-import-file">Select zip file</label>
-          <input id="admin-import-file" type="file" accept=".zip" class="admin-input" />
-        </div>
-        <button id="admin-import-btn" class="admin-action-btn admin-action-btn-danger" onclick="window.adminImportEntity()">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-          Full Overwrite Import
-        </button>
+    <div class="admin-action-form">
+      <div class="admin-action-fields">
+        <label class="admin-action-label" for="admin-import-file">Select zip file</label>
+        <input id="admin-import-file" type="file" accept=".zip" class="admin-input" onchange="window.adminImportFilePicked()" />
+        <div class="admin-import-summary" id="admin-import-summary"></div>
+      </div>
+      <button id="admin-import-btn" class="admin-action-btn admin-action-btn-danger" onclick="window.adminImportEntity()">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="17 8 12 3 7 8"/>
+          <line x1="12" y1="3" x2="12" y2="15"/>
+        </svg>
+        Import
+      </button>
         <div class="import-progress" id="admin-entity-import-progress" style="display:none">
           <div class="import-progress-bar">
             <div class="import-progress-fill" id="admin-entity-import-fill"></div>

@@ -4,6 +4,19 @@ All notable changes to entity-core are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this package follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-11-28
+
+entity-core's first stable release: the self MCP server behind Psycheros
+entities — persistent memory, the knowledge graph, and embeddings — is ready to
+stand on its own.
+
+### Fixed
+
+- A daily-memory merge lands every bullet of a session, and a reroll replaces
+  its own file without clobbering what another writer saved.
+- Logged lines stay off the MCP channel and are marked when they appear; daemon
+  log lines are timestamped.
+
 ## [0.7.1] - 2026-10-25
 
 ### Changed

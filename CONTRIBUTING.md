@@ -4,14 +4,20 @@ Thanks for your interest in contributing to Psycheros.
 
 ## Project shape
 
-This is a [Deno 2.x](https://deno.land) workspace containing five packages:
+This is a [Deno 2.x](https://deno.land) workspace containing seven packages:
 
-| Package                | Role                                                         |
-| ---------------------- | ------------------------------------------------------------ |
-| `packages/psycheros`   | The harness daemon (web UI, port 3000)                       |
-| `packages/entity-core` | MCP server holding the entity's identity and memory          |
-| `packages/entity-loom` | Web wizard for importing chat histories from other platforms |
-| `packages/launcher`    | Bootstrap installer and control dashboard                    |
+| Package                 | Role                                                           |
+| ----------------------- | -------------------------------------------------------------- |
+| `packages/psycheros`    | The harness daemon (web UI, port 3000)                         |
+| `packages/entity-core`  | MCP server holding the entity's identity and memory            |
+| `packages/entity-loom`  | Web wizard for importing chat histories from other platforms   |
+| `packages/entity-flux`  | Opt-in nervous system: Sensory Organs and Flux Space           |
+| `packages/entity-shell` | Virtual body for game worlds; harness-agnostic                 |
+| `packages/plugin-api`   | The plugin contract: manifest types, validation and env rules  |
+| `packages/launcher`     | Bootstrap installer and control dashboard (v1, being replaced) |
+
+`packages/launcher-v2`, the v2 desktop app, is Rust + HTML/JS and sits outside
+the Deno workspace.
 
 Architecture details live in [`CLAUDE.md`](CLAUDE.md) at the workspace root and
 per-package `CLAUDE.md` files. Per-package deep docs live in
@@ -25,10 +31,16 @@ per-package `CLAUDE.md` files. Per-package deep docs live in
 # different patch can cause deno fmt drift on long CSS font-family lists.
 git clone <repo-url> && cd <repo>
 git config core.hooksPath .githooks   # one-time: run deno fmt --check pre-commit
+# Entry files rather than a bare `deno check`, which trips over launcher-v2
+# build artifacts once that app has been built locally.
 deno check packages/entity-core/src/mod.ts \
   packages/entity-loom/src/main.ts \
   packages/psycheros/src/main.ts \
-  packages/launcher/dashboard.ts
+  packages/launcher/dashboard.ts \
+  packages/plugin-api/src/mod.ts \
+  packages/entity-flux/src/mod.ts \
+  packages/entity-shell/src/mod.ts \
+  packages/psycheros/bundled-plugins/entity-shell/psycheros.ts
 deno lint
 deno task fmt:check
 ```
@@ -53,6 +65,9 @@ examples.
 - **Type-check clean** with `deno check` against each package's entry point.
 - Add or update tests when fixing bugs in the (very limited) test coverage that
   exists today.
+- Run the suite with `deno task test`: it clears `ZAI_API_KEY` for the run. With
+  that variable exported in your shell, a bare `deno test` lets any test that
+  reaches the worker LLM client make a real, billed API call.
 
 ### Module structure
 

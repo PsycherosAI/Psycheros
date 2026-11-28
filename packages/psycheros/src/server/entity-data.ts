@@ -9,11 +9,21 @@
  */
 
 import JSZip from "jszip";
-import { isPluginSecretFilename } from "../../../plugin-api/src/mod.ts";
-import { isAbsolute, join } from "@std/path";
+import { join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import type { RouteContext } from "./routes.ts";
 import type { MCPClient } from "../mcp-client/mod.ts";
+import {
+  generatedFullsDir,
+  libraryRoot,
+  loadImageLibrarySettings,
+  uploadsFullsDir,
+} from "../image-library/mod.ts";
+import { invalidateLookCache, scanLooks } from "../avatar/looks.ts";
+import { reloadConversationLooks } from "../avatar/settings-store.ts";
+import { invalidateSceneCache, scanScenes } from "../stage/scenes.ts";
+import { reloadConversationScenes } from "../stage/settings-store.ts";
+import { openZipFile, zipDestination } from "../utils/zip-read.ts";
 
 /**
  * Convert a Uint8Array to base64 without blowing the call stack.
@@ -54,6 +64,7 @@ export interface ImportResult {
       anchor_images_restored?: number;
       anchor_files_restored?: number;
       chat_attachment_files_restored?: number;
+      image_thumbs_restored?: number;
       custom_tool_files_restored?: number;
       background_files_restored?: number;
       plugins_restored?: number;
@@ -61,7 +72,14 @@ export interface ImportResult {
       workspace_pending_queries_restored?: boolean;
       memory_summaries_restored?: number;
       summarized_chats_restored?: number;
+      vault_search_reindexed?: number;
+      chat_search_rebuild?: string;
+      skill_files_restored?: number;
     };
+    settings?: { files: number; backed_up: number; backup_dir: string };
+    media?: { files: number; skipped: number };
+    /** Settings were written: they are read at start, so a restart applies them. */
+    restart_required?: boolean;
     entity_core?: {
       success: boolean;
       error?: string;
@@ -73,7 +91,7 @@ export interface ImportResult {
 /**
  * Helper: run a SELECT and return all rows.
  */
-function queryAll<T extends Record<string, unknown>>(
+export function queryAll<T extends Record<string, unknown>>(
   ctx: RouteContext,
   sql: string,
 ): T[] {
@@ -87,7 +105,7 @@ function queryAll<T extends Record<string, unknown>>(
 /**
  * Helper: run a parameterized write statement.
  */
-function execSql(
+export function execSql(
   ctx: RouteContext,
   sql: string,
   params: (string | number | null | Uint8Array)[] = [],
@@ -106,538 +124,10 @@ function isSafeArchivePath(path: string): boolean {
     !normalized.split("/").some((part) => part === ".." || part === "");
 }
 
-async function addDirectoryToZip(
-  zip: JSZip,
-  sourceDir: string,
-  archivePrefix: string,
-  includeFile: (path: string) => boolean = () => true,
-): Promise<number> {
-  let count = 0;
-  try {
-    for await (const entry of Deno.readDir(sourceDir)) {
-      const diskPath = join(sourceDir, entry.name);
-      const archivePath = `${archivePrefix}/${entry.name}`;
-      if (entry.isDirectory) {
-        count += await addDirectoryToZip(
-          zip,
-          diskPath,
-          archivePath,
-          includeFile,
-        );
-      } else if (entry.isFile && includeFile(archivePath)) {
-        zip.file(archivePath, await Deno.readFile(diskPath));
-        count++;
-      }
-    }
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  return count;
-}
-
-/**
- * Try to collect entity-core export data via MCP, with one retry after a
- * restart if the first attempt fails.
- */
-async function collectEntityCoreData(
-  ctx: RouteContext,
-  zip: JSZip,
-): Promise<{ manifest?: Record<string, unknown>; error?: string }> {
-  const mcp = ctx.mcpClient;
-
-  // No MCP client at all — MCP is intentionally disabled
-  if (!mcp) {
-    return {
-      error:
-        "MCP is not enabled. Enable MCP to include entity-core data in exports.",
-    };
-  }
-
-  const tryCollect = async (): Promise<
-    { manifest?: Record<string, unknown>; error?: string }
-  > => {
-    if (!mcp.isConnected()) {
-      return { error: "MCP is not connected" };
-    }
-    try {
-      const result = await callMcpTool(mcp, "entity_export", {});
-      if (result) {
-        const parsed = JSON.parse(result);
-        if (parsed.success && parsed.data) {
-          const zipBytes = Uint8Array.from(
-            atob(parsed.data),
-            (c) => c.charCodeAt(0),
-          );
-          const coreZip = await JSZip.loadAsync(zipBytes);
-
-          for (const [path, file] of Object.entries(coreZip.files)) {
-            if (file.dir) continue;
-            const content = await file.async("uint8array");
-            zip.file(path, content);
-          }
-
-          const manifestFile = coreZip.file("manifest.json");
-          if (manifestFile) {
-            return { manifest: JSON.parse(await manifestFile.async("string")) };
-          }
-          return { manifest: undefined };
-        }
-      }
-      return { error: "entity_export returned no usable data" };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { error: msg };
-    }
-  };
-
-  // Attempt 1
-  const first = await tryCollect();
-  if (!first.error) return first;
-
-  // Attempt 2: restart MCP and retry
-  console.warn(
-    "[EntityData] entity-core export failed, restarting MCP for retry:",
-    first.error,
-  );
-  try {
-    const restarted = await mcp.restart();
-    if (restarted) {
-      const second = await tryCollect();
-      if (!second.error) return second;
-      return { error: `entity-core unavailable after retry: ${second.error}` };
-    }
-    return {
-      error:
-        `entity-core unavailable: MCP restart failed (original error: ${first.error})`,
-    };
-  } catch (restartErr) {
-    const msg = restartErr instanceof Error
-      ? restartErr.message
-      : String(restartErr);
-    return {
-      error:
-        `entity-core unavailable: MCP restart threw (${msg}; original error: ${first.error})`,
-    };
-  }
-}
-
-export interface ExportResult {
-  zipBytes: Uint8Array;
-  entityCoreError?: string;
-}
-
-/**
- * Export all entity data as a zip file.
- *
- * Calls entity-core's entity_export tool via MCP (with automatic restart+retry
- * on failure), then adds Psycheros-specific data (conversations, lorebooks,
- * vault, images). Returns both the zip bytes and any entity-core error so the
- * caller can decide how to surface it.
- */
-export async function exportEntityData(
-  ctx: RouteContext,
-  options?: { skipEntityCore?: boolean },
-): Promise<ExportResult> {
-  const zip = new JSZip();
-
-  // --- entity-core data via MCP ---
-  let entityCoreManifest: Record<string, unknown> | undefined;
-  let entityCoreError: string | undefined;
-
-  if (!options?.skipEntityCore) {
-    const coreResult = await collectEntityCoreData(ctx, zip);
-    entityCoreManifest = coreResult.manifest;
-    entityCoreError = coreResult.error;
-    if (entityCoreError) {
-      console.error("[EntityData] entity-core export failed:", entityCoreError);
-    }
-  }
-
-  // --- Psycheros data ---
-  let conversationCount = 0;
-  let messageCount = 0;
-  let lorebookCount = 0;
-  let lorebookEntryCount = 0;
-  let vaultDocCount = 0;
-  let imageCount = 0;
-  let pulseCount = 0;
-  let anchorFileCount = 0;
-  let chatAttachmentFileCount = 0;
-  let customToolFileCount = 0;
-  let backgroundFileCount = 0;
-  let workspacePendingQueriesIncluded = false;
-  let pluginFileCount = 0;
-
-  // Conversations + messages
-  const conversations = queryAll<
-    { id: string; title: string | null; created_at: string; updated_at: string }
-  >(
-    ctx,
-    "SELECT id, title, created_at, updated_at FROM conversations ORDER BY created_at",
-  );
-  conversationCount = conversations.length;
-
-  const convMap = new Map<string, Array<Record<string, unknown>>>();
-  for (const conv of conversations) {
-    convMap.set(conv.id, []);
-  }
-
-  const messages = queryAll<
-    {
-      id: string;
-      conversation_id: string;
-      role: string;
-      content: string;
-      reasoning_content: string | null;
-      tool_call_id: string | null;
-      tool_calls: string | null;
-      created_at: string;
-      is_voice: number | null;
-      edited_at: string | null;
-      pulse_id: string | null;
-      pulse_name: string | null;
-      metadata: string | null;
-    }
-  >(
-    ctx,
-    "SELECT id, conversation_id, role, content, reasoning_content, tool_call_id, tool_calls, created_at, is_voice, edited_at, pulse_id, pulse_name, metadata FROM messages ORDER BY conversation_id, created_at",
-  );
-  messageCount = messages.length;
-
-  for (const msg of messages) {
-    const list = convMap.get(msg.conversation_id);
-    if (list) {
-      list.push({
-        id: msg.id,
-        role: msg.role,
-        content: msg.content,
-        reasoning_content: msg.reasoning_content,
-        tool_call_id: msg.tool_call_id,
-        tool_calls: msg.tool_calls,
-        created_at: msg.created_at,
-        is_voice: msg.is_voice ?? 0,
-        edited_at: msg.edited_at,
-        pulse_id: msg.pulse_id,
-        pulse_name: msg.pulse_name,
-        metadata: msg.metadata,
-      });
-    }
-  }
-
-  const conversationsJson = conversations.map((conv) => ({
-    id: conv.id,
-    title: conv.title,
-    created_at: conv.created_at,
-    updated_at: conv.updated_at,
-    messages: convMap.get(conv.id) || [],
-  }));
-  zip.file(
-    "psycheros/conversations.json",
-    JSON.stringify(conversationsJson, null, 2),
-  );
-
-  // Lorebooks
-  const lorebooks = queryAll<
-    {
-      id: string;
-      name: string;
-      description: string | null;
-      enabled: number;
-      created_at: string;
-      updated_at: string;
-    }
-  >(
-    ctx,
-    "SELECT id, name, description, enabled, created_at, updated_at FROM lorebooks ORDER BY created_at",
-  );
-  lorebookCount = lorebooks.length;
-
-  const lorebookEntries = queryAll<
-    {
-      id: string;
-      book_id: string;
-      name: string;
-      content: string;
-      triggers: string;
-      trigger_mode: string;
-      case_sensitive: number;
-      sticky: number;
-      sticky_duration: number;
-      non_recursable: number;
-      prevent_recursion: number;
-      re_trigger_resets_timer: number;
-      enabled: number;
-      priority: number;
-      scan_depth: number;
-      max_tokens: number;
-      created_at: string;
-      updated_at: string;
-    }
-  >(ctx, "SELECT * FROM lorebook_entries ORDER BY created_at");
-  lorebookEntryCount = lorebookEntries.length;
-
-  const lorebooksJson = lorebooks.map((lb) => ({
-    ...lb,
-    entries: lorebookEntries.filter((e) => e.book_id === lb.id),
-  }));
-  zip.file("psycheros/lorebooks.json", JSON.stringify(lorebooksJson, null, 2));
-
-  // Pulses — use SELECT * so the dump survives future column additions
-  // without needing to maintain a column list here. The pulses table has
-  // ~20 columns covering prompt, trigger config, scheduling, chaining.
-  const pulses = queryAll<Record<string, unknown>>(
-    ctx,
-    "SELECT * FROM pulses ORDER BY created_at",
-  );
-  pulseCount = pulses.length;
-  zip.file("psycheros/pulses.json", JSON.stringify(pulses, null, 2));
-
-  // Memory bookkeeping — the local summary index and the ledger of which
-  // chats are already covered by a summary. An import that wipes the ledger
-  // without restoring it leaves every imported conversation looking
-  // unsummarized, so the next boot's catch-up re-summarizes all of them and
-  // duplicates memories in entity-core.
-  const memorySummaries = queryAll<Record<string, unknown>>(
-    ctx,
-    "SELECT * FROM memory_summaries ORDER BY date",
-  );
-  zip.file(
-    "psycheros/memory-summaries.json",
-    JSON.stringify(memorySummaries, null, 2),
-  );
-  const summarizedChats = queryAll<Record<string, unknown>>(
-    ctx,
-    "SELECT * FROM summarized_chats ORDER BY message_date",
-  );
-  zip.file(
-    "psycheros/summarized-chats.json",
-    JSON.stringify(summarizedChats, null, 2),
-  );
-
-  // Anchor images
-  const anchorImages = queryAll<
-    {
-      id: string;
-      label: string;
-      description: string;
-      filename: string;
-      file_size: number;
-      created_at: string;
-    }
-  >(ctx, "SELECT * FROM anchor_images ORDER BY created_at");
-  zip.file(
-    "psycheros/anchor-images.json",
-    JSON.stringify(anchorImages, null, 2),
-  );
-
-  // Vault documents (all scopes)
-  const vaultDocs = queryAll<
-    {
-      id: string;
-      title: string;
-      filename: string;
-      file_type: string;
-      scope: string;
-      conversation_id: string | null;
-      file_path: string;
-      file_size: number;
-      content_hash: string;
-      chunk_count: number;
-      source: string;
-      enabled: number;
-      created_at: string;
-      updated_at: string;
-    }
-  >(
-    ctx,
-    "SELECT * FROM vault_documents ORDER BY created_at",
-  );
-  vaultDocCount = vaultDocs.length;
-
-  if (vaultDocs.length > 0) {
-    const vaultFolder = zip.folder("psycheros/vault")!;
-    for (const doc of vaultDocs) {
-      // file_path may be absolute (seed/upload) or dataRoot-relative
-      // (import). `join` concatenates two absolutes, so branch.
-      // Legacy rows may hold absolute paths from a previous machine or
-      // container (e.g. /app/... from the Docker era). Those paths do not
-      // exist on this host, so remap them into the current data root by
-      // their canonical relative suffix (vault/documents/<scope>/<file>).
-      const anchor = join(".psycheros", "vault", "documents", "");
-      const idx = doc.file_path.indexOf(anchor);
-      const fullPath = idx >= 0
-        ? join(ctx.dataRoot, anchor, doc.file_path.slice(idx + anchor.length))
-        : isAbsolute(doc.file_path)
-        ? doc.file_path
-        : join(ctx.dataRoot, doc.file_path);
-      try {
-        const bytes = await Deno.readFile(fullPath);
-        vaultFolder.file(doc.filename, bytes);
-      } catch (err) {
-        console.error(
-          `[entity-data] Vault file missing during export, skipping: ${fullPath}`,
-          err instanceof Error ? err.message : err,
-        );
-      }
-    }
-
-    // Preserve full metadata so import can reconstruct with correct
-    // scope, conversation_id, title, etc. Normalize file_path: the DB
-    // value may be absolute (seed/upload), which leaks the user's home
-    // directory name and is meaningless on another machine. Emit the
-    // canonical relative path the importer reconstructs anyway.
-    const sanitizedDocs = vaultDocs.map((doc) => ({
-      ...doc,
-      file_path: join(
-        ".psycheros",
-        "vault",
-        "documents",
-        doc.scope ?? "global",
-        doc.filename,
-      ),
-    }));
-    zip.file(
-      "psycheros/vault-metadata.json",
-      JSON.stringify(sanitizedDocs, null, 2),
-    );
-  }
-
-  // Generated images
-  const generatedImagesDir = join(
-    ctx.dataRoot,
-    ".psycheros",
-    "generated-images",
-  );
-  const imagesFolder = zip.folder("psycheros/images")!;
-  try {
-    for await (const entry of Deno.readDir(generatedImagesDir)) {
-      if (!entry.isFile) continue;
-      const filePath = join(generatedImagesDir, entry.name);
-      try {
-        const bytes = await Deno.readFile(filePath);
-        imagesFolder.file(entry.name, bytes);
-        imageCount++;
-      } catch (err) {
-        console.error(
-          `[entity-data] Image file unreadable during export, skipping: ${filePath}`,
-          err instanceof Error ? err.message : err,
-        );
-      }
-    }
-  } catch {
-    // generated-images directory absent — nothing to export
-  }
-
-  pluginFileCount = await addDirectoryToZip(
-    zip,
-    join(ctx.dataRoot, ".psycheros", "plugins"),
-    "psycheros/plugins",
-    (path) => !isPluginSecretFilename(path),
-  );
-
-  // Anchor image files — the DB rows are exported above as anchor-images.json,
-  // but the binary files in .psycheros/anchors/ were previously dropped on
-  // export. Without them, generate_image fails at readFile() for any
-  // anchor_id after import.
-  anchorFileCount = await addDirectoryToZip(
-    zip,
-    join(ctx.dataRoot, ".psycheros", "anchors"),
-    "psycheros/anchors",
-  );
-
-  // Chat attachments — referenced from user messages via
-  // [USER_IMAGE: /chat-attachments/<filename> ...]. Missing files break
-  // those references on re-import.
-  chatAttachmentFileCount = await addDirectoryToZip(
-    zip,
-    join(ctx.dataRoot, ".psycheros", "chat-attachments"),
-    "psycheros/chat-attachments",
-  );
-
-  // Custom tools — user-installed tool JS files. Without these, custom
-  // tools silently vanish on import (the DB has no record of them; they
-  // live entirely on disk).
-  customToolFileCount = await addDirectoryToZip(
-    zip,
-    join(ctx.dataRoot, ".psycheros", "custom-tools"),
-    "psycheros/custom-tools",
-  );
-
-  // Background images — cosmetic, but a user's chosen background should
-  // survive a backup/restore cycle.
-  backgroundFileCount = await addDirectoryToZip(
-    zip,
-    join(ctx.dataRoot, ".psycheros", "backgrounds"),
-    "psycheros/backgrounds",
-  );
-
-  // Workspace pending queries — per plan §14 suspend model, in-flight
-  // ask_origin_conversation / ask_user questions persist to
-  // `.psycheros/workspace-pending-queries.json` so they survive server
-  // restarts. Include in entity-data export so a backup/restore cycle
-  // doesn't silently drop them. Without this, a user restoring from
-  // backup would lose any pending workspace question.
-  const pendingQueriesPath = join(
-    ctx.dataRoot,
-    ".psycheros",
-    "workspace-pending-queries.json",
-  );
-  try {
-    const bytes = await Deno.readFile(pendingQueriesPath);
-    zip.file("psycheros/workspace-pending-queries.json", bytes);
-    workspacePendingQueriesIncluded = true;
-  } catch {
-    // File doesn't exist (no pending queries have ever been enqueued) — skip.
-  }
-
-  // Build manifest
-  const manifest: Record<string, unknown> = {
-    schema_version: 1,
-    exported_at: new Date().toISOString(),
-    parts: {
-      entity_core: entityCoreManifest
-        ? (entityCoreManifest.parts as Record<string, unknown>)?.entity_core
-        : false,
-      ...(options?.skipEntityCore ? { entity_core_skipped: true } : {}),
-      psycheros: {
-        conversations: true,
-        lorebooks: true,
-        pulses: true,
-        vault: true,
-        images: true,
-        plugins: true,
-        anchors: true,
-        chat_attachments: true,
-        custom_tools: true,
-        backgrounds: true,
-        workspace_pending_queries: workspacePendingQueriesIncluded,
-      },
-    },
-    counts: {
-      ...(entityCoreManifest?.counts || {}),
-      conversations: conversationCount,
-      messages: messageCount,
-      lorebooks: lorebookCount,
-      lorebook_entries: lorebookEntryCount,
-      pulses: pulseCount,
-      vault_documents: vaultDocCount,
-      images: imageCount,
-      plugin_files: pluginFileCount,
-      anchor_files: anchorFileCount,
-      chat_attachment_files: chatAttachmentFileCount,
-      custom_tool_files: customToolFileCount,
-      background_files: backgroundFileCount,
-    },
-  };
-
-  if (entityCoreError && !options?.skipEntityCore) {
-    manifest.entity_core_error = entityCoreError;
-  }
-
-  zip.file("manifest.json", JSON.stringify(manifest, null, 2));
-
-  const zipBytes = await zip.generateAsync({ type: "uint8array" });
-  return { zipBytes, entityCoreError };
+/** Whether the archive holds a file under `prefix/`. (`zip.file(regex)`
+ * answers with an empty array when nothing matches, which reads as "yes".) */
+function hasEntriesUnder(zip: JSZip, prefix: string): boolean {
+  return Object.keys(zip.files).some((name) => name.startsWith(`${prefix}/`));
 }
 
 /**
@@ -763,6 +253,11 @@ export async function importEntityData(
         title: string | null;
         created_at: string;
         updated_at: string;
+        source_type?: string | null;
+        source_server_id?: string | null;
+        source_server_name?: string | null;
+        source_channel_id?: string | null;
+        source_channel_name?: string | null;
         messages: Array<Record<string, unknown>>;
       }>
       | null = null;
@@ -781,6 +276,11 @@ export async function importEntityData(
           title: string | null;
           created_at: string;
           updated_at: string;
+          source_type?: string | null;
+          source_server_id?: string | null;
+          source_server_name?: string | null;
+          source_channel_id?: string | null;
+          source_channel_name?: string | null;
           messages: Array<Record<string, unknown>>;
         }>;
 
@@ -805,8 +305,26 @@ export async function importEntityData(
         for (const conv of conversations) {
           execSql(
             ctx,
-            "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            [conv.id, conv.title, conv.created_at, conv.updated_at],
+            "INSERT OR IGNORE INTO conversations (id, title, created_at, updated_at, source_type, source_server_id, source_server_name, source_channel_id, source_channel_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+              conv.id,
+              conv.title,
+              conv.created_at,
+              conv.updated_at,
+              conv.source_type != null ? String(conv.source_type) : null,
+              conv.source_server_id != null
+                ? String(conv.source_server_id)
+                : null,
+              conv.source_server_name != null
+                ? String(conv.source_server_name)
+                : null,
+              conv.source_channel_id != null
+                ? String(conv.source_channel_id)
+                : null,
+              conv.source_channel_name != null
+                ? String(conv.source_channel_name)
+                : null,
+            ],
           );
           convIds.add(conv.id);
         }
@@ -1046,8 +564,8 @@ export async function importEntityData(
           execSql(
             ctx,
             `INSERT OR IGNORE INTO messages
-              (id, conversation_id, role, content, reasoning_content, tool_call_id, tool_calls, created_at, is_voice, edited_at, pulse_id, pulse_name, metadata)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              (id, conversation_id, role, content, reasoning_content, tool_call_id, tool_calls, created_at, is_voice, edited_at, pulse_id, pulse_name, metadata, deleted_at, is_glitched)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               String(m.id),
               conv.id,
@@ -1062,6 +580,8 @@ export async function importEntityData(
               pulseId,
               m.pulse_name != null ? String(m.pulse_name) : null,
               m.metadata != null ? String(m.metadata) : null,
+              m.deleted_at != null ? String(m.deleted_at) : null,
+              m.is_glitched ? 1 : 0,
             ],
           );
           messageTotal++;
@@ -1080,6 +600,58 @@ export async function importEntityData(
       }
 
       details.psycheros.messages_restored = messageTotal;
+    }
+
+    // What each conversation wears and where it is staged. Only rows whose
+    // conversation came back are written (the tables key on it); a look or
+    // scene that is not on this install yet composes to the default.
+    {
+      const stagingFile = zip.file("psycheros/conversation-staging.json");
+      if (stagingFile) {
+        try {
+          const staging = JSON.parse(await stagingFile.async("string")) as {
+            looks?: Array<Record<string, unknown>>;
+            scenes?: Array<Record<string, unknown>>;
+          };
+          execSql(ctx, "DELETE FROM conversation_looks");
+          execSql(ctx, "DELETE FROM conversation_scenes");
+          for (const row of staging.looks ?? []) {
+            if (!convIds.has(String(row.conversation_id))) continue;
+            execSql(
+              ctx,
+              "INSERT OR REPLACE INTO conversation_looks (conversation_id, look_key, updated_at) VALUES (?, ?, ?)",
+              [
+                String(row.conversation_id),
+                String(row.look_key),
+                String(row.updated_at),
+              ],
+            );
+          }
+          for (const row of staging.scenes ?? []) {
+            if (!convIds.has(String(row.conversation_id))) continue;
+            execSql(
+              ctx,
+              "INSERT OR REPLACE INTO conversation_scenes (conversation_id, scene_key, variation, lighting_override, updated_at) VALUES (?, ?, ?, ?, ?)",
+              [
+                String(row.conversation_id),
+                String(row.scene_key),
+                row.variation != null ? String(row.variation) : null,
+                row.lighting_override != null
+                  ? String(row.lighting_override)
+                  : null,
+                String(row.updated_at),
+              ],
+            );
+          }
+          reloadConversationLooks();
+          reloadConversationScenes();
+        } catch (error) {
+          console.warn(
+            "[entity-data] conversation staging not restored:",
+            error,
+          );
+        }
+      }
     }
 
     // Memory bookkeeping — restore the summary index and the
@@ -1286,14 +858,13 @@ export async function importEntityData(
       details.psycheros.vault_documents_restored = docCount;
     }
 
-    // Images
+    // Images — legacy export layout (psycheros/images carried generated
+    // FULLS). Fulls now live in the decoupled image library; restore them
+    // there, renaming to the `_full` convention.
     if (psycherosParts.images) {
       const imagesPrefix = "psycheros/images/";
-      const generatedDir = join(
-        ctx.dataRoot,
-        ".psycheros",
-        "generated-images",
-      );
+      const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+      const generatedDir = generatedFullsDir(ctx.dataRoot, libSettings);
       await ensureDir(generatedDir);
 
       await progress({ phase: "images", status: "Restoring images..." });
@@ -1315,7 +886,11 @@ export async function importEntityData(
         if (!basename || basename.includes("/")) continue;
 
         const bytes = await file.async("uint8array");
-        await Deno.writeFile(join(generatedDir, basename), bytes);
+        const m = basename.match(/^(.+)(\.[^.]+)$/);
+        const destName = m && !m[1].endsWith("_full")
+          ? `${m[1]}_full${m[2]}`
+          : basename;
+        await Deno.writeFile(join(generatedDir, destName), bytes);
         imgCount++;
         if (imgCount % 50 === 0) {
           await progress({
@@ -1405,16 +980,35 @@ export async function importEntityData(
     // Restore binary directories that previously weren't included in the
     // export. Each is optional in the zip — old exports without these
     // entries import cleanly, the destination dir is just left empty.
+    const restoreBinaryDirRaw = async (
+      zipPrefix: string,
+      destSubpath: string[],
+      detailKey: "image_thumbs_restored",
+    ): Promise<void> => {
+      if (!hasEntriesUnder(zip, zipPrefix)) return;
+      const destDir = join(ctx.dataRoot, ".psycheros", ...destSubpath);
+      await ensureDir(destDir);
+      let count = 0;
+      for (const [filename, file] of Object.entries(zip.files)) {
+        if (file.dir || !filename.startsWith(zipPrefix + "/")) continue;
+        const relative = filename.slice(zipPrefix.length + 1);
+        if (!relative || !isSafeArchivePath(relative)) continue;
+        const destination = join(destDir, ...relative.split("/"));
+        await ensureDir(join(destination, ".."));
+        await Deno.writeFile(destination, await file.async("uint8array"));
+        count++;
+      }
+      details.psycheros[detailKey] = count;
+    };
     const restoreBinaryDir = async (
       zipPrefix: string,
       destSubpath: string[],
       detailKey:
         | "anchor_files_restored"
-        | "chat_attachment_files_restored"
         | "custom_tool_files_restored"
         | "background_files_restored",
     ): Promise<void> => {
-      if (!zip.file(new RegExp(`^${zipPrefix}/`))) return;
+      if (!hasEntriesUnder(zip, zipPrefix)) return;
       const destDir = join(ctx.dataRoot, ".psycheros", ...destSubpath);
       await Deno.remove(destDir, { recursive: true }).catch((error) => {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
@@ -1439,11 +1033,53 @@ export async function importEntityData(
       ["anchors"],
       "anchor_files_restored",
     );
-    await restoreBinaryDir(
-      "psycheros/chat-attachments",
-      ["chat-attachments"],
-      "chat_attachment_files_restored",
-    );
+    // Legacy chat-attachment fulls → the library's uploads dir. (New
+    // exports carry no attachment fulls — thumbs pair by filename against
+    // whatever library the operator kept.)
+    {
+      const prefix = "psycheros/chat-attachments";
+      if (hasEntriesUnder(zip, prefix)) {
+        const libSettings = await loadImageLibrarySettings(ctx.dataRoot);
+        const destDir = uploadsFullsDir(ctx.dataRoot, libSettings);
+        await ensureDir(destDir);
+        let count = 0;
+        for (const [filename, file] of Object.entries(zip.files)) {
+          if (file.dir || !filename.startsWith(prefix + "/")) continue;
+          const relative = filename.slice(prefix.length + 1);
+          if (!relative || !isSafeArchivePath(relative)) continue;
+          const destination = join(destDir, ...relative.split("/"));
+          await ensureDir(join(destination, ".."));
+          await Deno.writeFile(destination, await file.async("uint8array"));
+          count++;
+        }
+        details.psycheros.chat_attachment_files_restored = count;
+      }
+    }
+    // Skills — the entity's own procedures. The handbook is written fresh at
+    // every start and is not in the archive; a skill that is comes back whole.
+    {
+      const prefix = "psycheros/skills/";
+      let restored = 0;
+      for (const [name, file] of Object.entries(zip.files)) {
+        if (file.dir || !name.startsWith(prefix)) continue;
+        const relative = name.slice(prefix.length);
+        if (!relative || !isSafeArchivePath(relative)) continue;
+        const destination = join(
+          ctx.dataRoot,
+          ".psycheros",
+          "skills",
+          relative,
+        );
+        await ensureDir(join(destination, ".."));
+        await Deno.writeFile(destination, await file.async("uint8array"));
+        restored++;
+      }
+      if (restored > 0) details.psycheros.skill_files_restored = restored;
+    }
+    // New-export thumbnails — the light side, always under .psycheros.
+    await restoreBinaryDirRaw("psycheros/image-thumbs", [
+      "image-thumbs",
+    ], "image_thumbs_restored");
     await restoreBinaryDir(
       "psycheros/custom-tools",
       ["custom-tools"],
@@ -1627,7 +1263,8 @@ export async function importEntityData(
       }
     }
 
-    // Clear stale RAG tables — they'll be reindexed on next access
+    // Clear the search indexes that described the previous data. The two
+    // passes below rebuild them for what was restored.
     await progress({
       phase: "cleanup",
       status: "Clearing stale search indexes...",
@@ -1648,6 +1285,29 @@ export async function importEntityData(
       // Virtual tables may not be loaded
     }
 
+    // Vault documents come back without their chunk rows. The pass that
+    // re-indexes any document missing them runs here, so the vault is
+    // searchable the moment the import ends rather than at the next start.
+    if (ctx.vaultManager) {
+      await progress({
+        phase: "cleanup",
+        status: "Re-indexing vault documents for search...",
+      });
+      await yieldLoop();
+      details.psycheros.vault_search_reindexed = await ctx.vaultManager
+        .healMissingChunks();
+    }
+    // Chat search is rebuilt in the background — this request has run long
+    // enough — by the pass that indexes every message with no embedding.
+    if (ctx.chatRAG) {
+      details.psycheros.chat_search_rebuild = "running in the background";
+      ctx.chatRAG.indexMissing().then((result) => {
+        console.log(
+          `[entity-data] chat search after the import: ${result.indexed} messages indexed, ${result.failed} failed`,
+        );
+      }).catch(() => {});
+    }
+
     console.log(
       "[entity-data] Import complete in",
       (Date.now() - importStart) / 1000,
@@ -1663,10 +1323,191 @@ export async function importEntityData(
   }
 }
 
+/** The one folder a Windows "Send to → compressed folder" wraps an export in. */
+function archivePrefix(names: string[]): string {
+  if (names.includes("manifest.json")) return "";
+  const firsts = new Set(names.map((name) => name.split("/", 1)[0]));
+  if (firsts.size === 1 && names.includes(`${[...firsts][0]}/manifest.json`)) {
+    return `${[...firsts][0]}/`;
+  }
+  return "";
+}
+
+/**
+ * Restore an archive made by the parts export — or an older single-part one,
+ * which is the entity part alone. `src/server/entity-export.ts` writes them.
+ *
+ * Settings go first: they say where the media belongs (the image library's
+ * folder is a setting), and each file they replace is copied aside under
+ * `.psycheros/backups/settings-<stamp>/` first. Media streams straight from
+ * the archive to where the install keeps it, as a merge: a file with the same
+ * name is replaced, anything else stays. The entity part is handed to
+ * `importEntityData` from an archive of just those entries.
+ */
+export async function importBundle(
+  ctx: RouteContext,
+  zipPath: string,
+  onProgress?: (event: ImportProgressEvent) => Promise<void>,
+): Promise<ImportResult> {
+  const progress = async (event: ImportProgressEvent) => {
+    if (onProgress) await onProgress(event);
+  };
+  const zip = await openZipFile(zipPath);
+  try {
+    const prefix = archivePrefix(zip.entries.map((entry) => entry.name));
+    const manifestEntry = zip.entries.find((entry) =>
+      entry.name === `${prefix}manifest.json`
+    );
+    if (!manifestEntry) {
+      throw new Error("missing manifest.json — this is not an entity export");
+    }
+    const manifest = JSON.parse(
+      new TextDecoder().decode(await zip.read(manifestEntry)),
+    ) as { schema_version?: number };
+    if (manifest.schema_version !== 1) {
+      throw new Error(`Unsupported schema version: ${manifest.schema_version}`);
+    }
+    const under = (part: string) =>
+      zip.entries.filter((entry) => entry.name.startsWith(`${prefix}${part}/`));
+    const settingsEntries = under("settings");
+    const mediaEntries = under("media");
+    const entityEntries = zip.entries.filter((entry) =>
+      entry.name.startsWith(`${prefix}psycheros/`) ||
+      entry.name.startsWith(`${prefix}entity-core/`)
+    );
+
+    let settings: NonNullable<ImportResult["details"]>["settings"] | undefined;
+    if (settingsEntries.length > 0) {
+      await progress({
+        phase: "settings",
+        status: "Restoring settings...",
+        total: settingsEntries.length,
+      });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const backupRoot = join(
+        ctx.dataRoot,
+        ".psycheros",
+        "backups",
+        `settings-${stamp}`,
+      );
+      let files = 0;
+      let backedUp = 0;
+      for (const entry of settingsEntries) {
+        const relative = entry.name.slice(prefix.length + "settings/".length);
+        if (
+          !relative.startsWith(".psycheros/") || !isSafeArchivePath(relative)
+        ) {
+          continue;
+        }
+        const destination = zipDestination(ctx.dataRoot, relative);
+        try {
+          await Deno.stat(destination);
+          const backup = join(backupRoot, relative);
+          await ensureDir(join(backup, ".."));
+          await Deno.copyFile(destination, backup);
+          backedUp++;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+        await zip.extract(entry, destination);
+        files++;
+        await progress({
+          phase: "settings",
+          status: "Restoring settings...",
+          current: files,
+          total: settingsEntries.length,
+        });
+      }
+      settings = { files, backed_up: backedUp, backup_dir: backupRoot };
+    }
+
+    let media: NonNullable<ImportResult["details"]>["media"] | undefined;
+    if (mediaEntries.length > 0) {
+      await progress({
+        phase: "media",
+        status: "Restoring pictures, looks, scenes and clips...",
+        total: mediaEntries.length,
+      });
+      // Where this install keeps its library right now, after the settings.
+      const library = libraryRoot(
+        ctx.dataRoot,
+        await loadImageLibrarySettings(ctx.dataRoot),
+      );
+      let files = 0;
+      let skipped = 0;
+      for (const entry of mediaEntries) {
+        const relative = entry.name.slice(prefix.length + "media/".length);
+        let destination: string;
+        if (relative.startsWith("image-library/")) {
+          destination = zipDestination(
+            library,
+            relative.slice("image-library/".length),
+          );
+        } else if (relative.startsWith(".psycheros/")) {
+          destination = zipDestination(ctx.dataRoot, relative);
+        } else {
+          skipped++;
+          continue;
+        }
+        await zip.extract(entry, destination);
+        files++;
+        if (files % 50 === 0 || files === mediaEntries.length) {
+          await progress({
+            phase: "media",
+            status: "Restoring pictures, looks, scenes and clips...",
+            current: files,
+            total: mediaEntries.length,
+          });
+        }
+      }
+      // The avatar and stage keep what is on disk in a cache; it was just
+      // changed underneath them.
+      invalidateLookCache();
+      await scanLooks(ctx.dataRoot);
+      invalidateSceneCache();
+      await scanScenes(ctx.dataRoot);
+      media = { files, skipped };
+    }
+
+    if (entityEntries.length === 0) {
+      return {
+        success: true,
+        details: {
+          psycheros: {},
+          settings,
+          media,
+          ...(settings ? { restart_required: true } : {}),
+        },
+      };
+    }
+
+    // The entity part goes through the entity import, from an archive of
+    // just those entries with the manifest it was written with.
+    const entityZip = new JSZip();
+    entityZip.file("manifest.json", await zip.read(manifestEntry));
+    for (const entry of entityEntries) {
+      entityZip.file(entry.name.slice(prefix.length), await zip.read(entry));
+    }
+    const entityBytes = await entityZip.generateAsync({
+      type: "uint8array",
+      compression: "STORE",
+    });
+    const result = await importEntityData(ctx, entityBytes, onProgress);
+    if (result.details) {
+      result.details.settings = settings;
+      result.details.media = media;
+      if (settings) result.details.restart_required = true;
+    }
+    return result;
+  } finally {
+    zip.close();
+  }
+}
+
 /**
  * Call an MCP tool and return the text content of the first result block.
  */
-async function callMcpTool(
+export async function callMcpTool(
   client: MCPClient,
   name: string,
   args: Record<string, unknown>,

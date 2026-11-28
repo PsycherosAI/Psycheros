@@ -51,12 +51,22 @@ never replayed one slot per tick.
 
 ## Schedules registered by Psycheros
 
-| id                            | Handler                       | Cadence                              | Catch-up               |
-| ----------------------------- | ----------------------------- | ------------------------------------ | ---------------------- |
-| `memory-daily`                | `memory.summarize-daily`      | `0 5 * * *` (local TZ → UTC shifted) | `fire_once_then_align` |
-| `identity-snapshot`           | `identity.snapshot`           | `0 3 * * *` UTC                      | `fire_once_then_align` |
-| `mcp-pull-canonical-identity` | `mcp.pull-canonical-identity` | every 300 s                          | `skip_missed`          |
-| `pulse-<pulseId>` (per-pulse) | `pulse.execute`               | Determined by the pulse's trigger    | `skip_missed`          |
+| id                            | Handler                       | Cadence                                                          | Catch-up               |
+| ----------------------------- | ----------------------------- | ---------------------------------------------------------------- | ---------------------- |
+| `memory-daily`                | `memory.summarize-daily`      | `0 5 * * *` local wall-clock in the display timezone (DST-aware) | `fire_once_then_align` |
+| `identity-snapshot`           | `identity.snapshot`           | `0 3 * * *` UTC                                                  | `fire_once_then_align` |
+| `mcp-pull-canonical-identity` | `mcp.pull-canonical-identity` | every 300 s                                                      | `skip_missed`          |
+| `pulse-<pulseId>` (per-pulse) | `pulse.execute`               | Determined by the pulse's trigger                                | `skip_missed`          |
+
+Cron schedules carry a timezone: the expression is that zone's local wall-clock
+and the evaluator asks the timezone database for the matching UTC instant at
+each fire, so daylight-saving transitions are correct by construction — local
+9:00 stays 9:00 across clock changes, and zones that never observe DST work
+identically. Pulses saved since the timezone-aware change store their zone on
+the pulse row; pulses saved before it keep their legacy UTC-shifted crons
+(evaluated as UTC) until re-saved. Changing the display timezone in Main
+Settings re-points timezone-aware pulses at the new zone and recomputes their
+schedules.
 
 Webhook and filesystem pulses do not have their own schedule rows — the HTTP
 route and `Deno.watchFs` watcher each call `scheduler.enqueue` to materialize a

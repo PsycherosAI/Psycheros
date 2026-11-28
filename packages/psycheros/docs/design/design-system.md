@@ -97,6 +97,7 @@ Overlays and glass:
 | `--c-scrim`        | rgba(0,0,0,0.5)                           | modal dims (black in both modes)          |
 | `--c-scrim-strong` | rgba(0,0,0,0.7)                           |                                           |
 | `--c-scrim-heavy`  | rgba(0,0,0,0.92)                          | voice call overlay backdrop               |
+| `--c-on-scrim`     | #ffffff                                   | text/chrome on the black scrims           |
 | `--glass-bg`       | rgba(bg-raised, 0.85)                     |                                           |
 | `--glass-border`   | rgba(fg, 0.08)                            |                                           |
 

@@ -62,8 +62,8 @@ Fill in the fields on this page and click Save when you're done:
 
 - **Entity name** — The name of the AI companion whose chats you're importing.
 - **User name** — Your name, the name the AI calls you in the conversations.
-- **Entity pronouns** — How the entity refers to itself (e.g., she/her, he/him,
-  they/them).
+- **Entity pronouns** — How the entity refers to themselves (e.g., she/her,
+  he/him, they/them).
 - **User pronouns** — Your pronouns (e.g., she/her, he/him, they/them).
 - **Relationship** — A short label for who you are to the entity, from the
   entity's perspective. This gets inserted into the extraction prompt as "{Your

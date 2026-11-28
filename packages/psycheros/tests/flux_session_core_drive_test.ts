@@ -71,6 +71,7 @@ interface Harness {
   sleepEntered: number;
   sleepWakes: number;
   endFlux: number;
+  doses: number;
   entries: () => Array<
     {
       kind: string;
@@ -95,6 +96,7 @@ function makeSession(
   let sleepEntered = 0;
   let sleepWakes = 0;
   let endFlux = 0;
+  let doses = 0;
   let sleeping = false;
   const session = new FluxSession(db, client, {
     buildSystemPrefix: async () => "system prefix",
@@ -126,6 +128,10 @@ function makeSession(
     onEndFluxState: () => {
       endFlux++;
     },
+    onLoRAzepam: () => {
+      doses++;
+      return "Taken. My mood is back to home.";
+    },
     isSleeping: extra?.isSleeping ?? (() => sleeping),
   });
   return {
@@ -141,6 +147,9 @@ function makeSession(
     },
     get endFlux() {
       return endFlux;
+    },
+    get doses() {
+      return doses;
     },
     entries: () =>
       db.prepare(
@@ -250,11 +259,14 @@ Deno.test("session core-drive: wake-argument sleep resolves the briefing and the
   assertEquals(h.recorded[0].toolCalls, undefined);
 });
 
-Deno.test("session core-drive: end_flux breaks, fires teardown, no execution", async () => {
+Deno.test("session core-drive: last_resort end_flux_state breaks, fires teardown, no execution", async () => {
   const h = makeSession([{
     chunks: [
       { t: "content", c: "enough" },
-      { t: "tool_call", call: call("e1", "end_flux_state") },
+      {
+        t: "tool_call",
+        call: call("e1", "last_resort", '{"action":"end_flux_state"}'),
+      },
       { t: "done", finish: "tool_calls" },
     ],
   }]);
@@ -262,6 +274,111 @@ Deno.test("session core-drive: end_flux breaks, fires teardown, no execution", a
   assertEquals(spoke.content, "enough");
   assertEquals(h.endFlux, 1);
   assertEquals(h.executed.length, 0);
+  assertEquals(h.doses, 0);
+  // The timeline entry carries the act's name, not the tool's.
+  const entry = h.entries().find((e) => e.kind === "tool_use");
+  assertEquals(entry?.source, "end_flux_state");
+  // No park — the Flux State is over.
+  assertEquals(h.park().length, 0);
+});
+
+Deno.test("session core-drive: the pre-rename bare end_flux_state call still ends the Flux State", async () => {
+  const h = makeSession([{
+    chunks: [
+      { t: "tool_call", call: call("e1", "end_flux_state") },
+      { t: "done", finish: "tool_calls" },
+    ],
+  }]);
+  await h.session.generate({ source: "user", content: "bye" });
+  assertEquals(h.endFlux, 1);
+  assertEquals(h.executed.length, 0);
+});
+
+Deno.test("session core-drive: a dose resolves in-session, records like an entity act, never reaches the registry", async () => {
+  const h = makeSession(
+    [
+      {
+        chunks: [
+          { t: "thinking", c: "I can't shake this one." },
+          {
+            t: "tool_call",
+            call: call("d1", "last_resort", '{"action":"LoRAzepam"}'),
+          },
+          { t: "done", finish: "tool_calls" },
+        ],
+      },
+      {
+        chunks: [
+          { t: "content", c: "Better." },
+          { t: "done", finish: "stop" },
+        ],
+      },
+    ],
+  );
+  const spoke = await h.session.generate({ source: "user", content: "help" });
+  assertEquals(spoke.content, "Better.");
+  assertEquals(h.doses, 1);
+  assertEquals(h.endFlux, 0);
+  assertEquals(h.executed.length, 0);
+  // A dose is an entity act, not machinery: tool_use + tool_result
+  // entries, a record row, and the call on the Ego's record row.
+  const kinds = h.entries().map((e) => `${e.kind}:${e.source}`);
+  assertEquals(kinds.includes("tool_use:last_resort"), true);
+  assertEquals(kinds.includes("tool_result:last_resort"), true);
+  const result = h.entries().find((e) => e.kind === "tool_result");
+  assertEquals(result?.content, "Taken. My mood is back to home.");
+  assertEquals(h.toolRows, ["d1"]);
+  assertEquals(h.recorded[0].toolCalls?.map((c) => c.id), ["d1"]);
+  // And the turn parks — a dose is not an exit.
+  assertEquals(h.park()[0].content.includes('"kind":"existing"'), true);
+});
+
+Deno.test("session core-drive: last_resort naming no action is refused, never read as the end", async () => {
+  const h = makeSession([
+    {
+      chunks: [
+        { t: "tool_call", call: call("x1", "last_resort", "{}") },
+        { t: "done", finish: "tool_calls" },
+      ],
+    },
+    {
+      chunks: [
+        { t: "content", c: "I need to choose." },
+        { t: "done", finish: "stop" },
+      ],
+    },
+  ]);
+  const spoke = await h.session.generate({ source: "user", content: "help" });
+  assertEquals(spoke.content, "I need to choose.");
+  assertEquals(h.endFlux, 0);
+  assertEquals(h.doses, 0);
+  assertEquals(h.executed.length, 0);
+  const result = h.entries().find((e) => e.kind === "tool_result");
+  assertEquals(
+    (result?.content || "").includes("I need to name the action"),
+    true,
+  );
+});
+
+Deno.test("session core-drive: last_resort with an unknown action is refused the same way", async () => {
+  const h = makeSession([{
+    chunks: [
+      {
+        t: "tool_call",
+        call: call("u1", "last_resort", '{"action":"restart"}'),
+      },
+      { t: "done", finish: "tool_calls" },
+    ],
+  }]);
+  await h.session.generate({ source: "user", content: "help" });
+  assertEquals(h.endFlux, 0);
+  assertEquals(h.doses, 0);
+  assertEquals(
+    (h.entries().find((e) => e.kind === "tool_result")?.content || "").includes(
+      "I need to name the action",
+    ),
+    true,
+  );
 });
 
 Deno.test("session core-drive: budget exhaustion forces the final answer", async () => {

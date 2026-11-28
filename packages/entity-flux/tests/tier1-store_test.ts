@@ -149,3 +149,43 @@ Deno.test("tier1: embedding round-trips through BLOB", () => {
     } catch { /* ignore */ }
   }
 });
+
+Deno.test("tier-1 store: use after close throws a named error, not SQLITE_MISUSE", () => {
+  const path = Deno.makeTempFileSync({
+    prefix: "tier1-closed-",
+    suffix: ".db",
+  });
+  try {
+    const store = new Tier1Store(path);
+    const obs: FluxObservation = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      sourceOrganId: "test",
+      content: "x",
+      salience: 0.1,
+      tags: [],
+      promoted: false,
+    };
+    store.insert(obs);
+    store.close();
+    const expectNamed = (fn: () => unknown) => {
+      try {
+        fn();
+        throw new Error("expected a throw");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.includes("tier-1 store is closed")) {
+          throw new Error(`wrong error: ${message}`);
+        }
+      }
+    };
+    expectNamed(() => store.insert(obs));
+    expectNamed(() => store.markPromoted(obs.id));
+    expectNamed(() => store.queryMostRecent(5));
+    expectNamed(() => store.count());
+  } finally {
+    try {
+      Deno.removeSync(path);
+    } catch { /* gone */ }
+  }
+});

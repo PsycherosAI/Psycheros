@@ -60,6 +60,15 @@ export type { Posture, ReveriePassResult } from "./posture.ts";
 export { Dreamer } from "./dreamer.ts";
 export type { DreamRecord } from "./dreamer.ts";
 export { MoodOrgan } from "./mood-organ.ts";
+// Self-regulation primitives: the mantra (pure bookkeeping) and the
+// settle curve (how damped the thought → mood feedback is).
+export {
+  type HeldMantra,
+  Mantra,
+  MANTRA_TARGETS,
+  type MantraTarget,
+} from "./mantra.ts";
+export * from "./settle.ts";
 export {
   EMOTION_CATALOGUE,
   type EmotionTerm,

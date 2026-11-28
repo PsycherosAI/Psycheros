@@ -55,8 +55,12 @@ export interface ScheduleDef {
   handler: string;
   /** Opaque payload passed to the handler on each fire. */
   payload?: Record<string, unknown>;
-  /** Standard 5-field cron expression (min hour dom month dow), UTC. */
+  /** Standard 5-field cron expression (min hour dom month dow). Evaluated
+   * in `timezone`'s local wall-clock when set, in UTC when omitted
+   * (legacy semantics — pre-existing schedules have no timezone). */
   cronExpr?: string | null;
+  /** IANA timezone the cron expression is evaluated in. Null/undefined = UTC. */
+  timezone?: string | null;
   /** Fixed interval in seconds between fires (alternative to cron). */
   intervalSeconds?: number | null;
   /** Lower bound (inclusive) of random interval between fires, in seconds. */
@@ -84,6 +88,7 @@ export interface ScheduleRow {
   handler: string;
   payload: Record<string, unknown>;
   cronExpr: string | null;
+  timezone: string | null;
   intervalSeconds: number | null;
   randomMinSeconds: number | null;
   randomMaxSeconds: number | null;

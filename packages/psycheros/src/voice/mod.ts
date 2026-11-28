@@ -11,6 +11,9 @@ export {
   getVoiceSessionManager,
   VoiceSessionManager,
 } from "./session-manager.ts";
+export { setTtsDebugEnabled } from "./pipeline.ts";
+export { onReplyAudio } from "./events.ts";
+export type { ReplyAudioEvent } from "./events.ts";
 export type {
   VoiceSession,
   VoiceSessionState,

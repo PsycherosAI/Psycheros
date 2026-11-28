@@ -78,11 +78,12 @@ MCP server — what an LLM actually calls — are the underscore forms shown her
 
 ### memory_read Inputs
 
-| Field         | Type   | Required | Description                                                                                                                                   |
-| ------------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `granularity` | enum   | Yes      | One of: `daily`, `weekly`, `monthly`, `yearly`, `significant`                                                                                 |
-| `date`        | string | Yes      | Date string matching `^\d{4}(-W\d{2}                                                                                                          |
-| `slug`        | string | No       | Slug for significant memories. When provided, reads the specific slug-based file directly instead of searching across all files for the date. |
+| Field         | Type   | Required | Description                                                                                                                                                        |
+| ------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `granularity` | enum   | Yes      | One of: `daily`, `weekly`, `monthly`, `yearly`, `significant`                                                                                                      |
+| `date`        | string | Yes      | Date string matching `^\d{4}(-W\d{2}                                                                                                                               |
+| `slug`        | string | No       | Slug for significant memories. When provided, reads the specific slug-based file directly instead of searching across all files for the date.                      |
+| `instanceId`  | string | No       | Read that instance's own daily file. Without it a date holding one file per instance answers with whichever is found first; with it, absent is reported as absent. |
 
 ### memory_read Output
 
@@ -105,8 +106,10 @@ Returns the full `MemoryEntry` object on success:
 - `memory_create` is for the entity recording new memories from conversations
 - `memory_create` merges daily memories when a file already exists for the same
   date and instance — bullets are deduplicated by `[chat:id]` tag, so importing
-  from multiple sources appends new bullets without losing existing ones. The
-  embedding cache is updated with the merged content.
+  from multiple sources appends new bullets without losing existing ones — and
+  the incoming batch lands whole: a bullet is a duplicate only when a chat it
+  names is already in the file, not when an earlier bullet of the same batch
+  named it. The embedding cache is updated with the merged content.
 - `memory_update` is for correcting existing memories (user-initiated edits from
   the Memories UI)
 - `memory_update` preserves existing metadata (source instance, chat IDs,

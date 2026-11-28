@@ -36,6 +36,20 @@ full schemas are in [`docs/mcp-tools.md`](docs/mcp-tools.md).
 2. Register it in `src/tools/mod.ts`.
 3. Write the description in first person ("I use this to…").
 
+## Log lines
+
+`installLogTimestamps()` is the first line of the `import.meta.main` block in
+`src/mod.ts`. In the server process it sends EVERY console method to stderr,
+each line stamped with a local timestamp (+ offset) and marked `[entity-core]`.
+Load-bearing in both directions: stdout is the MCP protocol channel, so a
+`console.log` from my code or a library would be read by my harness as a
+malformed message and never seen — and my stderr is inherited into my harness's
+log, so the stamp and marker are what keep the two processes readable in order
+and apart. Use any console method for status; nothing but the transport writes
+to stdout. The formatter matches psycheros's `server/logger.ts`; keep the two
+identical. No level tags on my lines: status goes through `console.error` too,
+so the method isn't a verdict.
+
 ## Trusted local plugins
 
 Entity-core loads optional plugin entrypoints from `PSYCHEROS_PLUGIN_DIR` before
@@ -113,6 +127,15 @@ orphan entity-core subprocesses can outlive their psycheros parent.
 
 Significant memories sit alongside the hierarchy and are never folded into a
 higher tier. They're surfaced separately by RAG.
+
+A daily memory is merged into when its file already exists
+(`createOrMergeDailyMemory`, file-store.ts): a later session, another platform's
+import. Only bullets naming a chat already in the file are skipped, and the
+incoming batch lands whole, since its bullets all name the same chat. The file
+on disk is the entire duplicate state — registering the batch against itself
+kept only a chat's first bullet (`tests/daily_memory_merge_test.ts`). Daily
+files are per instance (`<date>_<instance>.md`), so reading or deleting one by
+date needs the instance.
 
 ## Embedding maintenance
 

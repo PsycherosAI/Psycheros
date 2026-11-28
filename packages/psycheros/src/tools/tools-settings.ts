@@ -136,6 +136,12 @@ export const TOOL_CATEGORIES: ToolCategory[] = [
     toolNames: ["generate_image", "describe_image"],
   },
   {
+    id: "voice",
+    name: "Voice",
+    description: "Audio clips sent in the conversation",
+    toolNames: ["audio_clip"],
+  },
+  {
     id: "conversation",
     name: "Conversation",
     description: "Cross-conversation awareness",
@@ -145,8 +151,8 @@ export const TOOL_CATEGORIES: ToolCategory[] = [
     id: "flux",
     name: "Flux",
     description:
-      "Nervous system agency — direct attention, tune what I notice, sleep",
-    toolNames: ["pay_attention", "tune_attention", "sleep"],
+      "Nervous system agency — attention, mantra, meditation, comfort, and sleep",
+    toolNames: ["mindfulness", "sleep"],
   },
   {
     id: "skills",
@@ -154,6 +160,13 @@ export const TOOL_CATEGORIES: ToolCategory[] = [
     description:
       'Load on-demand skill procedures (markdown skill files listed under "My skills")',
     toolNames: ["skill"],
+  },
+  {
+    id: "stage",
+    name: "Stage",
+    description:
+      "Embodiment and place — avatar agency (emotes, movement, wardrobe) and scene staging",
+    toolNames: ["avatar", "scene"],
   },
   {
     id: "workspace",
@@ -191,11 +204,29 @@ export async function loadToolsSettings(
     return {
       ...DEFAULT_TOOLS_SETTINGS,
       ...saved,
-      toolOverrides: { ...(saved.toolOverrides ?? {}) },
+      toolOverrides: carryFoldedToolOverrides({
+        ...(saved.toolOverrides ?? {}),
+      }),
     };
   } catch {
     return { ...DEFAULT_TOOLS_SETTINGS };
   }
+}
+
+/**
+ * `mindfulness` folded up `pay_attention` and `tune_attention`. An
+ * install that switched either one off gets the folded tool switched
+ * off too — an opt-out must not silently become an opt-in. Only when
+ * `mindfulness` has no override of its own; the old keys stay (a
+ * downgrade still reads them).
+ */
+function carryFoldedToolOverrides(
+  overrides: Record<string, boolean>,
+): Record<string, boolean> {
+  const folded = ["pay_attention", "tune_attention"];
+  if ("mindfulness" in overrides) return overrides;
+  if (!folded.some((name) => overrides[name] === false)) return overrides;
+  return { ...overrides, mindfulness: false };
 }
 
 /**

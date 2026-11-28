@@ -23,6 +23,7 @@
 
 let voiceWs = null;
 let voiceWsHeartbeat = null;
+let voiceBarObserver = null;
 let audioContext = null;
 let mediaStream = null;
 let sourceNode = null;
@@ -37,6 +38,8 @@ let previousWalkieState = null;
 let isMuted = false;
 let isDeafened = false;
 let activeConversationId = null;
+let voiceRedialAttempts = 0;
+let voiceRedialTimer = null;
 let wakeLock = null;
 // Silent audio loop element. Kept playing during voice calls (and during
 // keybind capture) for two reasons:
@@ -61,6 +64,12 @@ let phraseDebounceMs = 1200;
 let sttDebug = false;
 let voiceChatDebug = false;
 let sttLanguage = "";
+// Conversation languages (multilingual households): registered on the
+// voice profile, switchable mid-call from the action drawer's Voice row.
+// `sttLanguagesActive` is the live session list; `currentSttLanguage`
+// mirrors the server's session language (null = profile default).
+let sttLanguagesRegistered = [];
+let currentSttLanguage = null;
 let voiceEffect = "none";
 let voiceEffectNodes = null; // { input, output } for the effect chain
 let recognition = null; // SpeechRecognition instance (browser STT)
@@ -68,11 +77,26 @@ let silenceTimer = null; // setTimeout handle for end-of-speech detection
 let silenceLevel = new Uint8Array(0); // last analyser reading
 let isRecording = false; // tracks whether we're accumulating audio
 
+// Live camera frames (single-frame video): a per-call camera stream held
+// only while the user toggles it on. A JPEG frame is captured at each
+// utterance's end and sent with the turn — one-and-done, never uploaded
+// or saved anywhere. `cameraFramesEnabled` is the global voice setting;
+// the per-call button only renders when it's on.
+let cameraFramesEnabled = false;
+let cameraActive = false;
+let cameraStream = null;
+let cameraFacing = 'user'; // 'user' (look at me) | 'environment' (look at what I'm seeing)
+let cameraMultiCam = false; // >1 video input → self-view tap switches cameras
+
 // Voice chat debug helper. No-op unless voiceChatDebug is on (set from
 // the active voice profile via #voice-status-cfg). Routes to the
 // "Voice chat debug log" panel in Audio settings when present, falls
 // back to console only otherwise. Categories: mic-perm, ws, state,
 // audio, tts, stt, debug.
+// Breadcrumbs: the on-page panel dies with the tab, so a crashed call
+// leaves nothing behind. Also fire-and-forget POST each line to
+// /api/voice/log (same bridge openVoiceChat uses) — a frozen/killed
+// phone's last moments land in the daemon journal instead.
 function voiceDebug(category, message) {
   if (!voiceChatDebug) return;
   if (globalThis.appendVoiceDebug) {
@@ -80,11 +104,18 @@ function voiceDebug(category, message) {
   } else {
     console.log(`[voice:${category}] ${message}`);
   }
+  try {
+    fetch('/api/voice/log', { method: 'POST', body: `[voice:${category}] ${message}` });
+  } catch {}
 }
 
-const PCM_FRAME_SIZE = 640; // 20ms of 16kHz mono Int16
-const SAMPLE_RATE = 16000;
-const RESAMPLE_RATIO = 48000 / SAMPLE_RATE;
+const PCM_FRAME_SIZE = 640; // 20ms of 16kHz mono Int16 (mic capture frames)
+const MIC_SAMPLE_RATE = 16000;
+const RESAMPLE_RATIO = 48000 / MIC_SAMPLE_RATE;
+// TTS playback pipeline rate — the daemon coerces every TTS provider to
+// Int16 PCM at this rate before frames reach the WS. Must stay in sync
+// with TARGET_SAMPLE_RATE in src/voice/tts.ts.
+const PLAYBACK_SAMPLE_RATE = 24000;
 // Speech-detection gate (RMS). Fed from the profile's vadThreshold
 // slider (0–1) via mapVadThreshold; 0.5 → ~0.0525 RMS, which sits above
 // a typical room's ambient noise. A hardcoded 0.02 sits BELOW many
@@ -167,6 +198,7 @@ async function openVoiceChat(conversationId) {
         if (s.voiceChatDebug !== undefined) voiceChatDebug = !!s.voiceChatDebug;
         if (s.sttLanguage !== undefined) sttLanguage = s.sttLanguage;
         if (s.voiceEffect !== undefined) voiceEffect = s.voiceEffect;
+        if (s.cameraFramesEnabled !== undefined) cameraFramesEnabled = !!s.cameraFramesEnabled;
       }
     } catch {}
   }
@@ -318,10 +350,42 @@ async function openVoiceChat(conversationId) {
   // leaving the config tags orphaned and sttProvider stuck at "browser".
   const chatEl = document.getElementById('chat');
   if (chatEl) {
+    // With the avatar surface on, the call DOCKS: the overlay hugs the
+    // bottom of the screen in place of the chat bar, the avatar pane
+    // stays visible above it, and the messages area hides for the call
+    // (voice.css). Without the avatar, the classic fullscreen take-over.
+    const avatarOn = document.body.classList.contains('avatar-on');
+    const mountTarget = avatarOn
+      ? (document.getElementById('chat-wrap') || document.body)
+      : document.body;
     const container = document.createElement('div');
     container.innerHTML = loadedHtml;
     while (container.firstChild) {
-      document.body.appendChild(container.firstChild);
+      mountTarget.appendChild(container.firstChild);
+    }
+    if (avatarOn) {
+      const overlayEl = document.getElementById('voice-overlay');
+      if (overlayEl) overlayEl.classList.add('voice-docked');
+      // The beside-the-entity call clears the chat's bottom by the live
+      // bar height (hold-to-talk pill grows it) — measure, don't guess.
+      if (overlayEl && 'ResizeObserver' in window) {
+        voiceBarObserver = new ResizeObserver(() => {
+          document.body.style.setProperty(
+            '--voice-bar-h', overlayEl.offsetHeight + 'px');
+          // The bar's growth (hold-to-talk pill opening) shrinks the
+          // messages viewport — stay pinned to the newest message IF the
+          // reader was already there.
+          globalThis.PsycherosChatScroll?.follow?.();
+        });
+        voiceBarObserver.observe(overlayEl);
+        document.body.style.setProperty(
+          '--voice-bar-h', overlayEl.offsetHeight + 'px');
+      }
+      // The bar's appearance shifted the viewport under the reader — the
+      // newest message must land in view, not behind the bar.
+      globalThis.PsycherosChatScroll?.jump?.();
+      document.body.classList.add('voice-active');
+      window.PsycherosAvatar?.relayout?.();
     }
   }
 
@@ -341,12 +405,13 @@ async function openVoiceChat(conversationId) {
       sttDebug = !!parsed.sttDebug;
       voiceChatDebug = !!parsed.voiceChatDebug;
       sttLanguage = parsed.sttLanguage ?? "";
+      if (Array.isArray(parsed.sttLanguages)) {
+        sttLanguagesRegistered = parsed.sttLanguages.filter((c) => typeof c === 'string' && c);
+      }
       voiceEffect = parsed.voiceEffect ?? "none";
+      cameraFramesEnabled = !!parsed.cameraFramesEnabled;
     } catch {}
   }
-
-  // Show voice banner in chat
-  showVoiceBanner(true);
 
   // Flux alive behind the call? The overlay's edges breathe (ONE MOUTH).
   // The action-state poll re-checks this every cycle;
@@ -533,6 +598,11 @@ function endVoiceChat() {
 }
 
 function cleanup() {
+  currentSttLanguage = null;
+  stopVoiceCamera();
+  cameraFacing = 'user';
+  cameraMultiCam = false;
+
   if (silenceTimer) {
     clearTimeout(silenceTimer);
     silenceTimer = null;
@@ -576,6 +646,10 @@ function cleanup() {
   voiceEffectNodes = null;
   playbackBuffer = [];
   playbackPlaying = false;
+  stopAvatarLipsync();
+  lipsyncAnalyser = null;
+  lipsyncEngine = null;
+  window.PsycherosAvatar?.setState({ speaking: false });
   pendingYourTurnCue = false;
   pendingBytes = null;
   sawFirstTtsFrame = false;
@@ -611,8 +685,14 @@ function cleanup() {
     overlay.classList.remove('flux-live');
     overlay.remove();
   }
-
-  showVoiceBanner(false);
+  // Docked-call counterpart to the voice-active class set at mount.
+  document.body.classList.remove('voice-active');
+  window.PsycherosAvatar?.relayout?.();
+  if (voiceBarObserver) {
+    voiceBarObserver.disconnect();
+    voiceBarObserver = null;
+  }
+  document.body.style.removeProperty('--voice-bar-h');
 
   document.removeEventListener('keydown', voiceKeyHandler);
   document.removeEventListener('keyup', voiceKeyHandler);
@@ -676,6 +756,13 @@ globalThis.isVoiceCallActive = function () {
   return voiceWs !== null;
 };
 
+// The call camera's live state — psycheros.js's flux-eyes reconciliation
+// reads this: browser eyes yield the single camera while the call uses it
+// (phones allow one camera consumer at a time).
+globalThis.isVoiceCameraActive = function () {
+  return cameraActive;
+};
+
 // =============================================================================
 // Audio Capture
 // =============================================================================
@@ -729,6 +816,130 @@ function setupAudioCapture() {
   } else {
     playbackGain.connect(audioContext.destination);
   }
+
+  // Lipsync tap (avatar mouth): parallel connection off the TTS mix,
+  // analysis only — never routed on toward the destination. The viseme
+  // classifier is vendored at /vendor/wawa-lipsync/. Smoothing below the
+  // Web Audio default (0.8 ≈ 80ms memory) — mouth response lags without
+  // it being snappier.
+  lipsyncAnalyser = audioContext.createAnalyser();
+  lipsyncAnalyser.fftSize = 2048;
+  lipsyncAnalyser.smoothingTimeConstant = 0.5;
+  playbackGain.connect(lipsyncAnalyser);
+}
+
+// =============================================================================
+// Avatar lipsync — pump visemes to the avatar while TTS plays
+// =============================================================================
+
+let lipsyncAnalyser = null;
+let lipsyncEngine = null;
+let lipsyncFrame = null;
+
+async function ensureLipsyncEngine() {
+  if (lipsyncEngine) return lipsyncEngine;
+  const { Lipsync } = await import("/vendor/wawa-lipsync/lipsync.js");
+  lipsyncEngine = new Lipsync({ analyser: lipsyncAnalyser });
+  return lipsyncEngine;
+}
+
+/** Frame loop while the entity's voice plays: classify the live audio and
+ * forward the viseme (+ volume) to the avatar. rAF pauses with the tab —
+ * a hidden tab's mouth freezing is invisible anyway. */
+function startAvatarLipsync() {
+  if (!lipsyncAnalyser || lipsyncFrame) return;
+  ensureLipsyncEngine().then(() => {
+    lipsyncEngine.reset();
+    // Speech-timeline anchor: the walk maps playback progress onto
+    // sentence-beat char fractions; nextStartTime keeps the running
+    // total (it grows as chunks buffer, so the estimate self-corrects).
+    const utteranceStartCtx = audioContext.currentTime - 0.05;
+    // Debug-gated mouth instrumentation: real-time RMS (time domain) vs
+    // the classifier's decisions — false silences during sound and stale
+    // windows show up as numbers instead of vibes. Zero cost when off.
+    let dbg = null;
+    if (voiceChatDebug) {
+      dbg = {
+        ticks: 0, silWhileSound: 0, visCount: {},
+        volSum: 0, avgSum: 0, rmsSum: 0, fpsLast: performance.now(),
+        fpsSum: 0, fpsN: 0,
+        td: new Uint8Array(lipsyncAnalyser.fftSize),
+      };
+    }
+    const tick = () => {
+      if (!playbackPlaying) {
+        lipsyncFrame = null;
+        if (dbg) {
+          const n = Math.max(1, dbg.ticks);
+          const dist = Object.entries(dbg.visCount)
+            .sort((a, b) => b[1] - a[1]).slice(0, 6)
+            .map(([k, v]) => k + ":" + v).join(" ");
+          const line = `mouth utterance done — ${n} ticks, fps~${(dbg.fpsSum / Math.max(1, dbg.fpsN)).toFixed(0)}, ` +
+            `vol~${(dbg.volSum / n).toFixed(2)} avg~${(dbg.avgSum / n).toFixed(2)} rms~${(dbg.rmsSum / n).toFixed(3)}, ` +
+            `sil-while-sound ${dbg.silWhileSound}/${n} | ${dist}`;
+          voiceDebug('mouth', line);
+          fetch('/api/voice/log', { method: 'POST', body: line }).catch(() => {});
+        }
+        return;
+      }
+      lipsyncEngine.processAudio();
+      const span = nextStartTime - utteranceStartCtx;
+      const speechProgress = span > 0
+        ? Math.min(1, (audioContext.currentTime - utteranceStartCtx) / span)
+        : 0;
+      window.PsycherosAvatar?.setState({
+        viseme: {
+          v: lipsyncEngine.viseme
+            ? lipsyncEngine.viseme.replace("viseme_", "")
+            : "sil",
+          volume: lipsyncEngine.features?.volume ?? 0,
+          at: Date.now(),
+        },
+        speechProgress,
+      });
+      if (dbg) {
+        dbg.ticks++;
+        const v = lipsyncEngine.viseme.replace("viseme_", "");
+        dbg.visCount[v] = (dbg.visCount[v] ?? 0) + 1;
+        lipsyncAnalyser.getByteTimeDomainData(dbg.td);
+        let sum = 0;
+        for (let i = 0; i < dbg.td.length; i++) {
+          const s = (dbg.td[i] - 128) / 128;
+          sum += s * s;
+        }
+        const rms = Math.sqrt(sum / dbg.td.length);
+        const vol = lipsyncEngine.features?.volume ?? 0;
+        const avg = lipsyncEngine.getAveragedFeatures().volume ?? 0;
+        dbg.volSum += vol;
+        dbg.avgSum += avg;
+        dbg.rmsSum += rms;
+        if (rms > 0.01 && v === "sil") dbg.silWhileSound++;
+        const now = performance.now();
+        dbg.fpsSum += 1000 / Math.max(1, now - dbg.fpsLast);
+        dbg.fpsN++;
+        dbg.fpsLast = now;
+        if (dbg.ticks % 30 === 0) {
+          const line = `mouth t${Math.round(dbg.ticks / 60)}s vis=${v} vol=${vol.toFixed(2)} avg=${avg.toFixed(2)} rms=${rms.toFixed(3)} fps~${(dbg.fpsSum / dbg.fpsN).toFixed(0)}`;
+          voiceDebug('mouth', line);
+          // Also stream to the daemon log — capturable without the
+          // settings panel (fire-and-forget, ~2 lines/sec while speaking).
+          fetch('/api/voice/log', { method: 'POST', body: line }).catch(() => {});
+        }
+      }
+      lipsyncFrame = requestAnimationFrame(tick);
+    };
+    lipsyncFrame = requestAnimationFrame(tick);
+  }).catch((err) => {
+    console.debug("[Voice] lipsync unavailable:", err);
+  });
+}
+
+function stopAvatarLipsync() {
+  if (lipsyncFrame) {
+    cancelAnimationFrame(lipsyncFrame);
+    lipsyncFrame = null;
+  }
+  window.PsycherosAvatar?.setState({ viseme: null });
 }
 
 /**
@@ -904,6 +1115,7 @@ function flushSttPhraseBuffer() {
     showVoiceToast('Heard: ' + combined.slice(0, 80));
   }
   if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+    captureAndSendUserFrame();
     voiceWs.send(JSON.stringify({ type: 'transcript', text: combined }));
   }
 }
@@ -929,7 +1141,10 @@ function startBrowserSTT(opts) {
   // and prevents transcripts from ever finalizing. We still only send
   // finalized results (see the isFinal filter in onresult).
   recognition.interimResults = true;
-  if (sttLanguage) recognition.lang = sttLanguage;
+  const browserLang = (currentSttLanguage && currentSttLanguage !== 'auto')
+    ? currentSttLanguage
+    : sttLanguage;
+  if (browserLang) recognition.lang = browserLang;
 
   recognition.onresult = (event) => {
     // Walk through new results since the last turn
@@ -1204,6 +1419,7 @@ function startSilenceDetector() {
           return;
         }
         if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+          captureAndSendUserFrame();
           voiceWs.send(JSON.stringify({ type: 'user_silence' }));
           try { fetch('/api/voice/log', { method: 'POST', body: 'VAD: user_silence sent' }); } catch {}
         }
@@ -1283,9 +1499,12 @@ function togglePTTMode() {
   const holdCircle = document.getElementById('voice-hold-circle');
   if (toggleBtn) toggleBtn.classList.toggle('voice-btn--active', pttEnabled);
   if (holdCircle) holdCircle.style.display = pttEnabled ? 'flex' : 'none';
-  // Notify server of PTT mode change
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ event: 'ptt_mode_changed', pttMode: pttEnabled }));
+  // Notify server of PTT mode change (the server-side audio gate reads
+  // session.pttMode — without this update, mid-call toggles left the
+  // gate in the wrong mode: continuous audio accepted during PTT, or
+  // voice dropped when PTT was toggled off).
+  if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+    voiceWs.send(JSON.stringify({ type: 'ptt_mode_changed', pttMode: pttEnabled }));
   }
   // Blur the button so subsequent key presses (especially the configured
   // PTT keybind like Space) don't fall through to "activate focused
@@ -1324,15 +1543,14 @@ function togglePTTMode() {
 
 async function savePTTSetting() {
   try {
-    const resp = await fetch('/api/voice/settings');
-    const settings = await resp.json();
-    settings.pttEnabled = pttEnabled;
-    settings.pttKeys = pttKeys;
-    await fetch('/api/voice/settings', {
+    // Only the push-to-talk keys travel: a whole-settings post from mid-call
+    // could overwrite anything saved while the call ran.
+    const resp = await fetch('/api/voice/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings),
+      body: JSON.stringify({ pttKeys: pttKeys }),
     });
+    if (!resp.ok) console.warn('[Voice] Failed to persist PTT setting:', resp.status);
   } catch (err) {
     console.warn('[Voice] Failed to persist PTT setting:', err);
   }
@@ -1359,6 +1577,7 @@ function endPTT() {
   if (!pttEnabled) return;
   if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
   if (sttDebug) console.log('[Voice:ptt] endPTT — buffer has ' + sttPhraseBuffer.length + ' phrase(s): "' + sttPhraseBuffer.join(' | ').slice(0, 200) + '"');
+  captureAndSendUserFrame();
   voiceWs.send(JSON.stringify({ type: 'ptt_end' }));
   pttHolding = false;
   const btn = document.getElementById('voice-hold-btn');
@@ -1385,6 +1604,163 @@ function endPTT() {
     }, 500);
   }
   refreshDisplayState();
+}
+
+// =============================================================================
+// Live camera frames (single-frame video)
+// =============================================================================
+
+async function toggleVoiceCamera() {
+  if (cameraActive) {
+    stopVoiceCamera();
+    return;
+  }
+  // The button only renders when the global setting is on — this is a
+  // defense against a stale fragment from before the setting was flipped.
+  if (!cameraFramesEnabled) return;
+  if (!window.isSecureContext) {
+    showVoiceToast('Camera needs a secure origin — https or localhost.');
+    return;
+  }
+  // Claim synchronously BEFORE any async work (the flux-eyes lesson): the
+  // eyes reconciliation poll must not re-grab the camera mid-acquire.
+  cameraActive = true;
+  updateCameraButton();
+  // One camera, one owner — phones allow a single consumer. If Flux's
+  // browser eyes hold the camera, they yield for the call's duration;
+  // their 5s poll won't restart them while the call camera is live.
+  globalThis.PsycherosFluxEyes?.yield?.();
+  try {
+    // audio:false ALWAYS. The mic belongs to the capture path (or, in
+    // browser STT mode, to SpeechRecognition) — a video request that
+    // also grabs the mic breaks browser STT on Chrome Android.
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: cameraFacing },
+      audio: false,
+    });
+  } catch (err) {
+    cameraActive = false;
+    updateCameraButton();
+    if (err && err.name === 'NotAllowedError') {
+      showVoiceToast('Camera permission denied. Allow it in your browser site settings.');
+    } else if (err && err.name === 'NotFoundError') {
+      showVoiceToast('No camera found.');
+    } else {
+      showVoiceToast('Camera error: ' + (err && err.message ? err.message : 'access denied'));
+    }
+    return;
+  }
+  mountSelfView();
+  // Permission granted unlocks device labels — count video inputs to
+  // decide whether the self-view offers front/back switching (a desktop
+  // with one webcam gets no switch affordance).
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    cameraMultiCam = devices.filter((d) => d.kind === 'videoinput').length > 1;
+  } catch {
+    cameraMultiCam = false;
+  }
+  const bubble = document.getElementById('voice-selfview');
+  if (bubble) bubble.title = cameraMultiCam ? 'Tap to switch camera' : '';
+}
+
+function stopVoiceCamera() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach((t) => t.stop());
+    cameraStream = null;
+  }
+  cameraActive = false;
+  const selfview = document.getElementById('voice-selfview');
+  if (selfview) selfview.remove();
+  updateCameraButton();
+}
+
+async function switchVoiceCamera() {
+  cameraFacing = cameraFacing === 'user' ? 'environment' : 'user';
+  if (!cameraActive) return;
+  const oldStream = cameraStream;
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: cameraFacing },
+      audio: false,
+    });
+    if (oldStream) oldStream.getTracks().forEach((t) => t.stop());
+    attachSelfViewStream();
+  } catch (err) {
+    // Switch failed. Keep the old stream if it's still alive; otherwise
+    // this is a full stop (the facing choice stands for the next toggle).
+    if (oldStream && oldStream.getVideoTracks().length > 0) {
+      cameraStream = oldStream;
+      showVoiceToast('Camera switch failed — keeping the current camera.');
+    } else {
+      stopVoiceCamera();
+      showVoiceToast('Camera switch failed.');
+    }
+  }
+}
+
+function mountSelfView() {
+  if (document.getElementById('voice-selfview')) {
+    attachSelfViewStream();
+    return;
+  }
+  const call = document.querySelector('.voice-call');
+  if (!call) return;
+  const bubble = document.createElement('div');
+  bubble.id = 'voice-selfview';
+  bubble.className = 'voice-selfview';
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.muted = true;
+  video.playsInline = true;
+  video.setAttribute('aria-label', 'Camera preview');
+  bubble.appendChild(video);
+  bubble.addEventListener('click', () => {
+    if (cameraMultiCam) switchVoiceCamera();
+  });
+  // First child of the call column — the in-flow bubble sits ABOVE the
+  // status row (docked mode's absolute position overrides placement).
+  call.insertBefore(bubble, call.firstChild);
+  attachSelfViewStream();
+}
+
+function attachSelfViewStream() {
+  const bubble = document.getElementById('voice-selfview');
+  const video = bubble ? bubble.querySelector('video') : null;
+  if (!video) return;
+  if (cameraStream) video.srcObject = cameraStream;
+  // Mirror the front camera like every video-call UI — display only. The
+  // captured frame is never mirrored: the entity sees the true image.
+  bubble.classList.toggle('voice-selfview--mirrored', cameraFacing === 'user');
+}
+
+function updateCameraButton() {
+  const btn = document.getElementById('voice-btn-camera');
+  if (btn) btn.classList.toggle('voice-btn--active', cameraActive);
+}
+
+// Capture the current frame and send it ahead of the turn trigger
+// (user_silence / ptt_end / transcript) — WS ordering carries it to the
+// daemon before the turn processes. Downscaled to 512px long edge:
+// vision-model image tokens scale with pixels, and this rides EVERY
+// utterance — face readability survives 512, token cost drops ~1/3.
+function captureAndSendUserFrame() {
+  if (!cameraActive || !cameraStream) return;
+  const video = document.querySelector('#voice-selfview video');
+  if (!video || video.readyState < 2 || !video.videoWidth) return;
+  const scale = Math.min(1, 512 / Math.max(video.videoWidth, video.videoHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return;
+  if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+    voiceWs.send(JSON.stringify({ type: 'user_frame', data: dataUrl.slice(comma + 1) }));
+  }
 }
 
 // =============================================================================
@@ -1431,14 +1807,30 @@ let nativeRms = 0;
 // be overwritten by a silence frame before VAD sees it.
 let nativePeakRms = 0;
 
+// Playback-queue witness: debug panel + daemon journal, no behavior change.
+// Records the moments that matter for diagnosing burst-cadence TTS delivery
+// (queue running dry, underrun snaps, resumption) against the audio clock.
+let playbackDrySince = 0;
+
+function playbackDebug(message) {
+  if (!voiceChatDebug) return;
+  try {
+    fetch('/api/voice/log', { method: 'POST', body: `playback: ${message}` });
+  } catch {}
+}
+
 function queueAudioFrame(frame) {
   if (isDeafened) return;
+  if (playbackDrySince && !playbackPlaying) {
+    playbackDebug(`RESUME t=${audioContext ? audioContext.currentTime.toFixed(3) : '?'} after ${Date.now() - playbackDrySince}ms dry, frame=${frame instanceof ArrayBuffer ? frame.byteLength : (frame.byteLength || 0)}B`);
+    playbackDrySince = 0;
+  }
   const bytes = frame instanceof ArrayBuffer
     ? new Uint8Array(frame)
     : new Uint8Array(frame.buffer || frame);
   if (!sawFirstTtsFrame) {
     sawFirstTtsFrame = true;
-    voiceDebug('tts', `first frame arrived: ${bytes.byteLength} bytes (expect Int16 PCM 16kHz mono = 32ms per 1024 bytes)`);
+    voiceDebug('tts', `first frame arrived: ${bytes.byteLength} bytes (expect Int16 PCM 24kHz mono ≈ 21ms per 1024 bytes)`);
   }
   ttsFrameCount++;
   // Sample every 50th frame so the log shows progress without spam.
@@ -1483,6 +1875,7 @@ function drainPlaybackBuffer() {
   // the next chunk should pick up gaplessly after the prior one.
   if (nextStartTime < now) {
     nextStartTime = now;
+    playbackDebug(`UNDERRUN snap t=${now.toFixed(3)} scheduled_ahead=false queued=${playbackBuffer.length}`);
   }
 
   // Schedule every available chunk up to the lookahead cap. Each chunk's
@@ -1500,7 +1893,7 @@ function drainPlaybackBuffer() {
     try {
       const float32 = int16ToFloat32(new Int16Array(chunk));
       if (float32.length === 0) continue;
-      buffer = ctx.createBuffer(1, float32.length, SAMPLE_RATE);
+      buffer = ctx.createBuffer(1, float32.length, PLAYBACK_SAMPLE_RATE);
       buffer.getChannelData(0).set(float32);
     } catch (e) {
       console.error('[Voice] Playback decode error:', e);
@@ -1521,6 +1914,8 @@ function drainPlaybackBuffer() {
     nextStartTime += buffer.duration;
     activeSourceCount++;
     playbackPlaying = true;
+    window.PsycherosAvatar?.setState({ speaking: true });
+    startAvatarLipsync();
 
     source.onended = () => {
       activeSourceCount--;
@@ -1529,7 +1924,11 @@ function drainPlaybackBuffer() {
         // the only path that fires the your-turn cue + display refresh —
         // doing it on every buffer-empty would race with mid-utterance
         // underruns.
+        if (!playbackDrySince) playbackDrySince = Date.now();
+        playbackDebug(`QUEUE DRY t=${ctx.currentTime.toFixed(3)} sources=0 queued=0 — chain died (idle) or starved mid-utterance`);
         playbackPlaying = false;
+        window.PsycherosAvatar?.setState({ speaking: false });
+        stopAvatarLipsync();
         nextStartTime = 0;
         if (pendingYourTurnCue) {
           pendingYourTurnCue = false;
@@ -1590,7 +1989,10 @@ function connectVoiceWs(conversationId) {
     if (typeof event.data === 'string') {
       handleVoiceMessage(event.data);
     } else {
-      // Binary audio frame from the daemon — TTS playback
+      // Binary audio frame from the daemon — TTS playback, UNLESS the
+      // active avatar source performs the voice itself (its takes carry
+      // the audio; playing both would double).
+      if (window.PsycherosAvatar?.ownsVoicePlayback?.()) return;
       queueAudioFrame(event.data);
     }
   };
@@ -1615,7 +2017,22 @@ function handleVoiceMessage(data) {
   try {
     const msg = JSON.parse(data);
     voiceDebug('ws-rx', `type=${msg.type}`);
+    // Any real traffic proves the call is truly established — refill
+    // the auto-redial budget (see the 'error' case). The refusal
+    // flow's only message IS an error, so a refused redial never
+    // refills its own budget.
+    if (msg.type !== 'error') voiceRedialAttempts = 0;
     switch (msg.type) {
+      case 'keepalive':
+        // Bidirectional liveness: the server reaps sessions whose client
+        // can't ack (half-open socket after a network transition).
+        // Answer while we can; a frozen tab that thaws inside the window
+        // keeps its call.
+        if (voiceWs?.readyState === WebSocket.OPEN) {
+          voiceWs.send(JSON.stringify({ type: 'pong' }));
+        }
+        break;
+
       case 'pong':
         break;
 
@@ -1636,7 +2053,9 @@ function handleVoiceMessage(data) {
             ? (globalThis.PsycherosSettings?.userName || 'You')
             : (globalThis.PsycherosSettings?.entityName || 'Assistant'),
           msg.role,
-          msg.text,
+          // displayText drops the live-frame marker — the call bubble
+          // never shows the caption text.
+          msg.displayText ?? msg.text,
         );
         break;
 
@@ -1666,11 +2085,55 @@ function handleVoiceMessage(data) {
         removeToolChip(msg.toolCallId);
         break;
 
-      case 'error':
-        showVoiceToast(msg.message);
+      case 'language_changed':
+        currentSttLanguage = msg.language ?? null;
+        // Browser STT: recognition restarts per utterance — the new lang
+        // applies at the next (re)start. Server STT: the server already
+        // switched; the next utterance transcribes in it.
+        if (recognition && currentSttLanguage && currentSttLanguage !== 'auto') {
+          try { recognition.lang = currentSttLanguage; } catch {}
+        }
+        updateConnectionStatus('active', currentSttLanguage && currentSttLanguage !== 'auto'
+          ? 'Listening · ' + currentSttLanguage
+          : 'Listening · auto');
         break;
 
+      case 'error': {
+        // Zombie-window recovery: after a mid-call network death, the
+        // daemon may still hold the conversation lock until its reap
+        // window closes. Auto-redial instead of dead-ending on the toast —
+        // each refusal schedules the next attempt until the lock clears or
+        // the budget runs out. cleanup() deliberately does not touch the
+        // budget: it fires on the refusal's own socket close too, and
+        // resetting there would loop the retries forever.
+        if (
+          typeof msg.message === 'string' &&
+          msg.message.includes('already in a voice session') &&
+          voiceRedialAttempts < 6
+        ) {
+          const conv = activeConversationId;
+          if (conv) {
+            voiceRedialAttempts++;
+            if (voiceRedialAttempts === 1) showVoiceToast('Reconnecting call…');
+            voiceDebug('redial', `attempt ${voiceRedialAttempts}/6 in 5s`);
+            clearTimeout(voiceRedialTimer);
+            voiceRedialTimer = setTimeout(() => {
+              if (activeConversationId) return; // another call started
+              openVoiceChat(conv).catch(() => {});
+            }, 5000);
+            break;
+          }
+        }
+        showVoiceToast(msg.message);
+        break;
+      }
+
       case 'session_ended':
+        voiceRedialAttempts = 0;
+        if (voiceRedialTimer) {
+          clearTimeout(voiceRedialTimer);
+          voiceRedialTimer = null;
+        }
         cleanup();
         break;
     }
@@ -2191,6 +2654,7 @@ function sendVoiceTextInput() {
   const text = input.value.trim();
   if (!text) return;
   if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+  captureAndSendUserFrame();
   voiceWs.send(JSON.stringify({ type: 'transcript', text }));
   input.value = '';
   // Disable the send button immediately with inline styles for guaranteed
@@ -2254,19 +2718,30 @@ function showVoiceToast(message) {
   setTimeout(() => toast.remove(), 3000);
 }
 
-function showVoiceBanner(visible) {
-  let banner = document.getElementById('voice-banner');
-  if (visible && !banner) {
-    banner = document.createElement('div');
-    banner.className = 'voice-banner';
-    banner.id = 'voice-banner';
-    banner.innerHTML = '<span>🎤 Voice call in progress</span>';
-    const chat = document.getElementById('chat');
-    if (chat) chat.prepend(banner);
-  } else if (!visible && banner) {
-    banner.remove();
-  }
-}
+// =============================================================================
+// Drawer bridge — the action drawer's Voice row reads this mid-call.
+// =============================================================================
+
+window.PsycherosVoice = {
+  get active() {
+    return !!voiceWs && voiceWs.readyState === WebSocket.OPEN;
+  },
+  get languages() {
+    return sttLanguagesRegistered;
+  },
+  get current() {
+    return currentSttLanguage;
+  },
+  setLanguage(code) {
+    if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+    voiceWs.send(JSON.stringify({ type: 'set_language', language: code }));
+    // Optimistic local switch for browser STT (server confirms after).
+    currentSttLanguage = code;
+    if (recognition && code && code !== 'auto') {
+      try { recognition.lang = code; } catch {}
+    }
+  },
+};
 
 // =============================================================================
 // Keyboard Shortcuts
@@ -2371,6 +2846,7 @@ globalThis.handleVoiceTextInputKey = handleVoiceTextInputKey;
 globalThis.sendVoiceTextInput = sendVoiceTextInput;
 globalThis.startPTT = startPTT;
 globalThis.endPTT = endPTT;
+globalThis.toggleVoiceCamera = toggleVoiceCamera;
 globalThis.buildVoiceEffectChain = buildVoiceEffectChain;
 globalThis.testVoiceEffect = testVoiceEffect;
 

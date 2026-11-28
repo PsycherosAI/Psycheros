@@ -103,6 +103,17 @@ export interface VolatileState {
     sleepCycles: number;
     passesInCycle: number;
   };
+  /** Self-regulation: the settle (when the last sitting ends; 0 = none),
+   * an active dose's mark, the mantra, and comfort's habituation.
+   * Times are absolute — all of it wears off on its own across a
+   * restart, except the dose, whose hold keeps the startup mood seeding
+   * from undoing it. */
+  regulation?: {
+    settleUntil: number;
+    doseWornOffAt: number;
+    mantra: import("./mantra.ts").HeldMantra | null;
+    comfort: Array<{ key: string; count: number; at: number }>;
+  };
 }
 
 // =============================================================================

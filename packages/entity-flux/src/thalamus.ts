@@ -18,8 +18,8 @@
  * 3. BATCHER — noticing runs on slots, not per-event. The slot timer
  *    is a MAXIMUM wait (the resource knob); an empty slot makes no
  *    model call; importance mass or a reflex flushes early.
- * 4. MODULATION ROUTER — conscious-layer attention (pay_attention,
- *    tune_attention, future tools) lands here and resolves against
+ * 4. MODULATION ROUTER — conscious-layer attention (the mindfulness
+ *    tool's focus and tune) lands here and resolves against
  *    the registry: Sensory-Organ directives for capable Sensory Organs (riding into
  *    the Sensory Organ's own perception model), typed controls for Sensory Organs
  *    with knobs, content-directed scoring as the fallback.
@@ -84,9 +84,9 @@ export interface NoticingBatch {
 
 /** Attention state the gate reads — the same signals everything reads. */
 export interface ThalamusAttention {
-  /** The standing-attention directive (tune_attention's note-to-self). */
+  /** The standing-attention directive (the mindfulness `tune` note-to-self). */
   directive: string | null;
-  /** The TTL-bounded focus override text (pay_attention's target). */
+  /** The TTL-bounded focus override text (the mindfulness `focus` target). */
   focusOverride: string | null;
 }
 
@@ -118,6 +118,9 @@ export type SensoryOrganHealth =
 export interface SensoryOrganHealthReport {
   organId: string;
   health: SensoryOrganHealth;
+  /** False = configured but switched off (chip renders dimmed, no dot).
+   * Absent/true = live organ. */
+  enabled?: boolean;
   /** ms epoch of the last envelope received from this Sensory Organ (null never). */
   lastEnvelopeAt: number | null;
   /** ms epoch of the last probe result, when a probe is configured. */

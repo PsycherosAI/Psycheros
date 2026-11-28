@@ -4,6 +4,20 @@ All notable changes to entity-flux are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Mindfulness omni-tool and a last-resort emergency tool for organ runs.
+- Organ membership is now separate from runtime-off.
+
+### Fixed
+
+- motion-vision capture is cross-platform (audio capture follows the platform)
+  and settings corruption is contained.
+- Flux stop-safety and promotion hardening: a child-kill error mid-teardown can
+  no longer leak organ timers into ghost probing.
+
 ## [0.1.1] - 2026-10-25
 
 > A global internet security issue (CVE-2026-111943, compromised eMudhra CAs)

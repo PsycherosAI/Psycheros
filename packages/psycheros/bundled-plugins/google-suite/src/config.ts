@@ -75,7 +75,7 @@ export function defaultConfig(): GoogleSuiteConfig {
     // overrides to whatever fits: "Sarah's calendar", "Our family schedule",
     // "Band practice times", "{userName}'s calendar" (template still
     // supported), etc.
-    calendarLabel: "Today's schedule",
+    calendarLabel: "Schedule",
     pendingTasksCap: 5,
     calendarLookaheadDays: 1,
     grantedScopes: [],

@@ -216,7 +216,7 @@ deno run -A scripts/index-messages.ts
 ### Graph RAG
 
 Knowledge graph context when MCP is enabled. The entity can both read from and
-write to its knowledge graph during conversation. The graph is a relational
+write to their knowledge graph during conversation. The graph is a relational
 index of durable state (relationships, preferences, attributes) — not narrative
 memory.
 

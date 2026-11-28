@@ -111,6 +111,44 @@ body.glass-enabled .header {
   color: var(--c-accent);
 }
 
+/* A question or a write approval is waiting on the user — the workspace is
+   blocked on them, not working. */
+.state-needs-input {
+  color: var(--c-warning);
+}
+
+/* OpenCode went quiet without waiting on the user — the step may be hung.
+   A slow pulse, like the stalled ring the old FAB had. */
+.state-stalled {
+  color: var(--c-warning);
+  animation: state-stalled-pulse 3s ease-in-out infinite;
+}
+
+@keyframes state-stalled-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .state-stalled {
+    animation: none;
+  }
+}
+
+/* A background session just finished — on the bar for a few seconds. */
+.state-finished {
+  color: var(--c-success);
+}
+
+.state-failed {
+  color: var(--c-error);
+}
+
 .state-sep {
   color: var(--c-border);
 }
@@ -158,6 +196,44 @@ body.glass-enabled .header {
   background: var(--c-bg-hover, var(--c-bg-raised));
   color: var(--c-accent);
   outline: none;
+}
+
+/* Submenu options (model picker, voice language picker): centered like
+   the main rows but smaller and quieter — a distinct tier without
+   breaking the drawer's centered rhythm. */
+.action-submenu {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0 6px;
+}
+
+.action-row--option {
+  min-height: 44px;
+  font-size: var(--font-size-md);
+  color: var(--c-fg-muted);
+}
+
+.action-row--option:hover,
+.action-row--option:focus-visible {
+  color: var(--c-accent);
+}
+
+/* The tapped option while its switch is in flight (server swaps clients
+   + restarts entity-core — seconds, not instant). */
+.action-row--busy {
+  color: var(--c-fg-subtle);
+  cursor: wait;
+}
+
+/* Workspace row while a question or approval waits on the user, or a session
+   has gone quiet. */
+.action-row--needs-input,
+.action-row--needs-input:hover,
+.action-row--needs-input:focus-visible,
+.action-row--stalled,
+.action-row--stalled:hover,
+.action-row--stalled:focus-visible {
+  color: var(--c-warning);
 }
 
 /* Held-skill viewer: tapping the skill chip shows the skill. */
@@ -271,7 +347,10 @@ body.glass-enabled .input-area {
 /* Main content area */
 .main {
   display: grid;
-  grid-template-columns: 1fr;
+  /* minmax(0, …): the column may shrink to the screen. A bare 1fr is never
+     narrower than the page's widest content, so one long dropdown or tab row
+     pushed every field of a settings page past a phone's edge, cut off. */
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   position: relative;
 }
@@ -311,12 +390,23 @@ body.glass-enabled .input-area {
   display: block;
 }
 
+/* Chat wrapper — anchors the avatar underlay (an app-shell element that
+   must survive #chat fragment swaps) and holds the chat view. The pane
+   is absolutely positioned inside it; the chat fills it regardless. */
+.chat-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 /* Chat container */
 .chat {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   min-height: 0;
+  flex: 1;
 }
 
 /* Messages area */

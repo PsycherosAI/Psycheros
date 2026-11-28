@@ -14,10 +14,10 @@ import {
   type ChatImageUrlPart,
   createClientFromProfile,
   createDefaultClient,
-  createWorkerClient,
   type DiscordGatewayConfig,
   type DiscordSettings,
   type EntityCoreLLMSettings,
+  getActiveCaptioning,
   getActiveProfile,
   getDefaultBLESettings,
   getDefaultButtplugSettings,
@@ -56,6 +56,7 @@ import {
 } from "../llm/mod.ts";
 import { supportsVision } from "../llm/model-capabilities.ts";
 import { resetMoodClassifierCache } from "../flux/mood-classifier.ts";
+import { standardFluxBlock } from "../flux/mode-note.ts";
 import {
   moodModelBytes,
   moodModelDownloadState,
@@ -72,6 +73,7 @@ import {
   ToolRegistry,
   type ToolsSettings,
 } from "../tools/mod.ts";
+import { RESET_WORDS } from "../tools/avatar.ts";
 import {
   DEFAULT_RAG_CONFIG,
   getConversationRAG,
@@ -84,12 +86,37 @@ import {
 import { DEFAULT_CUTOFF_HOUR } from "../memory/date-utils.ts";
 import { Scheduler } from "../scheduler/mod.ts";
 import type { HandlerResult } from "../scheduler/mod.ts";
-import { getDisplayTimezone, localTimeToUtcCron } from "../pulse/timezone.ts";
+import { getDisplayTimezone } from "../pulse/timezone.ts";
 
 import type { MCPClient } from "../mcp-client/mod.ts";
+import {
+  getMcpServerManager,
+  loadMcpServersSettings,
+  syncMcpTools,
+} from "../mcp-servers/mod.ts";
+import {
+  ensureImageDirs,
+  libraryLocation,
+  loadImageLibrarySettings,
+  purgeAgedUploads,
+  runImageLibraryMigration,
+  saveImageLibrarySettings,
+} from "../image-library/mod.ts";
+import {
+  getMcpServersViewModel,
+  handleGetMcpServers,
+  handleSaveMcpServers,
+  handleTestMcpServer,
+} from "./routes.ts";
+import {
+  getRemoteAccessState,
+  loadRemoteAccessSettings,
+  setRemoteAccessEnabled,
+} from "./remote-access.ts";
 import type { ConversationRAG } from "../rag/conversation.ts";
 import { LorebookManager } from "../lorebook/mod.ts";
 import { VaultManager } from "../vault/mod.ts";
+import { loadVaultSettings } from "../vault/settings.ts";
 import { PulseEngine } from "../pulse/mod.ts";
 import { setPulseEngine } from "../tools/pulse-tools.ts";
 import { DeviceStatusCache } from "./device-cache.ts";
@@ -127,6 +154,8 @@ import {
 import type { PluginStatus } from "../../../plugin-api/src/mod.ts";
 import {
   callTTS,
+  handleActivateCaptioner,
+  handleAudioSettingsFragment,
   handleBatchDeleteConversations,
   handleButtplugStatus,
   handleChat,
@@ -159,6 +188,8 @@ import {
   handleCustomToolsListFragment,
   handleDeleteAnchorImage,
   handleDeleteBackground,
+  handleDeleteCaptioner,
+  handleDeleteChatFont,
   handleDeleteConversation,
   handleDeleteCustomFile,
   handleDeleteCustomTool,
@@ -166,14 +197,20 @@ import {
   handleDeleteGraphEdge,
   handleDeleteGraphNode,
   handleDeleteImageGenSlot,
+  handleDeleteListening,
   handleDeleteLorebook,
   handleDeleteLorebookEntry,
   handleDeleteMessage,
   handleDeleteSignificantMemory,
   handleDeleteSkillAPI,
   handleDeleteVault,
+  handleDeleteVoice,
   handleDeviceBridge,
   handleDeviceCommand,
+  handleDuplicateCaptioner,
+  handleDuplicateImageGenSlot,
+  handleDuplicateLLMProfile,
+  handleDuplicateVoiceProfile,
   handleEmbeddingDownloadStatusSSE,
   handleEmbeddingsTabFragment,
   handleEmbedMemories,
@@ -208,15 +245,18 @@ import {
   handleGetHeldSkillsAPI,
   handleGetHomeSettings,
   handleGetImageGenSettings,
+  handleGetImageLibrarySettings,
   handleGetLLMSettings,
   handleGetLorebook,
   handleGetLovenseSettings,
   handleGetMessages,
+  handleGetNotificationSettings,
   handleGetSASettings,
   handleGetSkillAPI,
   handleGetSnapshot,
   handleGetToolsSettings,
   handleGetVault,
+  handleGetVaultSettings,
   handleGetVoiceSettings,
   handleGetVoiceStatus,
   handleGetWebSearchSettings,
@@ -227,6 +267,7 @@ import {
   handleListAnchorImages,
   handleListBackgrounds,
   handleListConversations,
+  handleListeningEditFragment,
   handleListLorebookEntries,
   handleListLorebooks,
   handleListSnapshots,
@@ -244,11 +285,15 @@ import {
   handleMemoriesSearchFragment,
   handleMemoryConsolidate,
   handleMessagesPaginated,
+  handleNotificationTest,
   handleProbeDimension,
+  handlePurgeUploadFulls,
   handlePushSubscribe,
   handlePushUnsubscribe,
   handlePushVapidKey,
+  handleReadAloud,
   handleReembedStatusSSE,
+  handleRerollMemory,
   handleResetLorebookState,
   handleRestoreMessage,
   handleRestoreSnapshot,
@@ -256,6 +301,7 @@ import {
   handleSaveAppearanceSettings,
   handleSaveBLESettings,
   handleSaveButtplugSettings,
+  handleSaveCaptioner,
   handleSaveDiscordSettings,
   handleSaveEmbeddingSettings,
   handleSaveEntityCoreEmbeddingSettings,
@@ -264,23 +310,30 @@ import {
   handleSaveHomeSettings,
   handleSaveImageGenSettings,
   handleSaveImageGenSlot,
+  handleSaveImageLibrarySettings,
+  handleSaveListening,
   handleSaveLLMProfile,
   handleSaveLLMSettings,
   handleSaveLovenseSettings,
   handleSaveMemory,
   handleSaveMemoryInstructions,
+  handleSaveNotificationSettings,
   handleSavePromptLabel,
   handleSaveSASettings,
   handleSaveSettingsFile,
   handleSaveSkillAPI,
   handleSaveToolsSettings,
+  handleSaveVaultSettings,
+  handleSaveVoice,
   handleSaveVoiceSettings,
   handleSaveWebSearchSettings,
   handleSearchVault,
   handleServeBackground,
+  handleServeChatFont,
   handleServeImageFile,
   handleServiceWorker,
   handleSetActiveProfile,
+  handleSetCaptioningEnabled,
   handleSettingsFileEditorFragment,
   handleSettingsFileListFragment,
   handleSettingsFragment,
@@ -292,9 +345,13 @@ import {
   handleStartEmbeddingDownload,
   handleStaticFile,
   handleTestButtplugConnection,
+  handleTestCaptioningConnection,
+  handleTestImageGenConnection,
+  handleTestListening,
   handleTestLLMConnection,
   handleTestLovenseConnection,
   handleTestTTSConnection,
+  handleToggleTool,
   handleToolsSettingsFragment,
   handleUpdateAnchorImage,
   handleUpdateEventRule,
@@ -308,19 +365,22 @@ import {
   handleUploadAnchorImage,
   handleUploadBackground,
   handleUploadChatAttachment,
+  handleUploadChatFont,
   handleUploadCustomTool,
   handleUploadIdentityFile,
   handleUploadVault,
   handleVaultDetailFragment,
   handleVaultFragment,
+  handleVaultListFragment,
+  handleVerifyImageLibrary,
   handleVisionAnchorsFragment,
+  handleVisionCaptionerFragment,
   handleVisionGalleryFragment,
   handleVisionGeneratorsFragment,
   handleVisionImageGenSlotFragment,
   handleVisionSettingsFragment,
   handleVoiceCallFragment,
-  handleVoiceProfileEditFragment,
-  handleVoiceSettingsHubFragment,
+  handleVoiceEditFragment,
   handleVoiceWebSocket,
   handleWearableData,
   handleWearableStream,
@@ -341,6 +401,7 @@ import {
   handlePulseLogFragment,
   handlePulseNewFragment,
   handleStopPulse,
+  handleTogglePulse,
   handleTriggerPulse,
   handleUpdatePulse,
   handleWebhookTrigger,
@@ -349,9 +410,8 @@ import { getBroadcaster } from "./broadcaster.ts";
 import { getDeviceBridge } from "./device-bridge.ts";
 import { handleWhatsNew, startWhatsNewRefresh } from "./whats-new.ts";
 import { getWearableConnectionManager } from "../wearable/mod.ts";
-import { VoiceSessionManager } from "../voice/mod.ts";
+import { setTtsDebugEnabled, VoiceSessionManager } from "../voice/mod.ts";
 import {
-  distillSummary,
   getApprovalQueue,
   getQueryQueue,
   getWorkspaceSupervisor,
@@ -359,16 +419,24 @@ import {
   readProjectsPath,
   readSandboxRetentionDays,
   readWorkspaceEntityName,
+  resultForEntity,
   runSandboxRetention,
   setWorkspaceSupervisor,
+  storedOutputNote,
   WorkspaceSupervisor,
 } from "../workspace/mod.ts";
-import { handleWorkspaceMcpRequest } from "../workspace/mod.ts";
+import {
+  handleWorkspaceMcpRequest,
+  memoryReaderFromMcp,
+} from "../workspace/mod.ts";
 import { initBackupService } from "../backup/mod.ts";
 import {
+  clipVoice,
   getDefaultVoiceSettings,
   loadVoiceSettings,
   saveVoiceSettings,
+  ttsConfigured,
+  ttsOnly,
   type VoiceSettings,
 } from "../llm/voice-settings.ts";
 import { EventRulesEngine } from "../wearable/event-rules-engine.ts";
@@ -378,6 +446,60 @@ import {
   loadFluxSettings,
   saveFluxSettings,
 } from "../../../entity-flux/src/mod.ts";
+import {
+  type AvatarSettings,
+  type AvatarSettingsGlobals,
+  type AvatarSource,
+  buildAvatarStanza,
+  catalogueByUmbrella,
+  deleteLookWithPromotion,
+  findLookAnchor,
+  getAvatarSettings,
+  getAvatarSettingsGlobals,
+  getConversationMood,
+  getConversationSpecial,
+  getLook,
+  getWornLookKey,
+  initAvatarMood,
+  initAvatarSettingsStore,
+  invalidateLookCache,
+  isExactEmotionTerm,
+  listMotionPool,
+  loadAvatarSettings,
+  lookAnimationsDir,
+  lookDir,
+  matchEmotionTerm,
+  mutateAvatarSettings,
+  normalizeAvatarSettings,
+  scanLooks,
+  setDefaultLook,
+  sharedAnimationsDir,
+  umbrellaFor,
+  writeLookManifest,
+} from "../avatar/mod.ts";
+import {
+  allLightIds,
+  baseImageName,
+  buildSceneStanza,
+  DEFAULT_CHAT_GLASS_BLUR,
+  DEFAULT_CHAT_GLASS_TINT,
+  deleteSceneWithFallback,
+  exportScenePack,
+  getScene,
+  getScenes,
+  getStageGlobals,
+  getStageState,
+  importScenePack,
+  initStageStore,
+  loadStageSettings,
+  readSceneManifest,
+  scanScenes,
+  sceneDir,
+  sceneKeyFor,
+  setStageDials,
+  variationImageName,
+  writeSceneManifest,
+} from "../stage/mod.ts";
 import {
   createFluxManager,
   getFluxSession,
@@ -401,6 +523,7 @@ import {
   handleAdminDiagnosticsAPI,
   handleAdminDiagnosticsFragment,
   handleAdminEntityDataExport,
+  handleAdminEntityDataExportSizes,
   handleAdminEntityDataFragment,
   handleAdminEntityDataImport,
   handleAdminEntityDataRestoreConversations,
@@ -413,6 +536,16 @@ import {
   handleAdminLogsAPI,
   handleAdminLogsFragment,
 } from "./admin-routes.ts";
+import { parseParts } from "./entity-export.ts";
+import {
+  handleAudioStatus,
+  handlePurgeAudio,
+  handleRetryUnderstanding,
+  handleSaveAudioSettings,
+  handleServeAudio,
+  handleUploadAudio,
+} from "./audio-routes.ts";
+import { loadAudioSettings, purgeAgedAudio } from "../audio/mod.ts";
 import { setServerStartTime } from "./diagnostics.ts";
 import {
   handleInspectPluginGit,
@@ -558,6 +691,65 @@ function fluxDisabled(): Response {
   return new Response("Flux is disabled", { status: 403 });
 }
 
+/** 400 JSON error for stage upload routes. */
+function jsonError(message: string): Response {
+  return new Response(JSON.stringify({ error: message }), {
+    status: 400,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** Read a single `file` multipart image upload (jpg/png/webp, ≤8 MB —
+ * the avatar image-upload limits). */
+async function readImageUpload(
+  request: Request,
+): Promise<{ bytes: Uint8Array; ext: string } | { error: string }> {
+  let file: File | null = null;
+  try {
+    file = (await request.formData()).get("file") as File | null;
+  } catch {
+    return { error: "Invalid upload" };
+  }
+  if (!file) return { error: "No file provided" };
+  const ext = (file.name.split(".").pop() ?? "").toLowerCase();
+  if (!["jpg", "jpeg", "png", "webp"].includes(ext)) {
+    return { error: "Unsupported image type (use jpg, png, or webp)" };
+  }
+  if (file.size > 8 * 1024 * 1024) return { error: "Image exceeds 8 MB" };
+  return { bytes: new Uint8Array(await file.arrayBuffer()), ext };
+}
+
+async function readPackUpload(
+  request: Request,
+): Promise<{ bytes: Uint8Array } | { error: string }> {
+  let file: File | null = null;
+  try {
+    file = (await request.formData()).get("file") as File | null;
+  } catch {
+    return { error: "Invalid upload" };
+  }
+  if (!file) return { error: "No file provided" };
+  const ext = (file.name.split(".").pop() ?? "").toLowerCase();
+  if (ext !== "zip") return { error: "Scene packs are zip files." };
+  if (file.size > 64 * 1024 * 1024) return { error: "Pack exceeds 64 MB" };
+  return { bytes: new Uint8Array(await file.arrayBuffer()) };
+}
+
+/** Motion-clip filename gate (.bvh / .vrma only): the basename, inner
+ * characters sanitized. Filenames are semantic — the idle rule, emotion
+ * terms, numbered takes — so originals survive; only dangerous
+ * characters are folded. Null = rejected. */
+function sanitizeMotionFilename(raw: string): string | null {
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  const clean = base.replace(/[^A-Za-z0-9._-]+/g, "-").replace(
+    /^-+|-+$/g,
+    "",
+  );
+  if (!clean || clean.includes("..")) return null;
+  if (!/\.(bvh|vrma)$/i.test(clean)) return null;
+  return clean;
+}
+
 function chunkParamsEqual(
   a: {
     thresholdChars: number;
@@ -645,6 +837,11 @@ export class Server {
   private discordResponseHandler: ResponseHandler | null = null;
   private voiceSettings: VoiceSettings;
   private fluxSettings: FluxSettings;
+  /** The avatar settings STORE owns the state (routes + the avatar
+   * omnitool both mutate it); this getter is the read path. */
+  private get avatarSettings(): AvatarSettings {
+    return getAvatarSettings();
+  }
   private fluxManager: FluxManager | null = null;
   /** Browser-eyes connection: the LAST-connected app's
    *  camera WebSocket — freshest intent is the single active source. */
@@ -779,9 +976,62 @@ export class Server {
       config.projectRoot,
       config.dataRoot,
     );
+    // Obsidian integration mode (docs/design/vault-obsidian.md) — off by
+    // default; the vault behaves exactly as before when disabled.
+    this.vaultManager.migrateFlattenGlobal().catch(() => {});
+    // Remote access self-heal: `tailscale serve` config can be wiped by a
+    // reboot quirk, a Tailscale update, or node re-auth (users were re-
+    // typing the command every boot). If the toggle says on but serve
+    // isn't running, re-enable it silently.
+    (async () => {
+      try {
+        const { enabled } = await loadRemoteAccessSettings(config.dataRoot);
+        if (!enabled) return;
+        const port = config.port ?? 3000;
+        const state = await getRemoteAccessState(port);
+        if (!state.serving) {
+          await setRemoteAccessEnabled(config.dataRoot, port, true);
+          console.log("[RemoteAccess] serve was down at boot — re-enabled");
+        }
+      } catch { /* best-effort */ }
+    })();
+    loadVaultSettings(config.dataRoot).then((vaultSettings) => {
+      this.vaultManager?.setObsidianMode(vaultSettings.obsidianEnabled);
+      // Upgrade path: an install that turned the mode on before
+      // normalization existed still gets its one-time pass.
+      if (vaultSettings.obsidianEnabled) {
+        this.vaultManager?.normalizeForObsidian().catch(() => {});
+      }
+    }).catch(() => {});
 
     // Create abort controller for graceful shutdown
     this.abortController = new AbortController();
+
+    // Chat search self-heal: a message with no embedding is invisible to
+    // chat-memory search. An import clears the table, and an install from
+    // before some of its messages were indexed has gaps; the pass that
+    // indexes what the chat loop would have indexed runs in the background
+    // once the boot is out of the way. A fully indexed install pays one query.
+    setTimeout(() => {
+      const signal = this.abortController?.signal;
+      if (signal?.aborted || this.reEmbedOrchestrator?.isRunning()) return;
+      this.chatRAG?.indexMissing({
+        signal,
+        onProgress: (indexed) => {
+          if (indexed > 0 && indexed % 500 === 0) {
+            console.log(
+              `[ChatRAG] Search self-heal: ${indexed} messages indexed`,
+            );
+          }
+        },
+      }).then((result) => {
+        if (result.indexed + result.failed > 0) {
+          console.log(
+            `[ChatRAG] Search self-heal: ${result.indexed} messages indexed, ${result.failed} failed`,
+          );
+        }
+      }).catch(() => {});
+    }, 20_000);
 
     // Initialize device status cache for SA system
     // Uses getters so settings changes from init()/UI updates are picked up on next refresh
@@ -789,6 +1039,7 @@ export class Server {
       homeSettings: () => this.homeSettings,
       lovenseSettings: () => this.lovenseSettings,
       buttplugSettings: () => this.buttplugSettings,
+      bleSettings: () => this.bleSettings,
     });
   }
 
@@ -885,10 +1136,83 @@ export class Server {
         }
       },
     });
+    // Image library: one-time migration to the decoupled layout, then
+    // ensure the library + light-side thumb dirs exist. Partial-failure
+    // safe — the migrated flag only sets on a clean pass and retries
+    // otherwise.
+    const imageLibSettings = await loadImageLibrarySettings(
+      this.config.dataRoot,
+    );
+    const library = libraryLocation(this.config.dataRoot, imageLibSettings);
+    if (library.reason !== "kept") {
+      console.log(
+        `[ImageLibrary] ${
+          library.reason === "configured-not-kept"
+            ? "configured path"
+            : "default location"
+        } is not kept here; the library is at ${library.root}`,
+      );
+    }
+    if (!imageLibSettings.migrated) {
+      await runImageLibraryMigration(this.config.dataRoot, imageLibSettings);
+      await saveImageLibrarySettings(this.config.dataRoot, imageLibSettings);
+    } else {
+      await ensureImageDirs(this.config.dataRoot, imageLibSettings);
+    }
+
     this.toolSettings = await loadToolsSettings(this.config.dataRoot);
     this.customTools = await loadCustomTools(this.config.dataRoot);
+    // External MCP servers: connect the configured set and keep the live
+    // registry's MCP tools in sync with connection/opt-in state. Failures
+    // are per-server (status surfaces in Plugins settings) — never fatal.
+    const mcpManager = getMcpServerManager();
+    mcpManager.onToolsChanged = () => syncMcpTools(this.tools);
+    await mcpManager.applySettings(
+      await loadMcpServersSettings(this.config.dataRoot),
+    );
     this.voiceSettings = await loadVoiceSettings(this.config.dataRoot);
+    // Boot path: the TTS debug gate must reflect the loaded settings —
+    // updateVoiceSettings (the other setter call site) only runs on saves.
+    setTtsDebugEnabled(this.voiceSettings.voiceChatDebug === true);
     this.fluxSettings = await loadFluxSettings(this.config.dataRoot);
+    await initAvatarSettingsStore(
+      this.config.dataRoot,
+      await loadAvatarSettings(this.config.dataRoot),
+      // Conversation → look mappings live in the DB (cleaned up with the
+      // conversation); the store mirrors them for sync composition.
+      {
+        list: () => this.db.listConversationLooks(),
+        set: (conversationId, lookKey) =>
+          this.db.setConversationLook(conversationId, lookKey),
+        clear: (conversationId) =>
+          this.db.deleteConversationLook(conversationId),
+        purgeLook: (lookKey) => this.db.purgeConversationLooksForLook(lookKey),
+      },
+    );
+    await initStageStore(
+      this.config.dataRoot,
+      await loadStageSettings(this.config.dataRoot),
+      // Conversation → scene staging lives in the DB (cleaned up with the
+      // conversation); the store mirrors it for sync composition.
+      {
+        list: () => this.db.listConversationScenes(),
+        set: (conversationId, sceneKey, variation, lightingOverride) =>
+          this.db.setConversationScene(
+            conversationId,
+            sceneKey,
+            variation,
+            lightingOverride,
+          ),
+        clear: (conversationId) =>
+          this.db.deleteConversationScene(conversationId),
+        purgeScene: (sceneKey) =>
+          this.db.purgeConversationScenesForScene(sceneKey),
+      },
+    );
+    initAvatarMood({
+      dataRoot: this.config.dataRoot,
+      variant: () => this.fluxSettings.moodClassifierVariant ?? "int8",
+    });
     // The flux manager is constructed + started in start() via
     // startFlux(), so it can be started/stopped at runtime without a
     // full server bounce (POST /api/flux/start|stop|restart).
@@ -913,6 +1237,19 @@ export class Server {
         entityName: await this.readEntityName(),
         contextBlock: await this.readWorkspaceContextBlock(),
         getWorkspaceLlmProfile: async () => this.readWorkspaceLlmProfile(),
+        // The workspace's worker model (result summaries, write reflection) is
+        // the active profile's worker, as it is for titles and memories — not
+        // the env-keyed client, which only exists where the ZAI_* variables
+        // are exported.
+        createWorker: () => {
+          const profile = this.getActiveLLMProfile();
+          return profile
+            ? createClientFromProfile(profile, {
+              useWorker: true,
+              thinkingEnabled: false,
+            })
+            : null;
+        },
         onAsyncComplete: (sessionId, conversationId, run) => {
           this.handleWorkspaceAsyncComplete(sessionId, conversationId, run);
         },
@@ -925,6 +1262,11 @@ export class Server {
         // (sessionId travels inside options.sessionId — set by engaged-runner)
       });
       setWorkspaceSupervisor(supervisor);
+
+      // Ask the OpenCode version once at start so the workspace status can
+      // show it from the first page load. From here it is asked again only
+      // when the workspace tool is used, or when the binary appears or moves.
+      supervisor.detectCapabilities().catch(() => {});
 
       // Establish the shared OpenCode runtime (one node_modules, symlinked
       // into every sandbox) — promotes from an existing sandbox and sweeps
@@ -948,9 +1290,8 @@ export class Server {
       // UI don't wait forever.
       // NOTE: `suspended` sessions are intentionally NOT cleaned up — they
       // represent workspaces blocked on an ask_origin_conversation answer,
-      // waiting for the user to respond. The user can resume them after a
-      // restart via the FAB `!` badge recovery path. Once the suspend model
-      // is fully wired, the runner will be able to pick the session back up.
+      // waiting for the user to respond. The user can answer from the
+      // workspace list after a restart.
       const stuck = this.db.listWorkspaceSessions({
         status: ["pending", "running", "paused"],
       });
@@ -967,7 +1308,7 @@ export class Server {
       // Recover any pending ask_origin_conversation queries from disk. The
       // queue persists pending queries to `<dataRoot>/.psycheros/workspace-pending-queries.json`
       // so they survive restarts. Re-enqueue + re-broadcast so the UI picks
-      // them up (FAB badge, toast recovery) without the user losing the
+      // them up (sub-bar, toast recovery) without the user losing the
       // question.
       getQueryQueue().initPersistence(this.config.dataRoot);
       getQueryQueue().recoverFromDisk();
@@ -1096,6 +1437,10 @@ export class Server {
       enabled: capabilities.opencodeInstalled,
       capabilities,
       activeSessionCount: activeSessions.length,
+      // What is waiting on the user. A session blocked on a question or a
+      // write approval still counts as active — these say it is not working.
+      pendingQuestions: getQueryQueue().listPending().length,
+      pendingApprovals: getApprovalQueue().listPending().length,
       activeSessions: activeSessions.map((s) => ({
         id: s.id,
         conversationId: s.conversationId,
@@ -1277,7 +1622,7 @@ export class Server {
    * 5 min. Signal the blocked ask_origin_conversation / ask_user tool call
    * to unblock (OpenCode / entity gets "[timed out]" and ends its turn),
    * then mark the session suspended. The query stays pending so the user
-   * can still answer via the FAB `!` recovery path.
+   * can still answer from the workspace list.
    *
    * Per plan §14: this is the suspend trigger. While
    * the toast is up the workspace stays RUNNING with the process alive
@@ -1326,9 +1671,10 @@ export class Server {
   }
 
   /**
-   * User-initiated session cancel — kills the OpenCode subprocess (SIGTERM)
-   * and marks the session cancelled. This is the killswitch the user can
-   * trigger from the >_ FAB dropdown when a session is stuck or unwanted.
+   * User-initiated session cancel — the killswitch for a session that is
+   * stuck or unwanted, from the workspace list's Cancel button. Kills the
+   * OpenCode subprocess (SIGTERM) and marks the session cancelled; the run's
+   * own outcome is then recorded through finishRun, which keeps it cancelled.
    */
   private handleWorkspaceCancel(sessionId: string): Response {
     const supervisor = getWorkspaceSupervisor();
@@ -1868,12 +2214,13 @@ export class Server {
     run: OpenCodeRunResult | null,
   ): Promise<void> {
     const ok = run?.ok ?? false;
+    const cancelled = run?.cancelled === true;
 
     // Broadcast UI event — workspace.js renders the summary block in the
     // terminal view. Carries OpenCode's own final message, untruncated.
     getBroadcaster().broadcastEvent(
       "workspace_async_complete",
-      { sessionId, conversationId, ok, summary: run?.finalText },
+      { sessionId, conversationId, ok, cancelled, summary: run?.finalText },
       null, // global — surfaces wherever the user is
     );
 
@@ -1888,25 +2235,32 @@ export class Server {
     try {
       const session = this.db.getWorkspaceSession(sessionId);
       const goal = session?.briefing.goal ?? "(unknown goal)";
-      const statusLine = ok ? "completed successfully" : "failed";
-      // Distill via the worker LLM — the same path sync mode uses — and
-      // deliver the summary whole. Paragraph-truncating the raw
-      // finalText at 2000 chars cuts on-target summaries mid-thought.
-      // Without a worker LLM, distillSummary falls back to OpenCode's final
-      // message, also whole. The raw text stays in
-      // workspace_sessions.summary_text for reference.
-      let summaryText = "(no summary available)";
-      if (run) {
-        let worker: LLMClient | null = null;
-        try {
-          worker = createWorkerClient();
-        } catch {
-          // Worker LLM unavailable — distillSummary falls back to finalText
-        }
-        summaryText = await distillSummary(run, worker);
-      }
-      const promptText =
-        `Workspace session for "${goal}" ${statusLine}.\n\nSummary:\n${summaryText}`;
+      // A cancelled session is reported as that — the entity stopped it, or
+      // the user did — never as a failure it would be right to retry.
+      const statusLine = cancelled
+        ? "was cancelled before it finished"
+        : ok
+        ? "completed successfully"
+        : "failed";
+      // The key information, never the output whole — the entity's context is
+      // for its conversation with its user, not for a workspace's technical
+      // output. `resultForEntity` is the one definition of what a result says,
+      // shared with the tool results; the full output is a page away.
+      const worker = getWorkspaceSupervisor()?.worker() ?? null;
+      const summaryText = cancelled
+        ? (run?.finalText
+          ? `It had produced ${run.finalText.length} characters before the cancel — ${
+            storedOutputNote(sessionId)
+          }`
+          : "(no output before the cancel)")
+        : run
+        ? await resultForEntity(run, sessionId, worker)
+        : "(no summary available)";
+      // The goal as the entity wrote it can run to kilobytes; the Pulse
+      // quotes its beginning.
+      const promptText = `Workspace session for "${goal.slice(0, 200)}${
+        goal.length > 200 ? "…" : ""
+      }" ${statusLine}.\n\n${summaryText}`;
 
       const pulse = this.db.createPulse({
         name: `Workspace: ${goal.slice(0, 50)}`,
@@ -1968,13 +2322,17 @@ export class Server {
         discordSettings: this.discordSettings,
         homeSettings: this.homeSettings,
         imageGenSettings: this.imageGenSettings,
+        voiceSettings: this.voiceSettings,
         lovenseSettings: this.lovenseSettings,
         buttplugSettings: this.buttplugSettings,
         bleSettings: this.bleSettings,
         deviceStatusCache: this.deviceCache,
-        // Classic chat carries the Flux status line too:
-        // live getter — the same one the Pulse engine reads.
-        fluxModeNote: () => this.fluxModeNote(),
+        buildAvatarStanza: (conversationId) =>
+          buildAvatarStanza(conversationId),
+        buildSceneStanza: (conversationId) => buildSceneStanza(conversationId),
+        // Classic chat carries the Flux block too: live getter, asked
+        // for this turn's conversation — the same one the Pulse engine reads.
+        fluxModeNote: () => this.fluxModeNote(conversationId),
         contextLength: activeProfile?.contextLength,
         contextStyle: activeProfile?.contextStyle,
         maxTokens: activeProfile?.maxTokens,
@@ -2091,6 +2449,9 @@ export class Server {
                 : ""),
             // Voice attribution isn't relevant here — this is workspace, not voice.
             voiceMode: false,
+            // OpenCode's response is the entity's own faculty talking, not
+            // the user — lorebook triggers must not fire on it.
+            skipTriggerScan: true,
           },
         )
       ) {
@@ -2151,6 +2512,11 @@ export class Server {
         db: supervisor.config_.db,
         projectRoot: supervisor.config_.projectRoot,
         dataRoot: supervisor.config_.dataRoot,
+        // Memories are read-only in the workspace, through entity-core.
+        memory: this.mcpClient
+          ? memoryReaderFromMcp(this.mcpClient)
+          : undefined,
+        createWorker: () => supervisor.worker(),
       },
       conversationId,
       req,
@@ -2218,6 +2584,49 @@ export class Server {
    */
   getActiveLLMProfile(): LLMConnectionProfile | null {
     return getActiveProfile(this.llmProfileSettings);
+  }
+
+  /**
+   * The display timezone changed (Main Settings save): timezone-aware
+   * pulse crons follow the new zone, and their schedules recompute
+   * next_fire_at there. Legacy UTC-cron pulses keep firing as before.
+   */
+  handleDisplayTimezoneChanged(timezone: string | null): void {
+    try {
+      const scheduler = this.scheduler;
+      if (!scheduler) return;
+      if (timezone) {
+        this.db.updatePulseScheduleTimezones(timezone);
+      }
+      this.pulseEngine?.resyncSchedules();
+
+      // memory-daily follows the zone when the schedule exists (memory
+      // must be enabled); re-defining with a changed timezone recomputes.
+      if (scheduler.getSchedule("memory-daily")) {
+        const hour = timezone
+          ? DEFAULT_CUTOFF_HOUR
+          : parseInt(Deno.env.get("PSYCHEROS_MEMORY_HOUR") || "4");
+        scheduler.defineSchedule({
+          id: "memory-daily",
+          kind: "recurring",
+          handler: "memory.summarize-daily",
+          cronExpr: `0 ${hour} * * *`,
+          timezone: timezone ?? null,
+          catchupPolicy: "fire_once_then_align",
+          maxAttempts: 1,
+        });
+      }
+      console.log(
+        `[Server] Display timezone changed to ${
+          timezone ?? "system default"
+        } — schedules resynced`,
+      );
+    } catch (error) {
+      console.error(
+        "[Server] Failed to resync schedules after timezone change:",
+        error,
+      );
+    }
   }
 
   /**
@@ -2434,6 +2843,7 @@ export class Server {
     const content =
       `**${message.authorUsername}** (<@${message.authorId}>)${botTag} (${
         new Date(message.timestamp).toLocaleTimeString([], {
+          timeZone: getDisplayTimezone(),
           hour: "numeric",
           minute: "2-digit",
           hour12: true,
@@ -2527,13 +2937,19 @@ export class Server {
         discordSettings: this.discordSettings,
         discordGatewayConfig: this.discordGatewayConfig,
         discordContext: context,
+        fluxModeNote: this.fluxModeNote(conversationId),
         homeSettings: this.homeSettings,
         imageGenSettings: this.imageGenSettings,
+        voiceSettings: this.voiceSettings,
         lovenseSettings: this.lovenseSettings,
         buttplugSettings: this.buttplugSettings,
         bleSettings: this.bleSettings,
         deviceStatusCache: this.deviceCache,
+        buildAvatarStanza: (conversationId) =>
+          buildAvatarStanza(conversationId),
+        buildSceneStanza: (conversationId) => buildSceneStanza(conversationId),
         contextLength: activeProfile?.contextLength,
+        contextStyle: activeProfile?.contextStyle,
         maxTokens: activeProfile?.maxTokens,
         pluginManager: this.pluginManager,
       },
@@ -2567,8 +2983,9 @@ export class Server {
       let captionBlock = "";
       if (context.images?.length) {
         const model = activeProfile?.model;
-        const captioning = this.imageGenSettings.captioning?.enabled
-          ? this.imageGenSettings.captioning
+        const activeCaptioning = getActiveCaptioning(this.imageGenSettings);
+        const captioning = activeCaptioning?.enabled
+          ? activeCaptioning
           : undefined;
         // The profile's multimodal toggle is AUTHORITATIVE
         // (declared, never assumed — guessing sends pixels to
@@ -2730,6 +3147,7 @@ export class Server {
    * session start.
    */
   async updateVoiceSettings(settings: VoiceSettings): Promise<void> {
+    setTtsDebugEnabled(settings.voiceChatDebug === true);
     const wasEnabled = this.voiceSettings.enabled;
     // saveVoiceSettings returns the corrected settings (with masked API
     // keys replaced by the real ones from disk). Use that for the in-memory
@@ -2993,6 +3411,30 @@ export class Server {
     };
     const allNames = Object.keys(allTools);
 
+    // Prune override keys for tools that no longer exist (removed built-ins,
+    // deleted custom tools, uninstalled plugins). Kept: mcp_-prefixed names —
+    // external-server tools register live and may not be up yet. Runs after
+    // the rebuild so both boot and every settings save stay clean; the
+    // PSYCHEROS_TOOLS warning at boot feeds from this file.
+    loadToolsSettings(this.config.dataRoot).then((settings) => {
+      const overrides = settings.toolOverrides ?? {};
+      const stale = Object.keys(overrides).filter(
+        (name) => !allNames.includes(name) && !name.startsWith("mcp_"),
+      );
+      if (stale.length === 0) return;
+      for (const name of stale) delete overrides[name];
+      return saveToolsSettings(this.config.dataRoot, {
+        toolOverrides: overrides,
+      })
+        .then(() => {
+          console.log(
+            `[Tools] Pruned ${stale.length} stale override key(s): ${
+              stale.join(", ")
+            }`,
+          );
+        });
+    }).catch(() => {});
+
     // Determine auto-enabled tools (e.g. web_search when provider is configured)
     const autoEnabled: string[] = [];
     if (
@@ -3021,8 +3463,11 @@ export class Server {
     if (this.imageGenSettings.generators.some((g) => g.enabled)) {
       autoEnabled.push("generate_image");
     }
-    if (this.imageGenSettings.captioning?.provider) {
+    if (this.imageGenSettings.captioners.length > 0) {
       autoEnabled.push("describe_image");
+    }
+    if (ttsConfigured(clipVoice(this.voiceSettings))) {
+      autoEnabled.push("audio_clip");
       // look_closer disabled — kept for repurposing (see registry.ts)
     }
 
@@ -3080,9 +3525,7 @@ export class Server {
 
     // Ensure image generation directories exist
     const imageDirs = [
-      ".psycheros/generated-images",
       ".psycheros/anchors",
-      ".psycheros/chat-attachments",
     ];
     for (const dir of imageDirs) {
       try {
@@ -3179,26 +3622,19 @@ export class Server {
         : undefined;
       const mcp = this.mcpClient;
 
-      let memoryCronPattern: string;
+      // Local wall-clock cron evaluated DST-aware by the scheduler — the
+      // cutoff hour stays put across clock changes.
+      const memoryHour = memoryTz
+        ? DEFAULT_CUTOFF_HOUR
+        : parseInt(Deno.env.get("PSYCHEROS_MEMORY_HOUR") || "4");
+      const memoryCronPattern = `0 ${memoryHour} * * *`;
       if (memoryTz) {
-        const { utcHour, utcMin } = localTimeToUtcCron(
-          DEFAULT_CUTOFF_HOUR,
-          0,
-          memoryTz,
-        );
-        memoryCronPattern = `${utcMin} ${utcHour} * * *`;
         console.log(
-          `[Memory] Timezone-aware scheduling: daily summary at ${DEFAULT_CUTOFF_HOUR}:00 ${memoryTz} (${utcHour}:${
-            String(utcMin).padStart(2, "0")
-          } UTC)`,
+          `[Memory] Timezone-aware scheduling: daily summary at ${memoryHour}:00 ${memoryTz}`,
         );
       } else {
-        const memoryHour = parseInt(
-          Deno.env.get("PSYCHEROS_MEMORY_HOUR") || "4",
-        );
-        memoryCronPattern = `0 ${memoryHour} * * *`;
         console.log(
-          `[Memory] No timezone configured, using UTC fallback: daily summary at ${memoryHour}:00 UTC`,
+          `[Memory] No timezone configured, using UTC: daily summary at ${memoryHour}:00 UTC`,
         );
       }
 
@@ -3230,12 +3666,83 @@ export class Server {
         kind: "recurring",
         handler: "memory.summarize-daily",
         cronExpr: memoryCronPattern,
+        timezone: memoryTz ?? null,
         catchupPolicy: "fire_once_then_align",
         maxAttempts: 1,
         metadata: {
           name: "Daily Memory Summarization",
           description: "Summarize conversations into daily memory files",
           manualTrigger: true,
+        },
+      });
+
+      // Image library: purge aged upload fulls (thumbs survive on the
+      // light side). No-ops when uploadPurgeDays is 0.
+      this.scheduler.register("image-library.purge-uploads", async () => {
+        const settings = await loadImageLibrarySettings(this.config.dataRoot);
+        if (settings.uploadPurgeDays <= 0) {
+          return {
+            status: "skipped",
+            result: "Upload fullsize purge disabled",
+          };
+        }
+        const purged = await purgeAgedUploads(
+          this.config.dataRoot,
+          settings,
+          settings.uploadPurgeDays,
+        );
+        return {
+          status: "success",
+          result: purged > 0
+            ? `Purged ${purged} upload fullsize files (older than ${settings.uploadPurgeDays} days)`
+            : "No aged upload fulls",
+        };
+      });
+      this.scheduler.defineSchedule({
+        id: "image-library-purge-uploads",
+        kind: "recurring",
+        handler: "image-library.purge-uploads",
+        cronExpr: "17 4 * * *",
+        timezone: memoryTz ?? null,
+        catchupPolicy: "fire_once_then_align",
+        maxAttempts: 1,
+        metadata: {
+          name: "Upload Full-Image Purge",
+          description:
+            "Delete upload fulls older than the configured window (thumbnails survive)",
+        },
+      });
+
+      // Audio: remove the person's clips and uploads past their window. The
+      // entity's own clips never age out. No-ops on "never" (0 days).
+      this.scheduler.register("audio.purge", async () => {
+        const settings = await loadAudioSettings(this.config.dataRoot);
+        if (settings.retentionDays <= 0) {
+          return { status: "skipped", result: "Audio purge set to never" };
+        }
+        const purged = await purgeAgedAudio(
+          this.config.dataRoot,
+          settings.retentionDays,
+        );
+        return {
+          status: "success",
+          result: purged > 0
+            ? `Purged ${purged} audio files (older than ${settings.retentionDays} days)`
+            : "No aged audio",
+        };
+      });
+      this.scheduler.defineSchedule({
+        id: "audio-purge",
+        kind: "recurring",
+        handler: "audio.purge",
+        cronExpr: "23 4 * * *",
+        timezone: memoryTz ?? null,
+        catchupPolicy: "fire_once_then_align",
+        maxAttempts: 1,
+        metadata: {
+          name: "Audio Purge",
+          description:
+            "Delete audio clips and uploaded audio past their retention window",
         },
       });
 
@@ -3348,70 +3855,72 @@ export class Server {
     }
 
     // TTS keep-alive: prevents voice deletion on providers like Minimax.
-    // Fires daily, checks each profile's ttsKeepAliveDays.
-    if (this.voiceSettings.enabled) {
-      this.scheduler.register(
-        "voice.tts-keep-alive",
-        async () => {
-          const settings = this.voiceSettings;
-          let kept = 0;
-          let skipped = 0;
+    // Fires daily; a voice that asks for it is spoken for when due.
+    this.scheduler.register(
+      "voice.tts-keep-alive",
+      async () => {
+        let kept = 0;
+        let skipped = 0;
 
-          for (const profile of settings.profiles) {
-            if (!profile.enabled || profile.ttsKeepAliveDays <= 0) continue;
+        for (const voice of this.voiceSettings.voices) {
+          if (voice.ttsKeepAliveDays <= 0 || !ttsConfigured(voice)) continue;
 
-            const now = Date.now();
-            const lastKeep = profile.lastKeepAlive
-              ? new Date(profile.lastKeepAlive).getTime()
-              : 0;
-            const daysSince = (now - lastKeep) / (1000 * 60 * 60 * 24);
+          const lastKeep = voice.lastKeepAlive
+            ? new Date(voice.lastKeepAlive).getTime()
+            : 0;
+          const daysSince = (Date.now() - lastKeep) / (1000 * 60 * 60 * 24);
 
-            if (daysSince >= profile.ttsKeepAliveDays) {
-              try {
-                await callTTS(profile);
-                profile.lastKeepAlive = new Date().toISOString();
-                kept++;
-                console.log(
-                  `[Voice] TTS keep-alive success for profile "${profile.name}"`,
-                );
-              } catch (err) {
-                console.error(
-                  `[Voice] TTS keep-alive failed for profile "${profile.name}":`,
-                  err instanceof Error ? err.message : String(err),
-                );
-              }
-            } else {
-              skipped++;
-            }
+          if (daysSince < voice.ttsKeepAliveDays) {
+            skipped++;
+            continue;
           }
+          try {
+            await callTTS(ttsOnly(voice));
+            kept++;
+            console.log(
+              `[Voice] TTS keep-alive success for voice "${voice.name}"`,
+            );
+            // Recorded against the settings as they are NOW, not the copy
+            // this loop started with: a whole-object write from a stale
+            // copy would overwrite whatever was saved while it ran.
+            const stamp = new Date().toISOString();
+            await this.updateVoiceSettings({
+              ...this.voiceSettings,
+              voices: this.voiceSettings.voices.map((v) =>
+                v.id === voice.id ? { ...v, lastKeepAlive: stamp } : v
+              ),
+            });
+          } catch (err) {
+            console.error(
+              `[Voice] TTS keep-alive failed for voice "${voice.name}":`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
 
-          // Persist updated timestamps
-          await this.updateVoiceSettings(settings);
+        return {
+          status: "success",
+          result: kept > 0
+            ? `Keep-alive sent for ${kept} voice(s), ${skipped} not due`
+            : `${skipped} voice(s) not due, 0 sent`,
+        };
+      },
+    );
 
-          return {
-            status: "success",
-            result: kept > 0
-              ? `Keep-alive sent for ${kept} profile(s), ${skipped} not due`
-              : `${skipped} profile(s) not due, 0 sent`,
-          };
-        },
-      );
-
-      this.scheduler.defineSchedule({
-        id: "voice-tts-keep-alive",
-        kind: "recurring",
-        handler: "voice.tts-keep-alive",
-        cronExpr: "0 4 * * *",
-        catchupPolicy: "fire_once_then_align",
-        maxAttempts: 1,
-        metadata: {
-          name: "TTS Voice Keep-Alive",
-          description:
-            "Periodic TTS call to prevent voice deletion on providers like Minimax",
-          manualTrigger: true,
-        },
-      });
-    }
+    this.scheduler.defineSchedule({
+      id: "voice-tts-keep-alive",
+      kind: "recurring",
+      handler: "voice.tts-keep-alive",
+      cronExpr: "0 4 * * *",
+      catchupPolicy: "fire_once_then_align",
+      maxAttempts: 1,
+      metadata: {
+        name: "TTS Voice Keep-Alive",
+        description:
+          "Periodic TTS call to prevent voice deletion on providers like Minimax",
+        manualTrigger: true,
+      },
+    });
 
     // Start keepalive timer for persistent SSE connections
     const broadcaster = getBroadcaster();
@@ -3443,6 +3952,7 @@ export class Server {
         buttplugSettings: () => this.buttplugSettings,
         bleSettings: () => this.bleSettings,
         imageGenSettings: () => this.imageGenSettings,
+        voiceSettings: () => this.voiceSettings,
         contextLength: () => this.getActiveLLMProfile()?.contextLength,
         contextStyle: () => this.getActiveLLMProfile()?.contextStyle,
         maxTokens: () => this.getActiveLLMProfile()?.maxTokens,
@@ -3454,7 +3964,7 @@ export class Server {
         // start can exist, so a construction-time value is undefined for
         // life. Read at fire time.
         fluxManager: () => this.fluxManager ?? undefined,
-        fluxModeNote: () => this.fluxModeNote(),
+        fluxModeNote: (conversationId) => this.fluxModeNote(conversationId),
       },
     );
     this.pulseEngine.start();
@@ -3593,6 +4103,7 @@ export class Server {
       discordSettings: this.discordSettings,
       homeSettings: this.homeSettings,
       imageGenSettings: this.imageGenSettings,
+      voiceSettings: this.voiceSettings,
       lovenseSettings: this.lovenseSettings,
       buttplugSettings: this.buttplugSettings,
       bleSettings: this.bleSettings,
@@ -3758,24 +4269,20 @@ export class Server {
    * Aborts the server, clears the keepalive timer, and closes the database connection.
    */
   /**
-   * The Flux status line for every non-session turn: when Flux is
-   * enabled AT ALL, the entity sees its state — running, paused, or
-   * off — in the <flux_mode> mode block. When the feature is disabled,
-   * classic stays untouched: no block, no leak.
+   * The Flux block of a standard turn the server builds itself (workspace,
+   * pulses, Discord): off in every conversation but the one hosting Flux.
+   * When the feature is disabled, classic stays untouched: no block, no
+   * leak.
    */
-  fluxModeNote(): string | undefined {
-    if (!this.fluxSettings.enabled) return undefined;
-    if (this.fluxManager?.isRunning) {
-      return "My Flux State — my persistent-presence nervous system — is running; my subconscious layers (Noticing, Musing, Reverie) are active and surface through it.";
-    }
-    if (this.fluxManager) {
-      return "My Flux State — my persistent-presence nervous system — is paused; its state is preserved.";
-    }
-    return "My Flux State — my persistent-presence nervous system — is currently OFF.";
+  fluxModeNote(conversationId: string | undefined): string | undefined {
+    return standardFluxBlock(this.fluxSettings, conversationId);
   }
 
   async stop(): Promise<void> {
     console.log("Stopping Psycheros server...");
+
+    // Close external MCP server connections (spawns included).
+    await getMcpServerManager().stopAll();
 
     // Stop Discord Gateway
     this.stopDiscordGateway();
@@ -3838,6 +4345,7 @@ export class Server {
       fluxManager: this.fluxManager ?? undefined,
       fluxSettings: this.fluxSettings,
       scheduler: this.scheduler ?? undefined,
+      onDisplayTimezoneChanged: (tz) => this.handleDisplayTimezoneChanged(tz),
       getLLMSettings: () => this.getLLMSettings(),
       updateLLMSettings: (settings) => this.updateLLMSettings(settings),
       getLLMProfileSettings: () => this.llmProfileSettings,
@@ -3923,7 +4431,9 @@ export class Server {
       if (contentLength) {
         const size = parseInt(contentLength);
         const isUpload = path === "/api/backgrounds" ||
-          path === "/api/chat-attachments" || path === "/api/anchor-images" ||
+          path === "/api/chat-attachments" || path === "/api/audio/clips" ||
+          path === "/api/anchor-images" ||
+          path === "/api/avatar/image" || path === "/api/avatar/model" ||
           path === "/api/plugin-manager/inspect-zip" ||
           path === "/api/admin/data-migration/memories" ||
           path === "/api/admin/data-migration/chats" ||
@@ -3957,7 +4467,7 @@ export class Server {
       }
 
       // Static file and UI routes
-      return await this.handleStaticRoute(ctx, method, path, url);
+      return await this.handleStaticRoute(ctx, method, path, url, request);
     } catch (error) {
       console.error("[Server] Request error:", error);
       return new Response(
@@ -4028,9 +4538,45 @@ export class Server {
       return await handleSaveVoiceSettings(ctx, request);
     }
 
-    // POST /api/voice/test-tts - Test TTS connection (returns audio bytes)
+    // POST /api/voice/settings/duplicate - Clone a voice profile
+    if (method === "POST" && path === "/api/voice/settings/duplicate") {
+      return await handleDuplicateVoiceProfile(ctx, request);
+    }
+
+    // POST /api/voice/test-tts - Speak a line with the voice in the form
     if (method === "POST" && path === "/api/voice/test-tts") {
       return await handleTestTTSConnection(ctx, request);
+    }
+
+    // POST /api/voice/test-listening - One real request with the listening
+    // service in the form
+    if (method === "POST" && path === "/api/voice/test-listening") {
+      return await handleTestListening(ctx, request);
+    }
+
+    // POST /api/voice/voice - Add or replace one voice
+    if (method === "POST" && path === "/api/voice/voice") {
+      return await handleSaveVoice(ctx, request);
+    }
+
+    // POST /api/voice/voice/delete - Remove one voice
+    if (method === "POST" && path === "/api/voice/voice/delete") {
+      return await handleDeleteVoice(ctx, request);
+    }
+
+    // POST /api/voice/listening - Add or replace one listening service
+    if (method === "POST" && path === "/api/voice/listening") {
+      return await handleSaveListening(ctx, request);
+    }
+
+    // POST /api/voice/listening/delete - Remove one listening service
+    if (method === "POST" && path === "/api/voice/listening/delete") {
+      return await handleDeleteListening(ctx, request);
+    }
+
+    // POST /api/voice/read-aloud - Synthesize a stored message (WAV bytes)
+    if (method === "POST" && path === "/api/voice/read-aloud") {
+      return await handleReadAloud(ctx, request);
     }
 
     // POST /api/voice/log - Diagnostic log endpoint for voice.js.
@@ -4096,8 +4642,8 @@ export class Server {
     }
 
     if (method === "GET" && path === "/api/flux/status") {
-      // The manager's own tick state is authoritative — end_flux_state
-      // stops it without nulling the server's reference or setting
+      // The manager's own tick state is authoritative — last_resort's
+      // end_flux_state stops it without nulling the server's reference or setting
       // fluxPaused, and that must report as stopped, not running.
       const state = !this.fluxManager || !this.fluxManager.isRunning
         ? "stopped"
@@ -4361,6 +4907,1184 @@ export class Server {
       return jsonResponse({ settings: this.fluxSettings, applied: apply });
     }
 
+    // POST /api/flux/organs/toggle — the timeline chip: flip one organ's
+    // RUNTIME off state, live, no Flux restart. Membership (enabledOrgans)
+    // belongs to the settings toggle and is never touched here; the
+    // runtime-off list persists in flux settings but no settings UI edits
+    // it — this endpoint is its only writer.
+    if (method === "POST" && path === "/api/flux/organs/toggle") {
+      const body = await request.json() as { organId?: string };
+      const organId = body.organId?.trim();
+      if (!organId) {
+        return jsonResponse({ ok: false, message: "organId required" });
+      }
+      const result = this.fluxManager?.toggleOrganRuntime(organId);
+      if (result == null) {
+        return jsonResponse({
+          ok: false,
+          message: "organ not enabled — enable it in Settings > Flux",
+        });
+      }
+      const runtimeOffOrgans = this.fluxManager!.getRuntimeOffOrgans();
+      this.fluxSettings = await saveFluxSettings(this.config.dataRoot, {
+        ...this.fluxSettings,
+        runtimeOffOrgans,
+      });
+      return jsonResponse({ ok: true, off: result });
+    }
+
+    // ========================================
+    // Avatar Display API Routes
+    // ========================================
+
+    // Composed for the REQUESTING conversation: a conversation the entity
+    // has dressed wears its look; absent/unknown mapping wears the default.
+    // The settings fragment (no conversation) gets the default truth.
+    if (method === "GET" && path === "/api/avatar/settings") {
+      const conversationId =
+        new URL(request.url).searchParams.get("conversationId") ?? undefined;
+      return jsonResponse(getAvatarSettings(conversationId || undefined));
+    }
+
+    // OVERLAY onto current globals — never replace (the settings-fragment
+    // save rule; same rationale as the flux settings POST). Invalid enum
+    // values fall back to CURRENT settings, never to defaults — garbage
+    // input must not silently turn the avatar off. Visual fields and
+    // defaultLook are NOT overlay fields: visuals are composed from the
+    // worn look's directory, and switching goes through the look routes.
+    // The per-model knobs (`vrmZoom`, `vrmBrightness`) route to the
+    // DEFAULT look's manifest, not the globals.
+    if (method === "POST" && path === "/api/avatar/settings") {
+      const body = (await request.json()) as
+        & Partial<AvatarSettingsGlobals>
+        & { vrmZoom?: number; vrmBrightness?: number };
+      const { vrmZoom, vrmBrightness, ...overlay } = body;
+      // Enabling shows the avatar immediately (unless the save says
+      // otherwise) — a master switch that appears not to work is the
+      // one confusion worth engineering away.
+      if (overlay.enabled === true && overlay.mode === undefined) {
+        overlay.mode = "on";
+      }
+      if (
+        (typeof vrmZoom === "number" && isFinite(vrmZoom)) ||
+        (typeof vrmBrightness === "number" && isFinite(vrmBrightness))
+      ) {
+        const key = getAvatarSettingsGlobals().defaultLook;
+        const look = await getLook(this.config.dataRoot, key);
+        if (look) {
+          await writeLookManifest(this.config.dataRoot, key, {
+            name: look.name,
+            source: look.source,
+            description: look.description ?? undefined,
+            vrmZoom: typeof vrmZoom === "number" && isFinite(vrmZoom)
+              ? Math.min(Math.max(vrmZoom, 0.5), 3)
+              : look.vrmZoom,
+            vrmBrightness:
+              typeof vrmBrightness === "number" && isFinite(vrmBrightness)
+                ? Math.min(Math.max(vrmBrightness, 0.5), 3)
+                : look.vrmBrightness,
+            spriteZoom: look.spriteZoom,
+          });
+          await scanLooks(this.config.dataRoot);
+        }
+      }
+      await mutateAvatarSettings((current) =>
+        normalizeAvatarSettings(
+          { ...current, ...overlay },
+          current,
+        )
+      );
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
+    // ===================================================================
+    // Stage — the scenes a conversation happens in. Design:
+    // docs/design/stage.md
+    // ===================================================================
+
+    // GET /api/stage/state — the composed stage for a conversation (the
+    // client render truth) + the frosted-conversation dials + the master
+    // switch. ?conversationId= stages that conversation; absent = no
+    // scene. Disabled = an empty state (the client hides the stage).
+    if (method === "GET" && path === "/api/stage/state") {
+      const conv = new URL(request.url).searchParams.get("conversationId") ??
+        "";
+      try {
+        const g = getStageGlobals();
+        return jsonResponse({
+          state: g.scenesEnabled ? getStageState(conv || undefined) : {
+            scene: null,
+            variation: null,
+            lighting: null,
+          },
+          scenesEnabled: g.scenesEnabled,
+          chatGlassBlur: g.chatGlassBlur,
+          chatGlassTint: g.chatGlassTint,
+        });
+      } catch {
+        // Store not up (early boot) — an empty stage, never an error.
+        return jsonResponse({
+          state: { scene: null, variation: null, lighting: null },
+          scenesEnabled: true,
+          chatGlassBlur: DEFAULT_CHAT_GLASS_BLUR,
+          chatGlassTint: DEFAULT_CHAT_GLASS_TINT,
+        });
+      }
+    }
+
+    // POST /api/stage/settings — { chatGlassBlur?, chatGlassTint?,
+    // imageGeneratorId?, imageGenInstructions?, customLights? } set the
+    // stage display settings (overlay — absent fields keep their values;
+    // dials clamped, custom lights validated + capped server-side).
+    if (method === "POST" && path === "/api/stage/settings") {
+      const body = (await request.json()) as {
+        chatGlassBlur?: number;
+        chatGlassTint?: number;
+        imageGeneratorId?: string | null;
+        imageGenInstructions?: string;
+        customLights?: unknown;
+      };
+      const settings = await setStageDials({
+        chatGlassBlur: body.chatGlassBlur === undefined
+          ? undefined
+          : Number(body.chatGlassBlur),
+        chatGlassTint: body.chatGlassTint === undefined
+          ? undefined
+          : Number(body.chatGlassTint),
+        imageGeneratorId: body.imageGeneratorId,
+        imageGenInstructions: body.imageGenInstructions,
+        customLights: body.customLights,
+      });
+      return jsonResponse({ settings });
+    }
+
+    // GET /api/stage/scenes — the scene library (settings UI).
+    if (method === "GET" && path === "/api/stage/scenes") {
+      return jsonResponse({ scenes: getScenes() });
+    }
+
+    // POST /api/stage/scenes — create a scene { name } (manifest only;
+    // images land via the upload routes — the look-create pattern).
+    if (method === "POST" && path === "/api/stage/scenes") {
+      const body = (await request.json()) as { name?: string };
+      const bad = (message: string) =>
+        new Response(JSON.stringify({ error: message }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      const rawName = (body.name ?? "").trim();
+      const key = sceneKeyFor(rawName);
+      if (!key) return bad("A scene name is required");
+      if (getScenes().some((s) => s.key === key)) {
+        return bad("A scene with that name already exists");
+      }
+      await writeSceneManifest(this.config.dataRoot, key, { name: rawName });
+      await scanScenes(this.config.dataRoot);
+      return jsonResponse({ key });
+    }
+
+    // POST /api/stage/scenes/import — install a scene pack (a zip of a
+    // scene directory). Always a NEW scene: a name collision suffixes
+    // the key — import never overwrites a scene the user has customized.
+    if (method === "POST" && path === "/api/stage/scenes/import") {
+      const upload = await readPackUpload(request);
+      if ("error" in upload) return jsonError(upload.error);
+      const result = await importScenePack(this.config.dataRoot, upload.bytes, {
+        existingKeys: new Set(getScenes().map((s) => s.key)),
+        knownLightIds: new Set(allLightIds()),
+      });
+      if ("error" in result) return jsonError(result.error);
+      getBroadcaster().broadcastEvent(
+        "scene_changed",
+        { conversationId: null },
+        null,
+      );
+      return jsonResponse(result);
+    }
+
+    // GET /api/stage/scenes/:key/export — the scene pack download
+    // (scene.json + images zipped; the sharing path).
+    {
+      const exportMatch = path.match(
+        /^\/api\/stage\/scenes\/([a-z0-9-]+)\/export$/,
+      );
+      if (method === "GET" && exportMatch) {
+        const pack = await exportScenePack(
+          this.config.dataRoot,
+          exportMatch[1],
+        );
+        if (!pack) return new Response("Not Found", { status: 404 });
+        return new Response(pack.bytes.buffer as ArrayBuffer, {
+          headers: {
+            "Content-Type": "application/zip",
+            "Content-Disposition": `attachment; filename="${pack.filename}"`,
+          },
+        });
+      }
+    }
+
+    // PATCH /api/stage/scenes/:key — manifest edits. OVERLAY, never
+    // replace: absent fields keep their manifest values (the flux
+    // fragment-save lesson — a partial save must not wipe what the form
+    // didn't render). Images are file-driven (the upload routes own
+    // manifest.image / variation image fields).
+    {
+      const scenePatchMatch = path.match(
+        /^\/api\/stage\/scenes\/([a-z0-9-]+)$/,
+      );
+      if (method === "PATCH" && scenePatchMatch) {
+        const key = scenePatchMatch[1];
+        const manifest = await readSceneManifest(this.config.dataRoot, key);
+        if (!manifest) return new Response("Not Found", { status: 404 });
+        const body = (await request.json()) as {
+          name?: string;
+          description?: string | null;
+          detail?: string | null;
+          defaultVariation?: string | null;
+          lighting?: string | null;
+          drift?: boolean | null;
+          variations?: Record<
+            string,
+            {
+              description?: string | null;
+              detail?: string | null;
+              lighting?: string | null;
+            } | null
+          >;
+        };
+        if (typeof body.name === "string" && body.name.trim()) {
+          manifest.name = body.name.trim();
+        }
+        if (body.description !== undefined) {
+          manifest.description =
+            typeof body.description === "string" && body.description.trim()
+              ? body.description.trim()
+              : undefined;
+        }
+        if (body.detail !== undefined) {
+          manifest.detail =
+            typeof body.detail === "string" && body.detail.trim()
+              ? body.detail.trim()
+              : undefined;
+        }
+        if (body.defaultVariation !== undefined) {
+          manifest.defaultVariation =
+            typeof body.defaultVariation === "string" &&
+              body.defaultVariation.trim()
+              ? body.defaultVariation.trim()
+              : undefined;
+        }
+        if (body.lighting !== undefined) {
+          // Any lighting slug — builtin preset or custom light id.
+          manifest.lighting = typeof body.lighting === "string" &&
+              /^[a-z0-9-]+$/.test(body.lighting.trim())
+            ? body.lighting.trim()
+            : undefined;
+        }
+        if (body.drift !== undefined) {
+          manifest.drift = body.drift === true ? true : undefined;
+        }
+        if (body.variations && typeof body.variations === "object") {
+          const vars = { ...(manifest.variations ?? {}) };
+          for (const [vKey, patch] of Object.entries(body.variations)) {
+            if (!/^[a-z0-9-]+$/.test(vKey)) continue;
+            if (patch === null) {
+              delete vars[vKey];
+              continue;
+            }
+            const cur = { ...(vars[vKey] ?? {}) };
+            if (patch.description !== undefined) {
+              cur.description = typeof patch.description === "string" &&
+                  patch.description.trim()
+                ? patch.description.trim()
+                : undefined;
+            }
+            if (patch.detail !== undefined) {
+              cur.detail = typeof patch.detail === "string" &&
+                  patch.detail.trim()
+                ? patch.detail.trim()
+                : undefined;
+            }
+            if (patch.lighting !== undefined) {
+              cur.lighting = typeof patch.lighting === "string" &&
+                  /^[a-z0-9-]+$/.test(patch.lighting.trim())
+                ? patch.lighting.trim()
+                : undefined;
+            }
+            vars[vKey] = cur;
+          }
+          manifest.variations = Object.keys(vars).length ? vars : undefined;
+        }
+        await writeSceneManifest(this.config.dataRoot, key, manifest);
+        await scanScenes(this.config.dataRoot);
+        getBroadcaster().broadcastEvent(
+          "scene_changed",
+          { conversationId: null },
+          null,
+        );
+        return jsonResponse({
+          scene: await getScene(this.config.dataRoot, key),
+        });
+      }
+
+      // DELETE /api/stage/scenes/:key — the directory dies with it,
+      // staged conversations fall back (mappings purged in the store).
+      if (method === "DELETE" && scenePatchMatch) {
+        const ok = await deleteSceneWithFallback(scenePatchMatch[1]);
+        if (!ok) return new Response("Not Found", { status: 404 });
+        await scanScenes(this.config.dataRoot);
+        getBroadcaster().broadcastEvent(
+          "scene_changed",
+          { conversationId: null },
+          null,
+        );
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // POST /api/stage/scenes/:key/image — the scene's base image (one
+    // base per scene; an upload replaces the previous base file).
+    {
+      const baseImageMatch = path.match(
+        /^\/api\/stage\/scenes\/([a-z0-9-]+)\/image$/,
+      );
+      if (method === "POST" && baseImageMatch) {
+        const key = baseImageMatch[1];
+        const upload = await readImageUpload(request);
+        if ("error" in upload) return jsonError(upload.error);
+        const dir = sceneDir(this.config.dataRoot, key);
+        await Deno.mkdir(dir, { recursive: true });
+        const name = baseImageName(upload.ext);
+        // Drop other base.* files — one base per scene.
+        for await (const entry of Deno.readDir(dir)) {
+          if (
+            entry.isFile && entry.name.startsWith("base.") &&
+            entry.name !== name
+          ) {
+            await Deno.remove(join(dir, entry.name));
+          }
+        }
+        await Deno.writeFile(join(dir, name), upload.bytes);
+        const manifest = (await readSceneManifest(this.config.dataRoot, key)) ??
+          { name: key };
+        manifest.image = name;
+        await writeSceneManifest(this.config.dataRoot, key, manifest);
+        await scanScenes(this.config.dataRoot);
+        getBroadcaster().broadcastEvent(
+          "scene_changed",
+          { conversationId: null },
+          null,
+        );
+        return jsonResponse({
+          scene: await getScene(this.config.dataRoot, key),
+        });
+      }
+    }
+
+    // POST /api/stage/scenes/:key/variations/:vkey/image — a variation's
+    // image; the variation is born here if it doesn't exist yet.
+    {
+      const varImageMatch = path.match(
+        /^\/api\/stage\/scenes\/([a-z0-9-]+)\/variations\/([a-z0-9-]+)\/image$/,
+      );
+      if (method === "POST" && varImageMatch) {
+        const [, key, vKey] = varImageMatch;
+        const upload = await readImageUpload(request);
+        if ("error" in upload) return jsonError(upload.error);
+        const manifest = await readSceneManifest(this.config.dataRoot, key);
+        if (!manifest) return new Response("Not Found", { status: 404 });
+        const dir = sceneDir(this.config.dataRoot, key);
+        await Deno.mkdir(dir, { recursive: true });
+        const name = variationImageName(vKey, upload.ext);
+        // Drop this variation's other files (one image per variation).
+        for await (const entry of Deno.readDir(dir)) {
+          if (
+            entry.isFile && entry.name.startsWith(`var-${vKey}.`) &&
+            entry.name !== name
+          ) {
+            await Deno.remove(join(dir, entry.name));
+          }
+        }
+        await Deno.writeFile(join(dir, name), upload.bytes);
+        const variations = { ...(manifest.variations ?? {}) };
+        variations[vKey] = { ...(variations[vKey] ?? {}), image: name };
+        manifest.variations = variations;
+        await writeSceneManifest(this.config.dataRoot, key, manifest);
+        await scanScenes(this.config.dataRoot);
+        getBroadcaster().broadcastEvent(
+          "scene_changed",
+          { conversationId: null },
+          null,
+        );
+        return jsonResponse({
+          scene: await getScene(this.config.dataRoot, key),
+        });
+      }
+    }
+
+    // DELETE /api/stage/scenes/:key/variations/:vkey — the manifest entry
+    // AND its image files die together (files are the upload routes'
+    // business; a manifest-only PATCH would orphan them on disk).
+    {
+      const varDeleteMatch = path.match(
+        /^\/api\/stage\/scenes\/([a-z0-9-]+)\/variations\/([a-z0-9-]+)$/,
+      );
+      if (method === "DELETE" && varDeleteMatch) {
+        const [, key, vKey] = varDeleteMatch;
+        const manifest = await readSceneManifest(this.config.dataRoot, key);
+        if (!manifest) return new Response("Not Found", { status: 404 });
+        if (manifest.variations?.[vKey]) {
+          const { [vKey]: _drop, ...rest } = manifest.variations;
+          manifest.variations = Object.keys(rest).length ? rest : undefined;
+          if (manifest.defaultVariation === vKey) {
+            manifest.defaultVariation = undefined;
+          }
+          const dir = sceneDir(this.config.dataRoot, key);
+          try {
+            for await (const entry of Deno.readDir(dir)) {
+              if (entry.isFile && entry.name.startsWith(`var-${vKey}.`)) {
+                await Deno.remove(join(dir, entry.name));
+              }
+            }
+          } catch { /* directory gone */ }
+          await writeSceneManifest(this.config.dataRoot, key, manifest);
+          await scanScenes(this.config.dataRoot);
+          getBroadcaster().broadcastEvent(
+            "scene_changed",
+            { conversationId: null },
+            null,
+          );
+        }
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // POST /api/avatar/look — the wardrobe route (user surface: the
+    // DEFAULT look). { name, source } creates a look (born wearing the
+    // shared animation pool); { name } alone sets it as the default.
+    if (method === "POST" && path === "/api/avatar/look") {
+      const body = (await request.json()) as {
+        name?: string;
+        source?: string;
+      };
+      const bad = (message: string) =>
+        new Response(JSON.stringify({ error: message }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      const rawName = (body.name ?? "").trim();
+      const key = rawName.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(
+        /^-+|-+$/g,
+        "",
+      );
+      if (!key) return bad("A look name is required");
+      const looks = await scanLooks(this.config.dataRoot);
+      const existing = looks.find((l) => l.key === key);
+      if (body.source !== undefined) {
+        // Any well-formed source id — built-ins or out-of-tree ids a
+        // plugin declares (its renderer registers the same id).
+        if (
+          typeof body.source !== "string" ||
+          !/^[a-z0-9][a-z0-9-]*$/.test(body.source)
+        ) {
+          return bad(
+            "source must be a lowercase slug (image, sprites, vrm, or a plugin-declared source id)",
+          );
+        }
+        if (existing) return bad("A look with that name already exists");
+        await writeLookManifest(this.config.dataRoot, key, {
+          name: rawName,
+          source: body.source as AvatarSource,
+        });
+        // Creating does NOT steal the default — the caller lands in the
+        // new look's edit view and tags "everyday default" explicitly.
+        await scanLooks(this.config.dataRoot);
+        return jsonResponse({ key, settings: getAvatarSettings() });
+      } else if (!existing) {
+        return bad("No look with that name exists");
+      }
+      const next = await setDefaultLook(key);
+      if (!next) return bad("No look with that name exists");
+      return jsonResponse({ key, settings: getAvatarSettings() });
+    }
+
+    // PATCH /api/avatar/look/:key — rename a look (display name only;
+    // the directory slug is immutable).
+    const lookPatchMatch = path.match(/^\/api\/avatar\/look\/([a-z0-9-]+)$/);
+    if (method === "PATCH" && lookPatchMatch) {
+      const key = lookPatchMatch[1];
+      const body = (await request.json()) as {
+        name?: string;
+        description?: string;
+        emoteTrigger?: string | null;
+        emoteWindowLoops?: number | null;
+        emoteWindowSeconds?: number | null;
+        vrmZoom?: number;
+        vrmBrightness?: number;
+        spriteZoom?: number;
+      };
+      const look = await getLook(this.config.dataRoot, key);
+      if (!look) return new Response("Not Found", { status: 404 });
+      // Name optional on partial updates (live sliders PATCH without
+      // one); the current name stands unless a new one is sent.
+      const name = (body.name ?? "").trim() || look.name;
+      if (!name) {
+        return new Response(
+          JSON.stringify({ error: "A new name is required" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const numOrNull = (
+        v: number | null | undefined,
+        inherit: number | null,
+      ): number | undefined =>
+        v === undefined ? (inherit ?? undefined) : (v === null ? undefined : v);
+      const clamped = (v: number): number => Math.min(Math.max(v, 0.5), 3);
+      await writeLookManifest(this.config.dataRoot, key, {
+        name,
+        source: look.source,
+        description: body.description !== undefined
+          ? (body.description.trim() || undefined)
+          : (look.description ?? undefined),
+        emoteTrigger: body.emoteTrigger === undefined
+          ? (look.emoteTrigger ?? undefined)
+          : body.emoteTrigger === null ||
+              body.emoteTrigger === "" ||
+              !["speech", "messages", "never"].includes(body.emoteTrigger)
+          ? undefined
+          : (body.emoteTrigger as "speech" | "messages" | "never"),
+        emoteWindowLoops: numOrNull(
+          body.emoteWindowLoops,
+          look.emoteWindowLoops,
+        ),
+        emoteWindowSeconds: numOrNull(
+          body.emoteWindowSeconds,
+          look.emoteWindowSeconds,
+        ),
+        vrmZoom: typeof body.vrmZoom === "number" && isFinite(body.vrmZoom)
+          ? clamped(body.vrmZoom)
+          : look.vrmZoom,
+        vrmBrightness:
+          typeof body.vrmBrightness === "number" && isFinite(body.vrmBrightness)
+            ? clamped(body.vrmBrightness)
+            : look.vrmBrightness,
+        spriteZoom: typeof body.spriteZoom === "number" &&
+            isFinite(body.spriteZoom)
+          ? clamped(body.spriteZoom)
+          : look.spriteZoom,
+      });
+      await scanLooks(this.config.dataRoot);
+      // Manifest edits change composed settings — tell live surfaces
+      // (other tabs, the entity's own surface) like the store does.
+      getBroadcaster().broadcastEvent(
+        "avatar_settings_changed",
+        { conversationId: null },
+        null,
+      );
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
+    // DELETE /api/avatar/look/:key — remove a look. The directory dies
+    // with it; its files were its own. Conversations wearing it fall
+    // back to the default (mappings purged). Deleting the DEFAULT look
+    // promotes the first remaining look to default; deleting the last
+    // look empties the wardrobe (a supported state — compose falls back
+    // to an empty image look and the fragment prompts to create one).
+    const lookDeleteMatch = path.match(/^\/api\/avatar\/look\/([a-z0-9-]+)$/);
+    if (method === "DELETE" && lookDeleteMatch) {
+      const deleted = await deleteLookWithPromotion(
+        this.config.dataRoot,
+        lookDeleteMatch[1],
+      );
+      if (!deleted) return new Response("Not Found", { status: 404 });
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
+    // POST/DELETE /api/avatar/look/:key/anchor — the look's snapshot
+    // reference (an anchor.<ext> file; NOT a scan asset, rendering never
+    // reads it, so no cache invalidation or settings broadcast).
+    {
+      const anchorMatch = path.match(
+        /^\/api\/avatar\/look\/([a-z0-9-]+)\/anchor$/,
+      );
+      if (anchorMatch && method === "POST") {
+        const key = anchorMatch[1];
+        const look = await getLook(this.config.dataRoot, key);
+        if (!look) return new Response("Not Found", { status: 404 });
+        const upload = await readImageUpload(request);
+        if ("error" in upload) return jsonError(upload.error);
+        const dir = lookDir(this.config.dataRoot, key);
+        await Deno.mkdir(dir, { recursive: true });
+        const name = `anchor.${upload.ext}`;
+        // One anchor per look (an upload replaces the previous file).
+        try {
+          for await (const entry of Deno.readDir(dir)) {
+            if (
+              entry.isFile && /^anchor\./i.test(entry.name) &&
+              entry.name.toLowerCase() !== name
+            ) {
+              await Deno.remove(join(dir, entry.name));
+            }
+          }
+        } catch { /* fresh dir */ }
+        await Deno.writeFile(join(dir, name), upload.bytes);
+        return jsonResponse({ ok: true, anchor: name });
+      }
+      if (anchorMatch && method === "DELETE") {
+        const dir = lookDir(this.config.dataRoot, anchorMatch[1]);
+        const existing = await findLookAnchor(
+          this.config.dataRoot,
+          anchorMatch[1],
+        );
+        if (existing) await Deno.remove(join(dir, existing));
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // POST /api/avatar/look/:key/rescan — a custom avatar pipeline's plugin
+    // has placed a file the host scans for by name: a named action's
+    // `sprite-special-<term>.<ext>` picture or `specials/<term>.<bvh|vrma>`
+    // clip. Files under any other name are the plugin's to serve and need
+    // none of this; these are scan assets, so the look is scanned again and
+    // live surfaces are told, as after a manifest edit.
+    const lookRescanMatch = path.match(
+      /^\/api\/avatar\/look\/([a-z0-9-]+)\/rescan$/,
+    );
+    if (method === "POST" && lookRescanMatch) {
+      const key = lookRescanMatch[1];
+      if (!await getLook(this.config.dataRoot, key)) {
+        return new Response("Not Found", { status: 404 });
+      }
+      invalidateLookCache();
+      const look = (await scanLooks(this.config.dataRoot)).find((l) =>
+        l.key === key
+      );
+      getBroadcaster().broadcastEvent(
+        "avatar_settings_changed",
+        { conversationId: null },
+        null,
+      );
+      return jsonResponse({
+        specials: Object.keys(look?.specialEmotes ?? {}),
+      });
+    }
+
+    // GET /api/avatar/animations — the MERGED motion-pool manifest (see
+    // listMotionPool): shared clips + the look's overrides. Default: the
+    // WORN look's (the requesting conversation's when dressed, else the
+    // default's). ?look=<key> pins a look; ?pool=shared pins the plain
+    // shared library (the hub).
+    if (method === "GET" && path === "/api/avatar/animations") {
+      const params = new URL(request.url).searchParams;
+      if (params.get("pool") === "shared") {
+        return jsonResponse(
+          await listMotionPool(this.config.dataRoot, "shared"),
+        );
+      }
+      const lookParam = params.get("look");
+      const conversationId = lookParam
+        ? undefined
+        : params.get("conversationId") ?? undefined;
+      const lookKey = lookParam ?? getWornLookKey(conversationId || undefined);
+      return jsonResponse(await listMotionPool(this.config.dataRoot, lookKey));
+    }
+
+    // POST /api/avatar/animations — batch-upload motion clips (.bvh /
+    // .vrma). Targets: `pool=shared` (the hub's shared library) or the
+    // look's OWN override layer (`pool=own` or default — same-named
+    // files override the shared pool, new names add to it; the dir is
+    // created when absent). Replacing an existing file is allowed — the
+    // manifest's mtime ?v= busts client caches. Broadcasts
+    // avatar_settings_changed so live panes refetch.
+    if (method === "POST" && path === "/api/avatar/animations") {
+      const bad = (message: string) =>
+        new Response(JSON.stringify({ error: message }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      let files: File[] = [];
+      let lookField: string | null = null;
+      let poolField: string | null = null;
+      try {
+        const formData = await request.formData();
+        files = [...formData.getAll("files"), ...formData.getAll("file")]
+          .filter((f): f is File => f instanceof File && f.size > 0);
+        const lf = formData.get("look");
+        if (typeof lf === "string" && lf.length > 0) lookField = lf;
+        const pf = formData.get("pool");
+        if (typeof pf === "string" && pf.length > 0) poolField = pf;
+      } catch {
+        return bad("Invalid upload");
+      }
+      if (!files.length) return bad("No files provided");
+      if (files.length > 40) return bad("Batch limit is 40 files");
+      const looks = await scanLooks(this.config.dataRoot);
+      const lookKey = lookField ?? getAvatarSettings().defaultLook;
+      const dir = poolField === "shared"
+        ? sharedAnimationsDir(this.config.dataRoot)
+        : lookAnimationsDir(this.config.dataRoot, lookKey);
+      const listKey = poolField === "shared" ? "shared" : lookKey;
+      if (poolField !== "shared" && !looks.some((l) => l.key === lookKey)) {
+        return bad("Unknown look");
+      }
+      await Deno.mkdir(dir, { recursive: true });
+      const saved: string[] = [];
+      const skipped: Array<{ file: string; reason: string }> = [];
+      for (const f of files) {
+        const name = sanitizeMotionFilename(f.name);
+        if (!name) {
+          skipped.push({
+            file: f.name,
+            reason: "unsupported type (.bvh / .vrma)",
+          });
+          continue;
+        }
+        if (f.size > 24 * 1024 * 1024) {
+          skipped.push({ file: f.name, reason: "exceeds 24 MB" });
+          continue;
+        }
+        await Deno.writeFile(
+          join(dir, name),
+          new Uint8Array(await f.arrayBuffer()),
+        );
+        saved.push(name);
+      }
+      // An override layer coming into existence changes the look's scan
+      // state (hasOwnAnimations) — drop the cache, re-warm.
+      if (poolField !== "shared") {
+        invalidateLookCache();
+        await scanLooks(this.config.dataRoot);
+      }
+      if (saved.length) {
+        getBroadcaster().broadcastEvent(
+          "avatar_settings_changed",
+          { conversationId: null },
+          null,
+        );
+      }
+      return jsonResponse({
+        ok: true,
+        saved,
+        skipped,
+        ...(await listMotionPool(this.config.dataRoot, listKey)),
+      });
+    }
+
+    // DELETE /api/avatar/animations/:file — remove a clip. Targets match
+    // POST: `pool=shared` for the shared library, else the look's own
+    // override layer.
+    const animDeleteMatch = path.match(
+      /^\/api\/avatar\/animations\/([A-Za-z0-9._-]+)$/,
+    );
+    if (method === "DELETE" && animDeleteMatch) {
+      const filename = animDeleteMatch[1];
+      if (filename.includes("..")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const params = new URL(request.url).searchParams;
+      const lookKey = params.get("look") ?? getAvatarSettings().defaultLook;
+      const dir = params.get("pool") === "shared"
+        ? sharedAnimationsDir(this.config.dataRoot)
+        : lookAnimationsDir(this.config.dataRoot, lookKey);
+      try {
+        await Deno.remove(join(dir, filename));
+      } catch {
+        return new Response("Not found", { status: 404 });
+      }
+      getBroadcaster().broadcastEvent(
+        "avatar_settings_changed",
+        { conversationId: null },
+        null,
+      );
+      return jsonResponse({ ok: true });
+    }
+
+    // DELETE /api/avatar/look/:key/anim-pool — remove ALL of the look's
+    // override-layer clips (its animations/ dir dies with them; the look
+    // keeps reading the shared pool, which it never stopped reading).
+    const animPoolMatch = path.match(
+      /^\/api\/avatar\/look\/([a-z0-9-]+)\/anim-pool$/,
+    );
+    if (method === "DELETE" && animPoolMatch) {
+      const key = animPoolMatch[1];
+      const looks = await scanLooks(this.config.dataRoot);
+      if (!looks.some((l) => l.key === key)) {
+        return new Response("Unknown look", { status: 404 });
+      }
+      await Deno.remove(
+        lookAnimationsDir(this.config.dataRoot, key),
+        { recursive: true },
+      ).catch(() => {});
+      invalidateLookCache();
+      await scanLooks(this.config.dataRoot);
+      getBroadcaster().broadcastEvent(
+        "avatar_settings_changed",
+        { conversationId: null },
+        null,
+      );
+      return jsonResponse({ ok: true });
+    }
+
+    // GET /api/avatar/mood — the conversation's current mood sample
+    // (last entity turn's score; null until the first turn post-boot).
+    if (method === "GET" && path === "/api/avatar/mood") {
+      const conversationId = new URL(request.url).searchParams.get(
+        "conversationId",
+      );
+      if (!conversationId) {
+        return new Response(
+          JSON.stringify({ error: "conversationId required" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return jsonResponse({
+        mood: getConversationMood(conversationId),
+        special: getConversationSpecial(conversationId),
+      });
+    }
+
+    // GET /api/avatar/mood-sprites — the WORN look's mood sprites (variant
+    // lists per term) with their umbrella assignment, plus the full
+    // grouped vocabulary. The settings browser configures the DEFAULT look;
+    // a conversation view asks with its own conversationId.
+    if (method === "GET" && path === "/api/avatar/mood-sprites") {
+      const conversationId =
+        new URL(request.url).searchParams.get("conversationId") ?? undefined;
+      const sprites = Object.entries(
+        getAvatarSettings(conversationId || undefined).moodSprites,
+      ).map(([term, urls]) => ({ term, urls, umbrella: umbrellaFor(term) }));
+      return jsonResponse({ sprites, vocabulary: catalogueByUmbrella() });
+    }
+
+    // DELETE /api/avatar/mood-sprite/:term — remove the term's variant
+    // files from a look's directory (discovery drops the term). Targets
+    // the DEFAULT look unless ?look= names another (the per-look edit
+    // view always names its look). The same route shape serves SPECIAL
+    // emotes via /api/avatar/special-emote/:term.
+    const spriteDeleteMatch = (prefix: string) =>
+      path.match(new RegExp(`^/api/avatar/${prefix}/([a-z0-9-]+)$`));
+    const moodSpriteDeleteMatch = spriteDeleteMatch("mood-sprite") ??
+      spriteDeleteMatch("special-emote");
+    if (method === "DELETE" && moodSpriteDeleteMatch) {
+      const isSpecial = path.includes("/special-emote/");
+      const term = moodSpriteDeleteMatch[1];
+      const lookKey = new URL(request.url).searchParams.get("look") ??
+        getAvatarSettingsGlobals().defaultLook;
+      const target = await getLook(this.config.dataRoot, lookKey);
+      const pool = isSpecial ? target?.specialEmotes : target?.moodSprites;
+      if (!target || !pool || !(term in pool)) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const lookDirPath = lookDir(this.config.dataRoot, lookKey);
+      // Variant files are <stem>.<ext> and <stem>-<n>.<ext>.
+      const stem = isSpecial ? `sprite-special-${term}` : `sprite-mood-${term}`;
+      try {
+        for await (const entry of Deno.readDir(lookDirPath)) {
+          if (
+            entry.isFile &&
+            (entry.name.startsWith(`${stem}.`) ||
+              entry.name.startsWith(`${stem}-`))
+          ) {
+            await Deno.remove(join(lookDirPath, entry.name)).catch(() => {});
+          }
+        }
+      } catch { /* directory gone */ }
+      // Motion specials (3D looks): specials/<term>(-N).<bvh|vrma> — the
+      // take regex is exact so "sit" never eats "sit-down".
+      if (isSpecial) {
+        try {
+          const takeRe = new RegExp(`^${term}(-\\d+)?\\.(bvh|vrma)$`, "i");
+          for await (
+            const entry of Deno.readDir(join(lookDirPath, "specials"))
+          ) {
+            if (entry.isFile && takeRe.test(entry.name)) {
+              await Deno.remove(join(lookDirPath, "specials", entry.name))
+                .catch(() => {});
+            }
+          }
+        } catch { /* no specials dir */ }
+      }
+      invalidateLookCache();
+      await scanLooks(this.config.dataRoot);
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
+    // POST /api/avatar/image — upload into a look's directory
+    // (.psycheros/avatar/looks/<key>/, served from
+    // /avatar-assets/looks/<key>/). Form fields: `file`, `type` =
+    // "standin" (default) | "sprite-neutral" | "sprite-speaking" |
+    // "sprite-thinking" | "mood", optional `term` (settings-browser mood
+    // pick), optional `look` (default: the active look). NO settings
+    // mutation — files land, the cache drops, discovery does the rest.
+    // A stand-in upload makes the look an image look, a sprite upload
+    // makes it a sprite look (the upload re-points the source); a first
+    // upload into a not-yet-existing look creates it.
+    if (method === "POST" && path === "/api/avatar/image") {
+      let file: File | null = null;
+      let uploadType = "standin";
+      let termField: string | null = null;
+      let lookField: string | null = null;
+      try {
+        const formData = await request.formData();
+        file = formData.get("file") as File | null;
+        const typeField = formData.get("type");
+        if (typeof typeField === "string" && typeField.length > 0) {
+          uploadType = typeField;
+        }
+        const tf = formData.get("term");
+        if (typeof tf === "string" && tf.length > 0) termField = tf;
+        const lf = formData.get("look");
+        if (typeof lf === "string" && lf.length > 0) lookField = lf;
+      } catch {
+        return new Response(
+          JSON.stringify({ error: "Invalid upload" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const badRequest = (message: string) =>
+        new Response(JSON.stringify({ error: message }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (!file) return badRequest("No file provided");
+      const ext = (file.name.split(".").pop() ?? "").toLowerCase();
+      // Motion clips (.bvh/.vrma) ride the special path — a 3D look's
+      // named deliberate action (the sprite special's twin).
+      const isMotionClip = ext === "bvh" || ext === "vrma";
+      if (isMotionClip && uploadType !== "special") {
+        return badRequest(
+          "Motion clips upload as special emotes (3D looks) or via the animation pools",
+        );
+      }
+      if (isMotionClip) {
+        if (file.size > 24 * 1024 * 1024) {
+          return badRequest("Clip exceeds 24 MB");
+        }
+      } else {
+        if (!["jpg", "jpeg", "png", "webp"].includes(ext)) {
+          return badRequest("Unsupported image type (use jpg, png, or webp)");
+        }
+        if (file.size > 8 * 1024 * 1024) {
+          return badRequest("Image exceeds 8 MB");
+        }
+      }
+      if (
+        uploadType !== "standin" && uploadType !== "mood" &&
+        uploadType !== "special" && uploadType !== "sprite-neutral"
+      ) {
+        return badRequest("Unknown upload type");
+      }
+      let moodTerm: string | null = null;
+      let moodVariant: number | null = null;
+      let specialTerm: string | null = null;
+      let specialVariant: number | null = null;
+      if (uploadType === "mood") {
+        // A picked term (the settings browser) wins over the filename.
+        const picked = termField ? matchEmotionTerm(termField) : null;
+        const base = (file.name.split(".").slice(0, -1).join(".") || "")
+          .toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(
+            /^-+|-+$/g,
+            "",
+          );
+        // A trailing number is a VARIANT SLOT (anger2 / anger-2 → anger,
+        // slot 2): the mood picks the lane, the number keeps takes
+        // separate — same convention as the animation pool.
+        const variantMatch = base.match(/^(.*?)[-]?(\d+)$/);
+        const nameForMatch = variantMatch ? variantMatch[1] : base;
+        const matched = picked ??
+          (nameForMatch ? matchEmotionTerm(nameForMatch) : null);
+        if (!matched) {
+          return badRequest(
+            "Unrecognized mood name — name the file after an emotion (joy, anger, desire, …)",
+          );
+        }
+        moodTerm = matched.term;
+        if (variantMatch) moodVariant = parseInt(variantMatch[2]);
+      } else if (uploadType === "special") {
+        // Special emotes are FREELY named deliberate actions — the name
+        // field is the term (slugified), takes by trailing number. Reset
+        // words and emotion-catalogue terms are reserved so the entity's
+        // exits and moods can never be shadowed.
+        const slug = (termField ?? "").toLowerCase().trim().replace(
+          /[^a-z0-9]+/g,
+          "-",
+        ).replace(/^-+|-+$/g, "");
+        if (!slug) {
+          return badRequest("Special emotes need a name.");
+        }
+        if (RESET_WORDS.has(slug)) {
+          return badRequest("That name is reserved (it means back to rest).");
+        }
+        if (isExactEmotionTerm(slug)) {
+          return badRequest(
+            "That name is a mood — upload it as a mood sprite instead.",
+          );
+        }
+        const variantMatch = slug.match(/^(.*?)-(\d+)$/);
+        if (variantMatch) {
+          specialTerm = variantMatch[1];
+          specialVariant = parseInt(variantMatch[2]);
+        } else {
+          specialTerm = slug;
+        }
+      }
+
+      // Resolve the target look: the named one when it exists, else the
+      // active look. An upload into a look with no directory yet CREATES
+      // it — first-run "just upload" keeps working.
+      const settings = getAvatarSettings();
+      const named = lookField
+        ? (await scanLooks(this.config.dataRoot)).find((l) =>
+          l.key === lookField
+        )
+        : null;
+      const look = named ??
+        (await getLook(this.config.dataRoot, settings.defaultLook));
+      const lookKey = look?.key ?? settings.defaultLook;
+      const avatarDir = lookDir(this.config.dataRoot, lookKey);
+
+      await Deno.mkdir(avatarDir, { recursive: true });
+      const safeExt = ext === "jpeg" ? "jpg" : ext;
+      const writeFiles = async (stem: string) => {
+        // A re-upload with a different extension shouldn't leave the old
+        // slot file lying around — each slot shows exactly one image.
+        for (const stale of ["jpg", "png", "webp"]) {
+          if (stale !== safeExt) {
+            await Deno.remove(join(avatarDir, `${stem}.${stale}`)).catch(
+              () => {},
+            );
+          }
+        }
+        await Deno.writeFile(
+          join(avatarDir, `${stem}.${safeExt}`),
+          new Uint8Array(await file.arrayBuffer()),
+        );
+      };
+      if (uploadType === "standin") {
+        await writeFiles("stand-in");
+        await writeLookManifest(this.config.dataRoot, lookKey, {
+          name: look?.name ?? lookKey,
+          source: "image",
+          description: look?.description ?? undefined,
+          vrmZoom: look?.vrmZoom,
+          vrmBrightness: look?.vrmBrightness,
+        });
+      } else if (uploadType === "mood" && moodTerm) {
+        const stem = moodVariant === null
+          ? `sprite-mood-${moodTerm}`
+          : `sprite-mood-${moodTerm}-${moodVariant}`;
+        await writeFiles(stem);
+      } else if (uploadType === "special" && specialTerm) {
+        if (isMotionClip) {
+          const stem = specialVariant === null
+            ? specialTerm
+            : `${specialTerm}-${specialVariant}`;
+          const specialsDir = join(avatarDir, "specials");
+          await Deno.mkdir(specialsDir, { recursive: true });
+          await Deno.writeFile(
+            join(specialsDir, `${stem}.${ext}`),
+            new Uint8Array(await file.arrayBuffer()),
+          );
+        } else {
+          const stem = specialVariant === null
+            ? `sprite-special-${specialTerm}`
+            : `sprite-special-${specialTerm}-${specialVariant}`;
+          await writeFiles(stem);
+        }
+      } else {
+        await writeFiles("sprite-neutral");
+        await writeLookManifest(this.config.dataRoot, lookKey, {
+          name: look?.name ?? lookKey,
+          source: "sprites",
+          description: look?.description ?? undefined,
+          emoteTrigger: look?.emoteTrigger ?? undefined,
+          emoteWindowLoops: look?.emoteWindowLoops ?? undefined,
+          emoteWindowSeconds: look?.emoteWindowSeconds ?? undefined,
+          vrmZoom: look?.vrmZoom,
+          vrmBrightness: look?.vrmBrightness,
+        });
+      }
+      invalidateLookCache();
+      await scanLooks(this.config.dataRoot);
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
+    // POST /api/avatar/model — upload the VRM model (.vrm only, ≤64 MB)
+    // into a look's directory. The ORIGINAL filename is kept (sanitized —
+    // provenance; the file is the file the author shipped) and replaces
+    // any other .vrm in the look: one model per look. Optional `look`
+    // field targets a non-active look.
+    if (method === "POST" && path === "/api/avatar/model") {
+      let file: File | null = null;
+      let lookField: string | null = null;
+      try {
+        const formData = await request.formData();
+        file = formData.get("file") as File | null;
+        const lf = formData.get("look");
+        if (typeof lf === "string" && lf.length > 0) lookField = lf;
+      } catch {
+        return new Response(
+          JSON.stringify({ error: "Invalid upload" }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const badRequest = (message: string) =>
+        new Response(JSON.stringify({ error: message }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (!file) return badRequest("No file provided");
+      const ext = (file.name.split(".").pop() ?? "").toLowerCase();
+      if (ext !== "vrm") {
+        return badRequest("Only .vrm model files are supported");
+      }
+      if (file.size > 64 * 1024 * 1024) {
+        return badRequest("Model exceeds 64 MB");
+      }
+      const settings = getAvatarSettings();
+      const named = lookField
+        ? (await scanLooks(this.config.dataRoot)).find((l) =>
+          l.key === lookField
+        )
+        : null;
+      const look = named ??
+        (await getLook(this.config.dataRoot, settings.defaultLook));
+      const lookKey = look?.key ?? settings.defaultLook;
+      const avatarDir = lookDir(this.config.dataRoot, lookKey);
+      await Deno.mkdir(avatarDir, { recursive: true });
+      const originalStem = (file.name.split(".").slice(0, -1).join(".") || "")
+        .toLowerCase().trim().replace(/[^a-z0-9._-]+/g, "-").replace(
+          /^-+|-+$/g,
+          "",
+        ) || "model";
+      const filename = `${originalStem}.vrm`;
+      // One model per look: remove the OTHER .vrm files, then land.
+      try {
+        for await (const entry of Deno.readDir(avatarDir)) {
+          if (
+            entry.isFile && entry.name.toLowerCase().endsWith(".vrm") &&
+            entry.name !== filename
+          ) {
+            await Deno.remove(join(avatarDir, entry.name)).catch(() => {});
+          }
+        }
+      } catch { /* fresh dir */ }
+      await Deno.writeFile(
+        join(avatarDir, filename),
+        new Uint8Array(await file.arrayBuffer()),
+      );
+      await writeLookManifest(this.config.dataRoot, lookKey, {
+        name: look?.name ?? lookKey,
+        source: "vrm",
+        description: look?.description ?? undefined,
+        vrmZoom: look?.vrmZoom,
+        vrmBrightness: look?.vrmBrightness,
+      });
+      invalidateLookCache();
+      await scanLooks(this.config.dataRoot);
+      return jsonResponse({ settings: getAvatarSettings() });
+    }
+
     if (method === "POST" && path === "/api/flux/start") {
       // Conversation-hosted consciousness: an optional { conversationId }
       // binds the Ego's dialogue to that conversation for this run.
@@ -4508,7 +6232,7 @@ export class Server {
     // POST /api/workspace/queries/:id/suspend — toast idle timer fired.
     // Resolves the blocked ask_origin_conversation / ask_user tool call so
     // OpenCode / entity can end its turn, then marks the session suspended.
-    // Query stays pending so the user can still answer via the FAB `!`.
+    // Query stays pending so the user can still answer from the workspace list.
     const wsSuspendQueryMatch = path.match(
       /^\/api\/workspace\/queries\/([^/]+)\/suspend$/,
     );
@@ -4641,6 +6365,20 @@ export class Server {
 
     if (method === "GET" && path === "/api/plugins") {
       return Response.json(await this.getPluginStatuses());
+    }
+
+    // ===== External MCP servers (the entity as client) =====
+
+    if (method === "GET" && path === "/api/mcp-servers") {
+      return await handleGetMcpServers(ctx);
+    }
+
+    if (method === "POST" && path === "/api/mcp-servers") {
+      return await handleSaveMcpServers(ctx, request);
+    }
+
+    if (method === "POST" && path === "/api/mcp-servers/test") {
+      return await handleTestMcpServer(ctx, request);
     }
 
     if (method === "POST" && path === "/api/plugin-manager/inspect-zip") {
@@ -4813,6 +6551,18 @@ export class Server {
     if (method === "POST" && clearGlitchedMatch) {
       const messageId = clearGlitchedMatch[1];
       return await handleClearGlitchedMessage(ctx, messageId, request);
+    }
+
+    // POST /api/messages/:id/retry-understanding — hear an audio clip again.
+    const retryUnderstandingMatch = path.match(
+      /^\/api\/messages\/([^/]+)\/retry-understanding$/,
+    );
+    if (method === "POST" && retryUnderstandingMatch) {
+      return await handleRetryUnderstanding(
+        ctx,
+        retryUnderstandingMatch[1],
+        request,
+      );
     }
 
     // PATCH /api/conversations/:id/title - Update title
@@ -5017,6 +6767,19 @@ export class Server {
       return await handleDeleteSignificantMemory(ctx, filename);
     }
 
+    // POST /api/memories/:granularity/:date/reroll - Regenerate a memory
+    // from its sources (must match before the plain save route)
+    const rerollMemoryMatch = path.match(
+      /^\/api\/memories\/(daily|weekly|monthly|yearly)\/([^/]+)\/reroll$/,
+    );
+    if (method === "POST" && rerollMemoryMatch) {
+      return await handleRerollMemory(
+        ctx,
+        rerollMemoryMatch[1],
+        decodeURIComponent(rerollMemoryMatch[2]),
+      );
+    }
+
     // POST /api/memories/:granularity/:date - Save edited memory
     const saveMemoryMatch = path.match(
       /^\/api\/memories\/(daily|weekly|monthly|yearly|significant)\/([^/]+)$/,
@@ -5211,6 +6974,23 @@ export class Server {
       return await handleSaveGeneralSettings(ctx, request);
     }
 
+    // GET /api/general-settings/font/file - The uploaded conversation font
+    if (
+      method === "GET" && path === "/api/general-settings/font/file"
+    ) {
+      return await handleServeChatFont(ctx, new URL(request.url));
+    }
+
+    // POST /api/general-settings/font - Upload the conversation font
+    if (method === "POST" && path === "/api/general-settings/font") {
+      return await handleUploadChatFont(ctx, request);
+    }
+
+    // DELETE /api/general-settings/font - Remove the uploaded font
+    if (method === "DELETE" && path === "/api/general-settings/font") {
+      return await handleDeleteChatFont(ctx);
+    }
+
     // ========================================
     // Situational Awareness Settings API Routes
     // ========================================
@@ -5272,6 +7052,11 @@ export class Server {
     // POST /api/llm-settings/set-active - Set active profile
     if (method === "POST" && path === "/api/llm-settings/set-active") {
       return await handleSetActiveProfile(ctx, request);
+    }
+
+    // POST /api/llm-settings/duplicate - Clone a profile (server-side credential copy)
+    if (method === "POST" && path === "/api/llm-settings/duplicate") {
+      return await handleDuplicateLLMProfile(ctx, request);
     }
 
     // ========================================
@@ -5466,6 +7251,60 @@ export class Server {
       return await handleSaveImageGenSlot(ctx, request);
     }
 
+    // POST /api/image-gen-settings/test - Generate a tiny test image through one generator
+    if (method === "POST" && path === "/api/image-gen-settings/test") {
+      return await handleTestImageGenConnection(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioning-test - Caption a tiny test image
+    if (
+      method === "POST" && path === "/api/image-gen-settings/captioning-test"
+    ) {
+      return await handleTestCaptioningConnection(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/duplicate - Clone a generator slot
+    if (method === "POST" && path === "/api/image-gen-settings/duplicate") {
+      return await handleDuplicateImageGenSlot(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioner - Upsert a captioner profile
+    if (method === "POST" && path === "/api/image-gen-settings/captioner") {
+      return await handleSaveCaptioner(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioner/activate - Set active captioner
+    if (
+      method === "POST" &&
+      path === "/api/image-gen-settings/captioner/activate"
+    ) {
+      return await handleActivateCaptioner(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioner/delete - Remove a captioner
+    if (
+      method === "POST" &&
+      path === "/api/image-gen-settings/captioner/delete"
+    ) {
+      return await handleDeleteCaptioner(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioner/duplicate - Clone a captioner
+    if (
+      method === "POST" &&
+      path === "/api/image-gen-settings/captioner/duplicate"
+    ) {
+      return await handleDuplicateCaptioner(ctx, request);
+    }
+
+    // POST /api/image-gen-settings/captioner/enabled - Auto-caption gate
+    if (
+      method === "POST" &&
+      path === "/api/image-gen-settings/captioner/enabled"
+    ) {
+      return await handleSetCaptioningEnabled(ctx, request);
+    }
+
     // POST /api/image-gen-settings/delete - Delete a single generator slot
     if (method === "POST" && path === "/api/image-gen-settings/delete") {
       return await handleDeleteImageGenSlot(ctx, request);
@@ -5504,9 +7343,52 @@ export class Server {
       return await handleUploadChatAttachment(ctx, request);
     }
 
-    // GET /api/gallery/images - List gallery images with pagination
+    // GET /api/gallery/images - List gallery images (thumbs source of truth)
     if (method === "GET" && path === "/api/gallery/images") {
       return await handleGalleryImages(ctx, request);
+    }
+
+    // POST /api/gallery/purge-uploads - Delete ALL upload full-size files
+    if (method === "POST" && path === "/api/gallery/purge-uploads") {
+      return await handlePurgeUploadFulls(ctx);
+    }
+
+    // GET/POST /api/image-library-settings - Library path + purge window
+    if (method === "GET" && path === "/api/image-library-settings") {
+      return await handleGetImageLibrarySettings(ctx);
+    }
+    if (method === "POST" && path === "/api/image-library-settings") {
+      return await handleSaveImageLibrarySettings(ctx, request);
+    }
+
+    // POST /api/image-library/verify - Pair thumbs against resolvable fulls
+    if (method === "POST" && path === "/api/image-library/verify") {
+      return await handleVerifyImageLibrary(ctx);
+    }
+
+    // ========================================
+    // Audio API Routes (audio clips, uploaded audio)
+    // ========================================
+
+    // POST /api/audio/clips - Store an audio clip or an uploaded audio file
+    if (method === "POST" && path === "/api/audio/clips") {
+      return await handleUploadAudio(ctx, request);
+    }
+
+    // GET /api/audio/status - Whether anything can hear clips (the mic)
+    if (method === "GET" && path === "/api/audio/status") {
+      return await handleAudioStatus(ctx);
+    }
+
+    // POST /api/audio/settings - Which listening service hears clips,
+    // and how long recordings are kept (an overlay)
+    if (method === "POST" && path === "/api/audio/settings") {
+      return await handleSaveAudioSettings(ctx, request);
+    }
+
+    // POST /api/audio/purge - Remove every clip and upload now
+    if (method === "POST" && path === "/api/audio/purge") {
+      return await handlePurgeAudio(ctx);
     }
 
     // ========================================
@@ -5521,6 +7403,11 @@ export class Server {
     // POST /api/tools-settings - Save tools settings
     if (method === "POST" && path === "/api/tools-settings") {
       return await handleSaveToolsSettings(ctx, request);
+    }
+
+    // POST /api/tools-settings/toggle - Switch one tool on or off (an overlay)
+    if (method === "POST" && path === "/api/tools-settings/toggle") {
+      return await handleToggleTool(ctx, request);
     }
 
     // POST /api/custom-tools/upload - Upload a custom tool .js file
@@ -5628,17 +7515,31 @@ export class Server {
       return await handleAdminAddInstanceSuffix(ctx, body);
     }
 
-    // POST /api/admin/entity-data/export - Export entity data as zip
-    if (method === "POST" && path === "/api/admin/entity-data/export") {
+    // GET /api/admin/entity-data/export/sizes - What each export part holds
+    if (method === "GET" && path === "/api/admin/entity-data/export/sizes") {
+      return await handleAdminEntityDataExportSizes(ctx);
+    }
+
+    // /api/admin/entity-data/export?parts=entity,media,settings - One archive
+    // with the asked-for parts, streamed. POST is the launcher's backup; GET
+    // is the browser's own download, which streams to disk in every browser.
+    if (
+      (method === "POST" || method === "GET") &&
+      path === "/api/admin/entity-data/export"
+    ) {
       const url = new URL(request.url);
       const skipEntityCore = url.searchParams.get("partial") === "1";
-      return await handleAdminEntityDataExport(ctx, skipEntityCore);
+      return await handleAdminEntityDataExport(
+        ctx,
+        parseParts(url.searchParams.get("parts")),
+        skipEntityCore,
+        method,
+      );
     }
 
     // POST /api/admin/entity-data/import - Import entity data from zip
     if (method === "POST" && path === "/api/admin/entity-data/import") {
-      const body = await request.arrayBuffer();
-      return await handleAdminEntityDataImport(ctx, new Uint8Array(body));
+      return handleAdminEntityDataImport(ctx, request);
     }
 
     // POST /api/admin/entity-data/restore-conversations - Restore conversations from JSON
@@ -5708,6 +7609,12 @@ export class Server {
     const pulseTriggerMatch = path.match(/^\/api\/pulses\/([^/]+)\/trigger$/);
     if (method === "POST" && pulseTriggerMatch) {
       return await handleTriggerPulse(ctx, pulseTriggerMatch[1], request);
+    }
+
+    // POST /api/pulses/:id/toggle - Flip enabled from the list view
+    const pulseToggleMatch = path.match(/^\/api\/pulses\/([^/]+)\/toggle$/);
+    if (method === "POST" && pulseToggleMatch) {
+      return await handleTogglePulse(ctx, pulseToggleMatch[1]);
     }
 
     // POST /api/pulses/:id/stop - Abort a running Pulse
@@ -5792,6 +7699,48 @@ export class Server {
       return await handlePushUnsubscribe(ctx, request);
     }
 
+    // ========================================
+    // Desktop Notification Routes
+    // ========================================
+
+    // GET /api/notifications/settings - Toggle state
+    if (method === "GET" && path === "/api/notifications/settings") {
+      return await handleGetNotificationSettings(ctx);
+    }
+
+    // POST /api/notifications/settings - Persist toggles
+    if (method === "POST" && path === "/api/notifications/settings") {
+      return await handleSaveNotificationSettings(ctx, request);
+    }
+
+    // POST /api/notifications/test - Send a test push
+    if (method === "POST" && path === "/api/notifications/test") {
+      return await handleNotificationTest(ctx);
+    }
+
+    // GET/POST /api/remote-access - secure remote access (tailscale serve)
+    if (method === "GET" && path === "/api/remote-access") {
+      const state = await getRemoteAccessState(this.config.port ?? 3000);
+      return jsonResponse(state);
+    }
+    if (method === "POST" && path === "/api/remote-access") {
+      const body = await request.json() as { enabled?: boolean };
+      const state = await setRemoteAccessEnabled(
+        this.config.dataRoot,
+        this.config.port ?? 3000,
+        body.enabled === true,
+      );
+      return jsonResponse(state);
+    }
+
+    // GET/POST /api/vault-settings - Obsidian integration toggle
+    if (method === "GET" && path === "/api/vault-settings") {
+      return handleGetVaultSettings(ctx);
+    }
+    if (method === "POST" && path === "/api/vault-settings") {
+      return await handleSaveVaultSettings(ctx, request);
+    }
+
     // 404 for unknown API routes
     return new Response(
       JSON.stringify({ error: "API endpoint not found" }),
@@ -5813,6 +7762,7 @@ export class Server {
     method: string,
     path: string,
     url?: URL,
+    request?: Request,
   ): Promise<Response> {
     // Only allow GET for static files
     if (method !== "GET") {
@@ -6072,7 +8022,16 @@ export class Server {
 
     // GET /fragments/settings/vault - Vault management fragment
     if (path === "/fragments/settings/vault") {
-      return handleVaultFragment(ctx);
+      return await handleVaultFragment(ctx, url ?? new URL("http://localhost"));
+    }
+
+    // GET /fragments/settings/vault/list - filtered list region (search box /
+    // tag chips swap this). MUST match before the :id pattern below.
+    if (path === "/fragments/settings/vault/list") {
+      return await handleVaultListFragment(
+        ctx,
+        url ?? new URL("http://localhost"),
+      );
     }
 
     // GET /fragments/settings/vault/:id - Vault document detail fragment
@@ -6250,6 +8209,28 @@ export class Server {
       return handleVisionGeneratorsFragment(ctx);
     }
 
+    // GET /fragments/settings/vision/captioning - Legacy captioning editor
+    // path — now opens the ACTIVE captioner's editor (or a fresh one).
+    if (path === "/fragments/settings/vision/captioning") {
+      return handleVisionCaptionerFragment(
+        ctx,
+        ctx.getImageGenSettings().activeCaptionerId,
+      );
+    }
+
+    // GET /fragments/settings/vision/captioner/new - New captioner profile
+    if (path === "/fragments/settings/vision/captioner/new") {
+      return handleVisionCaptionerFragment(ctx, null);
+    }
+
+    // GET /fragments/settings/vision/captioner/:id - Captioner editor
+    const visionCaptionerMatch = path.match(
+      /^\/fragments\/settings\/vision\/captioner\/([^/]+)$/,
+    );
+    if (visionCaptionerMatch) {
+      return handleVisionCaptionerFragment(ctx, visionCaptionerMatch[1]);
+    }
+
     // GET /fragments/settings/vision/anchors - Anchors tab content
     if (path === "/fragments/settings/vision/anchors") {
       return handleVisionAnchorsFragment(ctx);
@@ -6288,6 +8269,87 @@ export class Server {
       return handleServeImageFile(ctx, path);
     }
 
+    // Serve audio clips, uploaded audio and the entity's clips from
+    // .psycheros/audio/ — with byte ranges, which <audio> asks for.
+    if (path.startsWith("/audio/")) {
+      return await handleServeAudio(
+        ctx,
+        request ?? new Request("http://localhost/audio/"),
+        path,
+      );
+    }
+
+    // Serve motion clips from .psycheros/avatar/animations/ (flat, .bvh
+    // / .vrma — checked BEFORE the parent prefix, which would 403 the
+    // subpath). Manifest URLs carry ?v=<mtime> so a replaced file is a
+    // NEW cache key; the long cache is safe.
+    if (path.startsWith("/avatar-assets/animations/")) {
+      const filename = path.slice("/avatar-assets/animations/".length);
+      const ext = filename.split(".").pop()?.toLowerCase();
+      if (!/^[A-Za-z0-9._-]+$/.test(filename) || !ext || ext === filename) {
+        return new Response("Not found", { status: 404 });
+      }
+      if (ext !== "bvh" && ext !== "vrma") {
+        return new Response("Not found", { status: 404 });
+      }
+      try {
+        const data = await Deno.readFile(
+          join(
+            this.config.dataRoot,
+            ".psycheros",
+            "avatar",
+            "animations",
+            filename,
+          ),
+        );
+        return new Response(data, {
+          headers: {
+            "Content-Type": ext === "vrma"
+              ? "model/gltf-binary"
+              : "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=86400",
+          },
+        });
+      } catch {
+        return new Response("Not found", { status: 404 });
+      }
+    }
+
+    // Serve avatar images from .psycheros/avatar/
+    if (path.startsWith("/avatar-assets/")) {
+      return handleServeImageFile(ctx, path);
+    }
+
+    // Serve scene images from .psycheros/scenes/ (long-cached; URLs carry
+    // an mtime version so a replaced image busts the cache — scenes.ts
+    // builds them).
+    {
+      const stageAssetMatch = path.match(
+        /^\/stage-assets\/scenes\/([a-z0-9-]+)\/([A-Za-z0-9._-]+)$/,
+      );
+      if (stageAssetMatch) {
+        const [, key, file] = stageAssetMatch;
+        const ext = (file.split(".").pop() ?? "").toLowerCase();
+        if (!["jpg", "jpeg", "png", "webp"].includes(ext)) {
+          return new Response("Not found", { status: 404 });
+        }
+        try {
+          const data = await Deno.readFile(
+            join(sceneDir(this.config.dataRoot, key), file),
+          );
+          return new Response(data, {
+            headers: {
+              "Content-Type": `image/${ext === "jpg" ? "jpeg" : ext}`,
+              "Cache-Control": "public, max-age=31536000, immutable",
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        } catch {
+          return new Response("Not found", { status: 404 });
+        }
+      }
+    }
+
     // GET /fragments/settings/tools - Tools settings UI fragment
     if (path === "/fragments/settings/tools") {
       return handleToolsSettingsFragment(ctx);
@@ -6317,6 +8379,27 @@ export class Server {
       );
     }
 
+    // GET /fragments/settings/plugins/list — Plugins tab panel (tab swap)
+    if (path === "/fragments/settings/plugins/list") {
+      const { renderPluginsTabPanel } = await import("./templates.ts");
+      return new Response(
+        renderPluginsTabPanel(
+          await this.getPluginStatuses(),
+          await this.pluginInstaller.listUnmanagedCustomTools(),
+        ),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    // GET /fragments/settings/plugins/mcp — MCP Servers tab panel
+    if (path === "/fragments/settings/plugins/mcp") {
+      const { renderMcpServersTab } = await import("./templates.ts");
+      return new Response(
+        renderMcpServersTab(await getMcpServersViewModel(ctx)),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
     // GET /fragments/settings/flux — Flux nervous-system settings card.
     if (path === "/fragments/settings/flux") {
       const { renderFluxSettings } = await import("./templates.ts");
@@ -6332,6 +8415,158 @@ export class Server {
           this.fluxManager !== null,
           profiles,
           this.llmProfileSettings.activeProfileId ?? null,
+        ),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    // GET /fragments/settings/avatar — Avatar display settings card.
+    if (path === "/fragments/settings/avatar") {
+      const { renderAvatarSettings } = await import("./templates.ts");
+      const modelOnDisk =
+        (await moodModelOnDisk(this.config.dataRoot, "int8")) ||
+        (await moodModelOnDisk(this.config.dataRoot, "fp32"));
+      return new Response(
+        renderAvatarSettings(
+          this.avatarSettings,
+          await scanLooks(this.config.dataRoot),
+          modelOnDisk,
+          null,
+          this.pluginManager.declaredAvatarSources(),
+        ),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    // GET /fragments/settings/stage (+ /stage/avatar — the tab row's own
+    // target; the tab buttons never worked without it) — the Stage card's
+    // Avatar tab. The legacy /fragments/settings/avatar path renders the
+    // same view.
+    if (
+      path === "/fragments/settings/stage" ||
+      path === "/fragments/settings/stage/avatar"
+    ) {
+      const { renderAvatarSettings } = await import("./templates.ts");
+      const modelOnDisk =
+        (await moodModelOnDisk(this.config.dataRoot, "int8")) ||
+        (await moodModelOnDisk(this.config.dataRoot, "fp32"));
+      const looks = await scanLooks(this.config.dataRoot);
+      return new Response(
+        renderAvatarSettings(
+          this.avatarSettings,
+          looks,
+          modelOnDisk,
+          // The shared library section renders when any 3D look exists.
+          looks.some((l) => l.source === "vrm")
+            ? await listMotionPool(this.config.dataRoot, "shared")
+            : null,
+          this.pluginManager.declaredAvatarSources(),
+        ),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    // GET /fragments/settings/stage/scenes — the Scenes tab (the scene
+    // library hub).
+    if (path === "/fragments/settings/stage/scenes") {
+      const { renderScenesSettings } = await import("./templates.ts");
+      return new Response(
+        renderScenesSettings(
+          getScenes(),
+          getStageGlobals(),
+          (this.imageGenSettings?.generators ?? []).filter((g) => g.enabled),
+        ),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+
+    // GET /fragments/settings/stage/scenes/new — create mode. GET
+    // /fragments/settings/stage/scenes/:key — one scene's edit sub-view
+    // (the look-edit-view pattern).
+    const sceneViewMatch = path.match(
+      /^\/fragments\/settings\/stage\/scenes\/([a-z0-9-]+)$/,
+    );
+    if (sceneViewMatch) {
+      const key = sceneViewMatch[1] === "new" ? null : sceneViewMatch[1];
+      const { renderSceneEditView } = await import("./templates.ts");
+      const scene = key ? await getScene(this.config.dataRoot, key) : null;
+      if (key && !scene) return new Response("Not Found", { status: 404 });
+      return new Response(renderSceneEditView(scene), {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    // GET /fragments/settings/avatar/looks/new — create mode (the same
+    // edit view, no key yet). GET /fragments/settings/avatar/looks/:key —
+    // one look's edit sub-view (the LLM-profile-edit pattern; the hub
+    // lives on the main avatar settings page).
+    const lookViewMatch = path.match(
+      /^\/fragments\/settings\/avatar\/looks\/([a-z0-9-]+)$/,
+    );
+    if (lookViewMatch) {
+      const key = lookViewMatch[1] === "new" ? null : lookViewMatch[1];
+      const { renderLookEditView } = await import("./templates.ts");
+      const look = key ? await getLook(this.config.dataRoot, key) : null;
+      if (key && !look) return new Response("Not Found", { status: 404 });
+      // Custom sources: the declaring plugin owns the look's ASSETS
+      // section (rendered inline). Disabled or missing plugin → a quiet
+      // explanatory note instead.
+      let pluginSection = "";
+      if (look && !["image", "sprites", "vrm"].includes(look.source)) {
+        const declared = this.pluginManager
+          .declaredAvatarSources()
+          .find((d) => d.source === look.source);
+        const note = (text: string) =>
+          `<section class="theme-section"><p class="theme-section-desc">${text}</p></section>`;
+        if (!declared) {
+          pluginSection = note(
+            `No installed plugin declares the source "${look.source}" — its renderer can't load.`,
+          );
+        } else if (!declared.enabled) {
+          pluginSection = note(
+            `The ${declared.pluginName} plugin is disabled — enable it in Plugins to manage this look's assets and render it.`,
+          );
+        } else {
+          const services = this.pluginManager.getServices(
+            declared.pluginId,
+          );
+          // A plugin that exports no lookFragment keeps a look's setup
+          // with the plugin — nothing of the look's is here to upload.
+          const html = services && declared.hasLookFragment
+            ? await this.pluginManager.renderLookFragment(
+              look.source,
+              look,
+              {
+                statePath: services.statePath,
+                env: services.env,
+                targetElementId: `look-${look.key}-plugin`,
+              },
+            )
+            : null;
+          pluginSection = html ??
+            note(
+              declared.hasLookFragment
+                ? `The ${declared.pluginName} plugin doesn't render a section for this look.`
+                : `The ${declared.pluginName} plugin keeps this look's setup with the plugin — there are no files to manage here.`,
+            );
+        }
+      }
+      return new Response(
+        renderLookEditView(
+          look,
+          look !== null &&
+            look.key === getAvatarSettingsGlobals().defaultLook,
+          pluginSection,
+          // Every declared source: the enabled ones join the create
+          // form, and all of them name a look's medium.
+          this.pluginManager.declaredAvatarSources(),
+          // The snapshot reference (anchor.<ext>), probed at render —
+          // not a scan asset.
+          look ? await findLookAnchor(this.config.dataRoot, look.key) : null,
+          // The Animations section's manifest (vrm looks only).
+          look?.source === "vrm"
+            ? await listMotionPool(this.config.dataRoot, look.key)
+            : null,
         ),
         { headers: { "Content-Type": "text/html; charset=utf-8" } },
       );
@@ -6498,22 +8733,48 @@ export class Server {
       );
     }
 
-    // GET /fragments/settings/voice - Voice profile hub
+    // GET /fragments/settings/voice - The Audio settings page, on its
+    // first tab
     if (path === "/fragments/settings/voice") {
-      return handleVoiceSettingsHubFragment(ctx);
+      return await handleAudioSettingsFragment(ctx, "profiles", true);
     }
 
-    // GET /fragments/settings/voice/new - New voice profile form
+    // GET /fragments/settings/voice/<tab> - One tab of the Audio settings
+    // (what a tab click swaps in)
+    const audioTabMatch = path.match(
+      /^\/fragments\/settings\/voice\/(profiles|calls|clips)$/,
+    );
+    if (audioTabMatch) {
+      return await handleAudioSettingsFragment(
+        ctx,
+        audioTabMatch[1] as "profiles" | "calls" | "clips",
+      );
+    }
+
+    // GET /fragments/settings/voice/listening/new - New listening service
+    if (path === "/fragments/settings/voice/listening/new") {
+      return handleListeningEditFragment(ctx, null);
+    }
+
+    // GET /fragments/settings/voice/listening/:id - Edit a listening service
+    const listeningMatch = path.match(
+      /^\/fragments\/settings\/voice\/listening\/([^/]+)$/,
+    );
+    if (listeningMatch) {
+      return handleListeningEditFragment(ctx, listeningMatch[1]);
+    }
+
+    // GET /fragments/settings/voice/new - New voice
     if (path === "/fragments/settings/voice/new") {
-      return handleVoiceProfileEditFragment(ctx, null);
+      return handleVoiceEditFragment(ctx, null);
     }
 
-    // GET /fragments/settings/voice/:id - Edit voice profile
+    // GET /fragments/settings/voice/:id - Edit a voice
     const voiceProfileMatch = path.match(
       /^\/fragments\/settings\/voice\/([^/]+)$/,
     );
     if (voiceProfileMatch) {
-      return handleVoiceProfileEditFragment(ctx, voiceProfileMatch[1]);
+      return handleVoiceEditFragment(ctx, voiceProfileMatch[1]);
     }
 
     // GET /backgrounds/:filename - Serve background image files

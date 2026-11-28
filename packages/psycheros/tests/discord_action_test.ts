@@ -64,11 +64,11 @@ async function withCapturedFetch(
 
 Deno.test("act_in_discord sends content + image via multipart with nonce", async () => {
   const root = await Deno.makeTempDir({ prefix: "psycheros-action-" });
-  await Deno.mkdir(join(root, ".psycheros", "generated-images"), {
+  await Deno.mkdir(join(root, "image-library", "generated"), {
     recursive: true,
   });
   await Deno.writeFile(
-    join(root, ".psycheros", "generated-images", "x.png"),
+    join(root, "image-library", "generated", "x_full.png"),
     new Uint8Array([1, 2, 3, 4]),
   );
   const ctx = makeContext(root);
@@ -110,11 +110,11 @@ Deno.test("act_in_discord sends content + image via multipart with nonce", async
 
 Deno.test("act_in_discord image-only action and per-action nonce keys", async () => {
   const root = await Deno.makeTempDir({ prefix: "psycheros-action-" });
-  await Deno.mkdir(join(root, ".psycheros", "generated-images"), {
+  await Deno.mkdir(join(root, "image-library", "generated"), {
     recursive: true,
   });
   await Deno.writeFile(
-    join(root, ".psycheros", "generated-images", "y.png"),
+    join(root, "image-library", "generated", "y.png"),
     new Uint8Array([9]),
   );
   const ctx = makeContext(root);
@@ -143,7 +143,7 @@ Deno.test("act_in_discord image-only action and per-action nonce keys", async ()
 
 Deno.test("act_in_discord rejects traversal and bad paths without sending", async () => {
   const root = await Deno.makeTempDir({ prefix: "psycheros-action-" });
-  await Deno.mkdir(join(root, ".psycheros", "generated-images"), {
+  await Deno.mkdir(join(root, "image-library", "generated"), {
     recursive: true,
   });
   const ctx = makeContext(root);

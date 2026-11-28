@@ -208,8 +208,21 @@ export class Tier1Store {
     }
   }
 
+  private closed = false;
+
+  /** A stopped manager's pass resumed after close — named so the log
+   *  greps, instead of SQLite's bare code-21 misuse error. */
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error(
+        "tier-1 store is closed — a stopped manager's pass resumed after Flux stop",
+      );
+    }
+  }
+
   /** Close the database connection. */
   close(): void {
+    this.closed = true;
     this.stopCleanupTimer();
     try {
       this.db.close();
@@ -224,6 +237,7 @@ export class Tier1Store {
 
   /** Insert an observation. Embedding is serialized to a BLOB. */
   insert(observation: FluxObservation): void {
+    this.assertOpen();
     this.db.exec(
       `INSERT INTO flux_observations
         (id, timestamp, source_organ_id, source_organ_ids, content, salience, embedding, tags, promoted)
@@ -246,6 +260,7 @@ export class Tier1Store {
 
   /** Mark an observation as promoted (so the filter doesn't re-scan it). */
   markPromoted(id: string): void {
+    this.assertOpen();
     this.db.exec(
       `UPDATE flux_observations SET promoted = 1 WHERE id = ?`,
       [id],
@@ -262,6 +277,7 @@ export class Tier1Store {
     endISO: string,
     limit = 1000,
   ): FluxObservation[] {
+    this.assertOpen();
     const stmt = this.db.prepare(
       `SELECT * FROM flux_observations
        WHERE timestamp >= ? AND timestamp <= ?
@@ -282,6 +298,7 @@ export class Tier1Store {
     sinceISO: string,
     filter?: SourceFilter,
   ): FluxObservation[] {
+    this.assertOpen();
     const sc = sourceClause(filter);
     const stmt = this.db.prepare(
       `SELECT * FROM flux_observations
@@ -301,6 +318,7 @@ export class Tier1Store {
    * Pass `{ excludeSource: "reverie" }` for noticing-only.
    */
   queryMostRecent(limit: number, filter?: SourceFilter): FluxObservation[] {
+    this.assertOpen();
     const sc = sourceClause(filter);
     const stmt = this.db.prepare(
       `SELECT * FROM flux_observations
@@ -325,6 +343,7 @@ export class Tier1Store {
     sinceISO: string,
     filter?: SourceFilter,
   ): FluxObservation[] {
+    this.assertOpen();
     const sc = sourceClause(filter);
     const stmt = this.db.prepare(
       `SELECT * FROM flux_observations
@@ -341,6 +360,7 @@ export class Tier1Store {
 
   /** Count of observations since a timestamp (or all, when omitted). */
   count(sinceISO?: string): number {
+    this.assertOpen();
     const stmt = sinceISO
       ? this.db.prepare(
         `SELECT COUNT(*) as n FROM flux_observations WHERE timestamp >= ?`,
@@ -371,6 +391,7 @@ export class Tier1Store {
     limit = 10,
     filter?: SourceFilter,
   ): FluxObservation[] {
+    this.assertOpen();
     const sc = sourceClause(filter);
     const stmt = this.db.prepare(
       `SELECT * FROM flux_observations
@@ -403,6 +424,7 @@ export class Tier1Store {
    * Called from the cleanup timer.
    */
   cleanup(maxAgeDays: number): number {
+    this.assertOpen();
     const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
     this.db.exec(
       `DELETE FROM flux_observations WHERE timestamp < ?`,
@@ -419,6 +441,7 @@ export class Tier1Store {
    * Returns the count removed.
    */
   clear(): number {
+    this.assertOpen();
     this.db.exec(`DELETE FROM flux_observations`);
     return this.db.changes;
   }

@@ -8,7 +8,7 @@
 export type VaultScope = "global" | "chat";
 
 /** Source of a vault document */
-export type VaultSource = "upload" | "entity";
+export type VaultSource = "upload" | "entity" | "obsidian";
 
 /** Supported file types for vault uploads */
 export const SUPPORTED_VAULT_TYPES = [
@@ -35,6 +35,8 @@ export interface VaultDocument {
   chunkCount: number;
   source: VaultSource;
   enabled: boolean;
+  /** User/entity-assigned tags (DB-side only — the .md file stays verbatim). */
+  tags: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -53,6 +55,9 @@ export interface VaultChunk {
 export interface VaultSearchResult {
   chunk: VaultChunk;
   documentTitle: string;
+  /** Document-level dates — the entity's time sense for vault material. */
+  documentCreatedAt?: string;
+  documentUpdatedAt?: string;
   score: number;
 }
 
@@ -67,6 +72,9 @@ export interface VaultCreateOptions {
   scope: VaultScope;
   conversationId?: string;
   title?: string;
+  tags?: string[];
+  /** Defaults to "entity"; reconciliation adopts external notes as "obsidian". */
+  source?: VaultSource;
 }
 
 /** Options for searching the vault */
