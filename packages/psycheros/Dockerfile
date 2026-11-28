@@ -128,6 +128,10 @@ RUN deno eval "\
     j.nodeModulesDir = 'auto'; j.vendor = true; \
     Deno.writeTextFileSync('/app/deno.json', JSON.stringify(j, null, 2) + '\n');"
 
+# onnxruntime-node's postinstall side-loads a CUDA EP tarball whose URL is
+# dead for the locked version; Psycheros uses CPU inference, so skip the
+# side-load (the check workflow sets the same env for the same reason).
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 # Install all dependencies into local node_modules/ directories
 RUN cd /app/packages/psycheros && deno install --entrypoint src/main.ts \
     && cd /app/packages/entity-core && deno install --entrypoint src/mod.ts

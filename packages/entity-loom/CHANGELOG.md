@@ -22,6 +22,12 @@ All notable changes to entity-loom are documented here. The format follows
 
 - macOS `__dirname` resolution via `fromFileUrl`
 
+## [0.4.3] - 2026-11-28
+
+### Changed
+
+- The entity is they/them throughout the Loom docs.
+
 ## [0.4.2] - 2026-10-25
 
 ### Changed
