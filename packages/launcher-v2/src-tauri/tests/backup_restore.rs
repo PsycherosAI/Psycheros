@@ -162,7 +162,10 @@ fn backup_writes_zip_to_downloads_and_restore_returns_data() {
     //    scope for this test, which is about validating the
     //    launcher's IPC + http layer.
     let psycheros = PsycherosChild::spawn(port, daemon_data.path());
-    psycheros.wait_ready(Duration::from_secs(45));
+    // 120s: CI runners (esp. Windows) occasionally take >45s for the Deno
+// sidecar to boot + bind — the 45s deadline flaked on windows-latest
+// (2026-11-28, missed by 0.24s).
+psycheros.wait_ready(Duration::from_secs(120));
 
     // ── Backup. The blocking variant takes no args; it reads port
     //    from launcher config and writes to PSYCHEROS_DOWNLOAD_DIR.
