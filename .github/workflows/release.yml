@@ -142,7 +142,7 @@ jobs:
     # packages/launcher-v2/docs/supervisors.md).
     if: github.repository == 'PsycherosAI/Psycheros' && startsWith(github.ref_name, 'launcher-v2-v')
     name: launcher-v2 (macOS)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
 

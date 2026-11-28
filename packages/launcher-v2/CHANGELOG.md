@@ -5,6 +5,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/). It is pre-1.0 until
 cross-platform supervisors ship.
 
+## [0.2.50] - 2026-11-28
+
+> CI-only release: no app changes. GitHub retired the macOS 14 runner image (Nov
+> 2), so the 0.2.49 fixes' installers are cut from this tag instead — built on a
+> supported macOS runner (macOS 15). Same content as 0.2.49.
+
+### Changed
+
+- CI now builds and smoke-tests on the macOS 15 runner image.
+
 ## [0.2.49] - 2026-10-26
 
 ### Fixed

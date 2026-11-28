@@ -81,7 +81,7 @@ jobs:
   launcher-v2-macos:
     name: launcher-v2 cargo + smoke (macOS)
     if: github.repository == 'PsycherosAI/Psycheros'
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
 
