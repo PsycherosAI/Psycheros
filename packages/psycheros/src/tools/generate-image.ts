@@ -133,104 +133,23 @@ export function withSnapshotOption(def: typeof generateImageTool.definition) {
 // =============================================================================
 
 /**
- * OpenRouter model families that only emit image output. Requesting
- * `modalities: ["image", "text"]` against one of these fails on the provider
- * side (observed locally as a 404 for Flux). I match by substring on the model
- * id so vendor rebranding (e.g. `black-forest-labs/flux.2-max`) still hits.
+ * OpenRouter serves its image models on the Images endpoint. The chat
+ * endpoint answers 404 for the image-only ones ("… is an image generation
+ * model and cannot be used with the chat/completions endpoint"), and every
+ * model `GET /api/v1/images/models` lists works here — the Gemini and GPT
+ * image models among them. Don't add a chat path back.
  */
-const OPENROUTER_IMAGE_ONLY_PATTERNS = [
-  "black-forest-labs", // Flux
-  "flux",
-  "sourceful",
-  "recraft",
-  "mai-image", // Microsoft MAI Image
-  "grok-imagine",
-  "seedream",
-];
-
-export function isOpenRouterImageOnlyModel(model: string): boolean {
-  const lower = model.toLowerCase();
-  return OPENROUTER_IMAGE_ONLY_PATTERNS.some((p) => lower.includes(p));
-}
 
 /**
- * Normalize a user-pasted OpenRouter base URL. I strip trailing slashes and a
- * trailing `/chat/completions` so that pasting the full endpoint — a common
- * copy-paste mistake — does not double the path into
- * `…/chat/completions/chat/completions`.
+ * Normalize a user-pasted OpenRouter base URL. I strip trailing slashes and
+ * a trailing endpoint path (`/chat/completions`, `/images`) so that pasting
+ * the full endpoint — a common copy-paste mistake — does not double the
+ * path.
  */
 export function normalizeOpenRouterBaseUrl(raw: string): string {
   return raw.trim()
     .replace(/\/+$/, "")
-    .replace(/\/chat\/completions\/?$/i, "");
-}
-
-/**
- * Extract image data from an OpenRouter chat completions response.
- * The response `content` may be:
- *   - An array of content parts: [{ type: "image_url", image_url: { url: "data:..." } }, ...]
- *   - A string containing a data URI or markdown image
- *   - A string with no image (error)
- */
-function extractImageFromContent(
-  content: unknown,
-): { imageData: string; mediaType: string } {
-  // Handle content as array of parts (standard for image-generating models)
-  if (Array.isArray(content)) {
-    for (const part of content) {
-      if (part?.type === "image_url" && part.image_url?.url) {
-        const url = part.image_url.url;
-        // Base64 data URI
-        const dataMatch = url.match(/^data:(image\/\w+);base64,(.+)$/);
-        if (dataMatch) {
-          return { imageData: dataMatch[2], mediaType: dataMatch[1] };
-        }
-        // Remote URL — download it
-        // (handled after the loop below)
-      }
-      // Also handle inlineData (some providers return this format through OpenRouter)
-      if (part?.inlineData && !part.thought) {
-        return {
-          imageData: (part.inlineData as { data: string }).data,
-          mediaType: (part.inlineData as { mimeType?: string }).mimeType ||
-            "image/png",
-        };
-      }
-    }
-    // If no base64 data URI found, check for remote URLs in image_url parts
-    for (const part of content) {
-      if (part?.type === "image_url" && part.image_url?.url) {
-        const url = String(part.image_url.url);
-        if (url.startsWith("http")) {
-          // Return a marker that the caller should fetch
-          throw new Error(`OpenRouter returned a remote image URL: ${url}`);
-        }
-      }
-    }
-    throw new Error("OpenRouter response content array contained no image");
-  }
-
-  // Handle content as string
-  if (typeof content === "string") {
-    // Check for base64 data URI
-    const base64Match = content.match(
-      /data:image\/(\w+);base64,([A-Za-z0-9+/=]+)/,
-    );
-    if (base64Match) {
-      return {
-        imageData: base64Match[2],
-        mediaType: `image/${base64Match[1]}`,
-      };
-    }
-    // Check for markdown image syntax
-    const urlMatch = content.match(/!\[.*?\]\((https?:\/\/[^\s)]+)\)/);
-    if (urlMatch) {
-      throw new Error(`OpenRouter returned a remote image URL: ${urlMatch[1]}`);
-    }
-    throw new Error("OpenRouter response text did not contain an image");
-  }
-
-  throw new Error("OpenRouter returned no content in the response");
+    .replace(/\/(chat\/completions|images(?:\/generations)?)\/?$/i, "");
 }
 
 async function generateViaOpenRouter(
@@ -254,34 +173,19 @@ async function generateViaOpenRouter(
     "Authorization": `Bearer ${sanitizeHeaderValue(settings.apiKey)}`,
   };
 
-  // Build user message content — include reference images inline
-  const messageContent: Array<
-    { type: string; text?: string; image_url?: { url: string } }
-  > = [];
-
-  for (const img of anchorImages) {
-    messageContent.push({
-      type: "image_url",
-      image_url: { url: `data:${img.mediaType};base64,${img.data}` },
-    });
-  }
-
-  if (userImage) {
-    messageContent.push({
-      type: "image_url",
-      image_url: {
-        url: `data:${userImage.mediaType};base64,${userImage.data}`,
-      },
-    });
-  }
-
-  if (inputImage) {
-    messageContent.push({
-      type: "image_url",
-      image_url: {
-        url: `data:${inputImage.mediaType};base64,${inputImage.data}`,
-      },
-    });
+  // Reference images ride as data URLs — the anchors first, then the
+  // user's image, then the one being iterated on.
+  const inputReferences: Array<{
+    type: "image_url";
+    image_url: { url: string };
+  }> = [];
+  for (const img of [...anchorImages, userImage, inputImage]) {
+    if (img) {
+      inputReferences.push({
+        type: "image_url",
+        image_url: { url: `data:${img.mediaType};base64,${img.data}` },
+      });
+    }
   }
 
   // Build text part — fold in negative prompt if present
@@ -289,32 +193,24 @@ async function generateViaOpenRouter(
   if (negativePrompt) {
     textPrompt += `\n\nStyle requirements: avoid ${negativePrompt}.`;
   }
-  messageContent.push({ type: "text", text: textPrompt });
 
   const params = config.settings.params;
   const aspectRatio = params.aspect_ratio ||
     mapToAspectRatio(params.width, params.height);
   const imageSize = mapToImageSize(params.width);
 
-  const imageConfig: Record<string, string> = {
-    aspect_ratio: aspectRatio,
-  };
-  if (imageSize !== "1K") {
-    imageConfig.image_size = imageSize;
-  }
-
-  const modalities = isOpenRouterImageOnlyModel(settings.model)
-    ? ["image"]
-    : ["image", "text"];
-
+  // The size rides even for models that list none: OpenRouter accepts it
+  // without refusing (verified against the live endpoint on a Recraft and
+  // an OpenAI model) — never hold it back at the default tier.
   const body: Record<string, unknown> = {
     model: settings.model,
-    messages: [{ role: "user", content: messageContent }],
-    modalities,
-    image_config: imageConfig,
+    prompt: textPrompt,
+    aspect_ratio: aspectRatio,
+    resolution: imageSize,
   };
+  if (inputReferences.length) body.input_references = inputReferences;
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
+  const response = await fetch(`${baseUrl}/images`, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
@@ -325,74 +221,37 @@ async function generateViaOpenRouter(
     throw new Error(`OpenRouter API error (${response.status}): ${errorText}`);
   }
 
-  const chatData = await response.json() as Record<string, unknown>;
-
-  const choices = chatData.choices as
-    | Array<Record<string, unknown>>
-    | undefined;
-  const message = choices?.[0]?.message as Record<string, unknown> | undefined;
-
-  // OpenRouter returns images in message.images[] (not message.content)
-  // Format: [{ type: "image_url", image_url: { url: "data:image/png;base64,..." } }]
-  const images = message?.images as Array<Record<string, unknown>> | undefined;
-  if (images && images.length > 0) {
-    const imgUrl = images[0]?.image_url as Record<string, string> | undefined;
-    if (imgUrl?.url) {
-      const url = imgUrl.url;
-      const dataMatch = url.match(/^data:(image\/\w+);base64,(.+)$/);
-      if (dataMatch) {
-        return { imageData: dataMatch[2], mediaType: dataMatch[1] };
-      }
-      if (url.startsWith("http")) {
-        const imgResponse = await fetch(url);
-        if (imgResponse.ok) {
-          const buffer = await imgResponse.arrayBuffer();
-          const base64 = uint8ToBase64(new Uint8Array(buffer));
-          const contentType = imgResponse.headers.get("content-type") ||
-            "image/png";
-          return { imageData: base64, mediaType: contentType };
-        }
-      }
-    }
+  const data = (await response.json() as { data?: unknown }).data;
+  const first = Array.isArray(data)
+    ? data[0] as Record<string, unknown>
+    : undefined;
+  if (typeof first?.b64_json === "string" && first.b64_json) {
+    return {
+      imageData: first.b64_json,
+      mediaType: typeof first.media_type === "string" && first.media_type
+        ? first.media_type
+        : "image/png",
+    };
   }
-
-  // Fallback: check message.content (some models/providers may return it there)
-  const content = message?.content;
-
-  // Log what we received for debugging when image extraction fails
-  console.error(
-    `[ImageGen] OpenRouter: no image in message.images[]. ` +
-      `content type=${typeof content}, hasImages=${
-        !!images && images.length > 0
-      }. ` +
-      `message keys=${message ? Object.keys(message).join(",") : "undefined"}`,
-  );
-  if (typeof content === "string") {
-    console.error(
-      `[ImageGen] OpenRouter content (first 200 chars): ${
-        content.slice(0, 200)
-      }`,
+  if (typeof first?.url === "string" && first.url.startsWith("http")) {
+    const imgResponse = await fetch(first.url);
+    if (imgResponse.ok) {
+      const buffer = await imgResponse.arrayBuffer();
+      return {
+        imageData: uint8ToBase64(new Uint8Array(buffer)),
+        mediaType: imgResponse.headers.get("content-type") || "image/png",
+      };
+    }
+    throw new Error(
+      `OpenRouter returned an image URL that did not download (HTTP ${imgResponse.status}).`,
     );
   }
-
-  try {
-    return extractImageFromContent(content);
-  } catch (err) {
-    // If the error message contains a remote URL, try to download it
-    const urlMatch = err instanceof Error &&
-      err.message.match(/remote image URL: (https?:\/\/[^\s]+)/);
-    if (urlMatch) {
-      const imgResponse = await fetch(urlMatch[1]);
-      if (imgResponse.ok) {
-        const buffer = await imgResponse.arrayBuffer();
-        const base64 = uint8ToBase64(new Uint8Array(buffer));
-        const contentType = imgResponse.headers.get("content-type") ||
-          "image/png";
-        return { imageData: base64, mediaType: contentType };
-      }
-    }
-    throw err;
-  }
+  console.error(
+    `[ImageGen] OpenRouter: no image in the response. data entries=${
+      Array.isArray(data) ? data.length : 0
+    }, keys=${first ? Object.keys(first).join(",") : "none"}`,
+  );
+  throw new Error("OpenRouter returned no image in the response");
 }
 
 // =============================================================================

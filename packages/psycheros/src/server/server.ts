@@ -431,7 +431,6 @@ import {
 } from "../workspace/mod.ts";
 import { initBackupService } from "../backup/mod.ts";
 import {
-  clipVoice,
   getDefaultVoiceSettings,
   loadVoiceSettings,
   saveVoiceSettings,
@@ -3466,10 +3465,7 @@ export class Server {
     if (this.imageGenSettings.captioners.length > 0) {
       autoEnabled.push("describe_image");
     }
-    if (ttsConfigured(clipVoice(this.voiceSettings))) {
-      autoEnabled.push("audio_clip");
-      // look_closer disabled — kept for repurposing (see registry.ts)
-    }
+    // look_closer disabled — kept for repurposing (see registry.ts)
 
     // Resolve the final enabled list
     const enabledNames = getEnabledToolNames(
@@ -5025,7 +5021,7 @@ export class Server {
         // Store not up (early boot) — an empty stage, never an error.
         return jsonResponse({
           state: { scene: null, variation: null, lighting: null },
-          scenesEnabled: true,
+          scenesEnabled: false,
           chatGlassBlur: DEFAULT_CHAT_GLASS_BLUR,
           chatGlassTint: DEFAULT_CHAT_GLASS_TINT,
         });

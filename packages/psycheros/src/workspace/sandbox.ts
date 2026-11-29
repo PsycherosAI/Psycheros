@@ -273,6 +273,20 @@ export function buildBwrapArgv(input: {
     ? ["--bind", runtimeDir, runtimeDir]
     : [];
 
+  // Where the resolved OpenCode binary lives, narrowed to its first path
+  // segment under $HOME (the bind-site comment below has the reasoning).
+  // Undefined for system-wide installs, and skipped for the curl install,
+  // which has its own bind.
+  const binaryDir = dirname(input.binary);
+  const binaryHomeRoot = binaryDir.startsWith(`${home}/`)
+    ? `${home}/${binaryDir.slice(home.length + 1).split("/")[0]}`
+    : undefined;
+  const binaryHomeRootArgs =
+    binaryHomeRoot && binaryHomeRoot !== opencodeInstall &&
+      dirExistsSync(binaryHomeRoot)
+      ? ["--ro-bind", binaryHomeRoot, binaryHomeRoot]
+      : [];
+
   return {
     binary: "bwrap",
     args: [
@@ -305,33 +319,35 @@ export function buildBwrapArgv(input: {
       ...(input.workdir ? ["--bind", input.workdir, input.workdir] : []),
       // System paths needed for OpenCode to actually run — without these,
       // the sandbox is so minimal that even spawning bash/node fails.
-      // Read-only: the workspace can read system binaries but can't modify them.
-      "--ro-bind",
-      "/usr",
-      "/usr",
-      "--ro-bind",
-      "/lib",
-      "/lib",
-      "--ro-bind",
-      "/lib64",
-      "/lib64",
-      "--ro-bind",
-      "/bin",
-      "/bin",
-      "--ro-bind",
-      "/sbin",
-      "/sbin",
-      "--ro-bind",
-      "/etc",
-      "/etc",
-      // /var and /run — needed for TLS certs, system sockets, runtime state.
-      // Without these, opencode hangs at startup (no error, just stuck).
-      "--ro-bind",
-      "/var",
-      "/var",
-      "--ro-bind",
-      "/run",
-      "/run",
+      // Read-only: the workspace can read system binaries but can't modify
+      // them. Each is bound only when it exists: bwrap hard-fails on a
+      // missing bind source, and layouts differ — musl distros and some
+      // Debian/Arch installs carry no /lib64 (or /sbin) at all.
+      ...[
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/bin",
+        "/sbin",
+        "/etc",
+        // /var and /run — needed for TLS certs, system sockets, runtime
+        // state. Without these, opencode hangs at startup (no error, just
+        // stuck).
+        "/var",
+        "/run",
+      ].flatMap((p) => (dirExistsSync(p) ? ["--ro-bind", p, p] : [])),
+      // The resolved OpenCode binary must itself be visible inside the
+      // namespace — exec fails with a bare "No such file or directory"
+      // otherwise. The curl install (~/.opencode/bin) arrives through the
+      // install-dir bind below and system-wide installs through /usr; an
+      // npm per-user prefix (e.g. ~/.local/bin, an nvm bin dir) arrives
+      // through neither. Bind the binary's first path segment under $HOME
+      // — wide enough for npm's bin shim and its package tree, which share
+      // it — and only then: overlaps double-bind, and per-user dirs belong
+      // to the dedicated binds below. It sits BEFORE those so their later
+      // rw binds keep winning over this ro one (bwrap layers later binds
+      // over earlier overlapping ones).
+      ...binaryHomeRootArgs,
       // OpenCode per-user install paths under $HOME — bound when present
       // (see opencodeHomeArgs above).
       ...opencodeHomeArgs,

@@ -14328,8 +14328,9 @@ export async function handleAudioSettingsFragment(
       usage: await audioUsage(ctx.dataRoot),
       mainModelTakesAudio: active?.acceptsAudio === true,
       mainModelName: active?.name ?? "",
-      // The audio_clip tool's own switch, as Settings > Tools holds it.
-      clipTool: ctx.getToolSettings().toolOverrides["audio_clip"] ?? true,
+      // The audio_clip tool's own switch, as Settings > Tools holds it —
+      // off until it is turned on.
+      clipTool: ctx.getToolSettings().toolOverrides["audio_clip"] ?? false,
     },
   }, shell);
   return new Response(html, {

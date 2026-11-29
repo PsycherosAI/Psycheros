@@ -148,7 +148,9 @@ function clampInstructions(value: unknown): string {
 
 export async function loadStageSettings(root: string): Promise<StageGlobals> {
   const defaults: StageGlobals = {
-    scenesEnabled: true,
+    // Opt-in (the avatar `enabled` pattern): on only when the Stage switch
+    // was turned on.
+    scenesEnabled: false,
     chatGlassBlur: DEFAULT_CHAT_GLASS_BLUR,
     chatGlassTint: DEFAULT_CHAT_GLASS_TINT,
     imageGeneratorId: null,
@@ -168,7 +170,7 @@ export async function loadStageSettings(root: string): Promise<StageGlobals> {
       typeof parsed.scenesEnabled === "boolean"
     ) {
       return {
-        scenesEnabled: parsed.scenesEnabled !== false,
+        scenesEnabled: parsed.scenesEnabled === true,
         chatGlassBlur: clampDial(
           parsed.chatGlassBlur,
           MAX_CHAT_GLASS_BLUR,

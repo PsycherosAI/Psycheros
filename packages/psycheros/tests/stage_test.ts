@@ -64,6 +64,12 @@ function makeDataRoot(): { dataRoot: string; cleanup: () => void } {
   };
 }
 
+/** Scenes are off until the Stage switch is turned on — the staging tests
+ * run on an install that turned it on. */
+async function scenesOn(root: string) {
+  return { ...await loadStageSettings(root), scenesEnabled: true };
+}
+
 /** A 1×1 PNG — the smallest file that satisfies the image-extension scan. */
 const PX_PNG = new Uint8Array([
   0x89,
@@ -165,7 +171,7 @@ async function initStage(
     description: "Night sky over the city.",
   });
   await writeImage(dataRoot, "rooftop", baseImageName("png"));
-  await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+  await initStageStore(dataRoot, await scenesOn(dataRoot));
 }
 
 const LIGHTS_ATTR =
@@ -509,13 +515,69 @@ Deno.test("stanza: unstaged says so; staged carries name, variation, and vocabul
   }
 });
 
+Deno.test("scenes are off until the Stage switch is turned on", async () => {
+  const { dataRoot, cleanup } = makeDataRoot();
+  invalidateSceneCache();
+  try {
+    // A fresh install, and one whose settings file never recorded the
+    // switch, start off; only an explicit true is on.
+    const file = join(dataRoot, ".psycheros", "stage-settings.json");
+    assertEquals((await loadStageSettings(dataRoot)).scenesEnabled, false);
+    await Deno.mkdir(join(dataRoot, ".psycheros"), { recursive: true });
+    await Deno.writeTextFile(file, JSON.stringify({ chatGlassTint: 10 }));
+    assertEquals(
+      (await loadStageSettings(dataRoot)).scenesEnabled,
+      false,
+      "a file that never recorded the switch",
+    );
+    await Deno.writeTextFile(file, JSON.stringify({ scenesEnabled: true }));
+    assertEquals((await loadStageSettings(dataRoot)).scenesEnabled, true);
+    await Deno.writeTextFile(file, JSON.stringify({ scenesEnabled: false }));
+    assertEquals((await loadStageSettings(dataRoot)).scenesEnabled, false);
+
+    // Scenes installed and a generator configured, switch off: no tool,
+    // no stanza — the switch outranks both.
+    await writeSceneManifest(dataRoot, "rooftop", {
+      name: "Rooftop",
+      description: "Night sky over the city.",
+    });
+    await writeImage(dataRoot, "rooftop", baseImageName("png"));
+    await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+    await scanScenes(dataRoot);
+    const view = () =>
+      sceneTool.visibleIn?.({
+        conversationId: "conv",
+        db: {} as never,
+        config: { imageGenSettings: fakeGenerators("a1") } as never,
+      });
+    await setConversationScene("conv", "rooftop", null);
+    assertEquals(view(), false, "the tool is not offered while off");
+    assertEquals(buildSceneStanza("conv"), undefined);
+
+    // Turned on: the tool is offered, and the staging was waiting all along.
+    await setStageDials({ scenesEnabled: true });
+    assertEquals(view(), true);
+    assertEquals(
+      buildSceneStanza("conv"),
+      `  <scene name="Rooftop" ${LIGHTS_ATTR}>\n    Night sky over the city.\n  </scene>`,
+    );
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(file)).scenesEnabled,
+      true,
+    );
+  } finally {
+    invalidateSceneCache();
+    cleanup();
+  }
+});
+
 Deno.test("create: generator resolution, fallback wording, visibility gate", async () => {
   const { dataRoot, cleanup } = makeDataRoot();
   invalidateSceneCache();
   try {
     // Bare store — NO scenes: the visibility gate's generator arm is the
     // thing under test.
-    await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+    await initStageStore(dataRoot, await scenesOn(dataRoot));
 
     // No generators configured → the entity's answer is the plain
     // capability fact (the owner's wording), not an error.
@@ -892,7 +954,7 @@ Deno.test("the scene tool runs on generator-configured, scene-less installs", as
   const { dataRoot, cleanup } = makeDataRoot();
   invalidateSceneCache();
   try {
-    await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+    await initStageStore(dataRoot, await scenesOn(dataRoot));
     // No scenes on disk; the visibility predicate's generator fallback is
     // what offers the tool — the EXECUTION gate must evaluate the same
     // world (the executor context, config included). A rebuilt no-config
@@ -993,7 +1055,7 @@ Deno.test("scene detail: the stanza shows the lived-in text when staged", async 
       },
     });
     await writeImage(dataRoot, "lake", baseImageName("png"));
-    await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+    await initStageStore(dataRoot, await scenesOn(dataRoot));
     await scanScenes(dataRoot);
 
     // Base staged: the scene's detail is the body (the index line is the

@@ -175,6 +175,48 @@ Deno.test("sandbox: OpenCode 2's helper-binary cache is bound, and made first; n
   }
 });
 
+Deno.test("sandbox: no bind names a source the machine lacks, and a per-user npm install is brought in", () => {
+  const home = Deno.makeTempDirSync({ prefix: "psycheros-oc-binds-" });
+  const previous = Deno.env.get("HOME");
+  Deno.env.set("HOME", home);
+  try {
+    // npm's per-user prefix: a bin shim with its package tree under ~/.local.
+    const binDir = join(home, ".local", "bin");
+    Deno.mkdirSync(binDir, { recursive: true });
+    // The caller ensures the sandbox and the project exist before the wrap
+    // is built — build them here so every bind source in the argv is real.
+    Deno.mkdirSync(join(home, "sbx"), { recursive: true });
+    Deno.mkdirSync(join(home, "proj"), { recursive: true });
+
+    const args = buildBwrapArgv({
+      sandboxPath: join(home, "sbx"),
+      projectRoot: join(home, "proj"),
+      binary: join(binDir, "opencode"),
+      args: ["run"],
+      opencodeMajor: 2,
+    }).args;
+
+    // Every bind source exists. bwrap refuses to start otherwise, and
+    // distributions differ: musl and some Debian/Arch layouts have no
+    // /lib64 at all — a session died at spawn on exactly that.
+    for (const [, src] of binds(args)) {
+      assertEquals(existsSync(src), true, `missing bind source: ${src}`);
+    }
+
+    // The binary's first segment under $HOME is bound, so the npm shim and
+    // its tree (~/.local) can execute inside the namespace.
+    const local = join(home, ".local");
+    assertEquals(
+      binds(args).some(([, src, dst]) => src === local && dst === local),
+      true,
+    );
+  } finally {
+    if (previous === undefined) Deno.env.delete("HOME");
+    else Deno.env.set("HOME", previous);
+    Deno.removeSync(home, { recursive: true });
+  }
+});
+
 Deno.test("spawn: the working directory is the one given, whatever the daemon's is", async () => {
   const dir = Deno.makeTempDirSync({ prefix: "psycheros-oc-cwd-" });
   try {

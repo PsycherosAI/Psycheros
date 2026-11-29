@@ -55,6 +55,7 @@ import {
   wavToPcm16,
 } from "../src/audio/mod.ts";
 import { DBClient } from "../src/db/client.ts";
+import { getEnabledToolNames } from "../src/tools/tools-settings.ts";
 import type { LLMConnectionProfile } from "../src/llm/mod.ts";
 import {
   applyVoiceSettingsPatch,
@@ -1858,6 +1859,33 @@ Deno.test("audio_clip: what cannot be spoken comes back as an error, and nothing
   }
 });
 
+Deno.test("audio_clip: off until it is switched on", () => {
+  const names = ["audio_clip", "web_search"];
+  assertEquals(
+    getEnabledToolNames({ toolOverrides: {} }, names, [], []),
+    ["web_search"],
+    "a fresh install does not offer it",
+  );
+  assertEquals(
+    getEnabledToolNames(
+      { toolOverrides: { audio_clip: true } },
+      names,
+      [],
+      [],
+    ),
+    ["audio_clip", "web_search"],
+  );
+  assertEquals(
+    getEnabledToolNames(
+      { toolOverrides: { audio_clip: false } },
+      names,
+      [],
+      [],
+    ),
+    ["web_search"],
+  );
+});
+
 Deno.test("audio_clip: offered only where it can be heard and made", async () => {
   const root = await tempRoot("psycheros-audio-visibility-");
   const db = new DBClient(join(root, ".psycheros", "psycheros.db"));
@@ -1975,11 +2003,11 @@ Deno.test("route: the Audio settings page — Profiles, Calls and Clips", async 
     assertStringIncludes(clips, `<option value="0">Never</option>`);
     assertStringIncludes(clips, "No recordings are stored right now");
     assertStringIncludes(clips, "like generated images");
-    // Clips from the entity: the audio_clip tool's switch (on until the
-    // person turns it off) and the voice its clips are spoken in.
+    // Clips from the entity: the audio_clip tool's switch (off until the
+    // person turns it on) and the voice its clips are spoken in.
     assertStringIncludes(
       clips,
-      `id="clip-tool-enabled" role="switch" aria-label="Enable audio_clips tool, allows entity to send audio clips" checked onchange="toggleClipTool()"`,
+      `id="clip-tool-enabled" role="switch" aria-label="Enable audio_clips tool, allows entity to send audio clips" onchange="toggleClipTool()"`,
     );
     assertStringIncludes(clips, "Voice for entity's audio clips");
     // One section: the tool's switch and its voice sit inside "Audio clips
@@ -2070,15 +2098,22 @@ Deno.test("route: the Audio settings page — Profiles, Calls and Clips", async 
       on,
       "Press and hold the Send button in the chat bar to record an audio clip; when released the clip is attached to your message.",
     );
-    // The audio_clip tool switched off elsewhere reads as off here too.
-    const switchedOff = routeCtx(root, db, {
-      getVoiceSettings: () => voice,
-      getToolSettings: () => ({ toolOverrides: { audio_clip: false } }),
-    });
+    // The audio_clip tool's switch reads as it is stored: off until it is
+    // turned on, on once it is.
+    const clipSwitch = async (audio_clip: boolean) =>
+      await handleAudioSettingsFragment(
+        routeCtx(root, db, {
+          getVoiceSettings: () => voice,
+          getToolSettings: () => ({ toolOverrides: { audio_clip } }),
+        }),
+        "clips",
+      ).then((r) => r.text());
     assertStringIncludes(
-      await handleAudioSettingsFragment(switchedOff, "clips").then((r) =>
-        r.text()
-      ),
+      await clipSwitch(true),
+      `id="clip-tool-enabled" role="switch" aria-label="Enable audio_clips tool, allows entity to send audio clips" checked onchange="toggleClipTool()"`,
+    );
+    assertStringIncludes(
+      await clipSwitch(false),
       `id="clip-tool-enabled" role="switch" aria-label="Enable audio_clips tool, allows entity to send audio clips" onchange="toggleClipTool()"`,
     );
     // On, but nothing picked: the tab says why holding Send would record nothing.

@@ -10118,7 +10118,7 @@ export function renderImageGenSlotSettings(
             <label for="ig-or-model">Model</label>
             <input type="text" id="ig-or-model" class="input-field llm-input" value="${
     escapeHtml(orSettings?.model || "")
-  }" placeholder="openai/dall-e-3">
+  }" placeholder="openai/gpt-image-2">
           </div>
           <div class="llm-field">
             <label for="ig-or-baseurl">Base URL</label>

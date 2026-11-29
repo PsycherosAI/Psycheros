@@ -225,10 +225,11 @@ behaviour — was split.
   user `message_id` stream event carries `html` for an audio message.
 - `MessageMetadata.audio: { path, filePath, text, durationMs }`.
 - Tool `audio_clip({ text })`, speaking in `clipVoice(settings)` — the Clips
-  tab's pick, else the voice calls use. Its switch is stored as
-  `toolOverrides.audio_clip`; `POST /api/tools-settings/toggle` changes one tool
-  without re-posting the whole map. `ChatInputAudioPart` joins
-  `ChatContentPart`.
+  tab's pick, else the voice calls use. Off until the person turns it on (owner,
+  2026-11-28: in `DEFAULT_DISABLED_TOOLS`, never auto-enabled — a set-up voice
+  is not a choice). Its switch is stored as `toolOverrides.audio_clip`;
+  `POST /api/tools-settings/toggle` changes one tool without re-posting the
+  whole map. `ChatInputAudioPart` joins `ChatContentPart`.
 - Scheduled job `audio.purge` (`23 4 * * *`).
 
 ## Test plan

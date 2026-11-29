@@ -53,6 +53,8 @@ export const DEFAULT_DISABLED_TOOLS: ReadonlySet<string> = new Set([
   "workspace",
   // ask_user only meaningful in engaged workspace; enable alongside workspace.
   "ask_user",
+  // The entity's audio clips are opt-in: the Clips tab's switch.
+  "audio_clip",
 ]);
 
 /** Tools that are deprecated and hidden from both the UI and the LLM. Kept in AVAILABLE_TOOLS for potential resurrection. */

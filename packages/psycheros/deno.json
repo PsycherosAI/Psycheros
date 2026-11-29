@@ -1,6 +1,6 @@
 {
   "name": "@psycheros/daemon",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "exports": "./src/main.ts",
   "imports": {
     "marked": "npm:marked@^15",

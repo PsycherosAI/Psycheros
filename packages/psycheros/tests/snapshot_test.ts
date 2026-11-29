@@ -164,7 +164,11 @@ async function seed(
     defaultLook: "default",
   });
   await scanLooks(dataRoot);
-  await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+  // Scenes are off until the Stage switch is turned on; these tests stage.
+  await initStageStore(dataRoot, {
+    ...await loadStageSettings(dataRoot),
+    scenesEnabled: true,
+  });
   await scanScenes(dataRoot);
 }
 

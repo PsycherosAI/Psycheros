@@ -111,8 +111,8 @@ A scene is a backdrop for a conversation. You see the image; the entity reads
 the place as text and directs it themselves — staging a scene, switching
 variations, adjusting the lighting — with their `scene` tool, per conversation.
 A staged scene holds until they reset it, and wherever nothing is staged, your
-theme background shows. The scene tool's toggle is on the Scenes tab (on by
-default).
+theme background shows. Scenes start off: turn on **Enable scene tool and
+entity's awareness of scenes** on the Scenes tab (Settings > Stage) to use them.
 
 #### Scene Library
 

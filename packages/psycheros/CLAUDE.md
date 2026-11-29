@@ -1263,7 +1263,9 @@ Traps:
   conversations held by a live call. It speaks with `clipVoice(settings)` — the
   Clips tab's pick, else the voice calls use — and is offered only when that
   voice is set up. Its on/off switch lives on the Clips tab as well as Settings
-  > Tools (one stored switch, `toolOverrides.audio_clip`);
+  > Tools (one stored switch, `toolOverrides.audio_clip`), and the tool is **off
+  > until the person turns it on** — it sits in `DEFAULT_DISABLED_TOOLS` and is
+  > never auto-enabled, a set-up voice included (owner, 2026-11-28);
   > `POST /api/tools-settings/toggle` changes one tool — don't re-post the whole
   > map to flip one.
 
@@ -1410,8 +1412,9 @@ unchanged). Entity-directed, per-conversation scene backdrops. Design + phasing
   never an error. **There is NO global default scene** — unstaged everywhere is
   the user's theme background (owner's ruling 2026-11-15; an `everywhere:true`
   tool param shipped for a day and was removed — don't reintroduce it). The
-  **The scenes master switch (`scenesEnabled`, default true — the avatar
-  `enabled` pattern) gates the scene tool AND the SA stanza AND the client stage
+  **The scenes master switch (`scenesEnabled`, default false — the avatar
+  `enabled` pattern; on only when the Stage switch is turned on, owner
+  2026-11-28) gates the scene tool AND the SA stanza AND the client stage
   layer** (state endpoint returns empty when off); disabling erases nothing. The
   store's globals are DISPLAY settings only (`.psycheros/stage-settings.json`:
   the frosted-conversation dials + the scene image generator pick) — a display
