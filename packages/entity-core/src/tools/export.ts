@@ -86,10 +86,16 @@ export function createEntityExportHandler(
         const memories = await store.listMemories(granularity);
         const folder = zip.folder(`entity-core/memories/${granularity}`)!;
         for (const memory of memories) {
-          // Reconstruct filename
+          // Reconstruct filename. Significant memories live on disk as
+          // {date}_{slug}.md and the slug MUST survive the round trip: a
+          // bare-date significant file is malformed (listMemories quarantines
+          // it), and same-date memories would overwrite each other inside
+          // the zip. Weekly/monthly/yearly are legitimately bare-date.
           let filename: string;
           if (granularity === "daily" && memory.sourceInstance) {
             filename = `${memory.date}_${memory.sourceInstance}.md`;
+          } else if (granularity === "significant" && memory.slug) {
+            filename = `${memory.date}_${memory.slug}.md`;
           } else {
             filename = `${memory.date}.md`;
           }

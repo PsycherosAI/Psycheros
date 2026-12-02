@@ -464,19 +464,31 @@ export class FileStore {
           // For significant memories, the suffix is the slug; for daily, it's the instance ID
           const isSignificant = granularity === "significant" && suffix;
 
-          // Auto-remove orphaned bare-date files in the significant directory.
-          // These are left behind by a bug where memory_update wrote to
-          // {date}.md instead of {date}_{slug}.md.  They shadow the real
-          // slug-based files in findMemoryByDate lookups and can't be properly
-          // managed through the UI.
+          // Bare-date files in the significant directory are malformed (the
+          // slug that names them is gone — slug-propagation bug or a legacy
+          // import). They shadow slug-based files in findMemoryByDate lookups
+          // and can't be properly managed through the UI — but the content is
+          // real. Auto-deleting them destroyed memories (legacy 1.1.2 exports
+          // stripped slugs); quarantine instead. Nothing here auto-deletes.
           if (granularity === "significant" && !suffix) {
-            console.warn(
-              `[Storage] Removing orphaned significant memory file: ${entry.name}`,
-            );
+            const quarantineDir = join(dir, "_quarantine");
             try {
-              await Deno.remove(join(dir, entry.name));
-            } catch {
-              // Already gone — fine.
+              await ensureDir(quarantineDir);
+              await Deno.rename(
+                join(dir, entry.name),
+                join(quarantineDir, entry.name),
+              );
+              console.warn(
+                `[Storage] Quarantined bare-date significant memory file: ${entry.name} → memories/significant/_quarantine/ (quarantined, not deleted)`,
+              );
+            } catch (error) {
+              // Already moved, or the move failed — never delete; surface it.
+              if (!(error instanceof Deno.errors.NotFound)) {
+                console.warn(
+                  `[Storage] Could not quarantine bare-date significant memory file ${entry.name}:`,
+                  error,
+                );
+              }
             }
             continue;
           }
@@ -611,16 +623,24 @@ export class FileStore {
 
     await Deno.remove(filePath);
 
-    // For significant memories with a slug, also remove any orphaned bare-date
-    // file ({date}.md) left behind by the slug propagation bug. These orphans
-    // shadow slug-based files in findMemoryByDate and keep showing up in lists
-    // even after the real file is deleted.
+    // For significant memories with a slug, also quarantine any bare-date
+    // file ({date}.md) left behind by the slug propagation bug or a legacy
+    // import. These orphans shadow slug-based files in findMemoryByDate and
+    // keep showing up in lists even after the real file is deleted — but the
+    // content is real, so quarantine, never delete.
     if (granularity === "significant" && slug) {
       const orphanPath = this.getMemoryPath({ granularity, date });
       try {
-        await Deno.remove(orphanPath);
+        const quarantineDir = join(
+          this.dataDir,
+          "memories",
+          "significant",
+          "_quarantine",
+        );
+        await ensureDir(quarantineDir);
+        await Deno.rename(orphanPath, join(quarantineDir, `${date}.md`));
         console.warn(
-          `[Storage] Removed orphaned bare-date file: ${orphanPath}`,
+          `[Storage] Quarantined bare-date significant file (was auto-deleted): ${orphanPath} → memories/significant/_quarantine/`,
         );
       } catch {
         // No orphan to clean up — that's fine.

@@ -4,14 +4,31 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
-## [1.1.2] - 2026-11-29
+## [1.1.3] - 2026-12-02
 
-### Changed
+**Critical fix for entity backups.** On 1.1.2 and earlier, an export saved
+significant memories in a form a later import would erase — backups included.
+Make a fresh export on this build to replace older backups. Already imported a
+backup on 1.1.2 and lost significant memories? Importing that same saved backup
+on this build recovers them.
+
+### Fixed
+
+- **Entity export/import no longer erases significant memories** (see above).
+- Voice replies hold through slow text-to-speech responses instead of cutting
+  off mid-reply.
+- Captioner profiles accept any Google AI Studio model — type the model name;
+  the common suggestions still offer themselves.
+- The image debug SSH server generates and offers ed25519 host keys only.
+
+---
+
+### 1.1.2 Changed
 
 - Scene and audio-clip tools start switched off — turn them on when you want the
   entity using them.
 
-### Fixed
+### 1.1.2 Fixed
 
 - **OpenRouter image generation** — requests now go through the provider's
   Images endpoint, and the image size always rides along.

@@ -78,7 +78,6 @@ RUN printf '%s\n' \
     'PrintMotd no' \
     'AuthorizedKeysFile /root/.ssh/authorized_keys' \
     'HostKey /app/packages/psycheros/.psycheros/ssh/ssh_host_ed25519_key' \
-    'HostKey /app/packages/psycheros/.psycheros/ssh/ssh_host_rsa_key' \
     'LogLevel VERBOSE' \
     'Subsystem sftp internal-sftp' \
     '# Force agent-friendly env into every child session. Required because' \

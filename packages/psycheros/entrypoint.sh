@@ -84,14 +84,10 @@ if [ "$SSH_ENABLED" = "true" ] || [ "$SSH_ENABLED" = "1" ] || [ "$SSH_ENABLED" =
     echo "[Entrypoint] SSH: PSYCHEROS_SSH_ENABLED=true but no authorized keys found." >&2
     echo "[Entrypoint] SSH: set PSYCHEROS_SSH_AUTHORIZED_KEYS or mount $AUTH_KEYS_FILE. Skipping sshd." >&2
   else
-    # Generate persistent host keys on first run.
+    # Generate the persistent ed25519 host key on first run.
     if [ ! -f "$SSH_KEY_DIR/ssh_host_ed25519_key" ]; then
       ssh-keygen -q -t ed25519 -N '' -f "$SSH_KEY_DIR/ssh_host_ed25519_key"
       echo "[Entrypoint] SSH: generated ed25519 host key"
-    fi
-    if [ ! -f "$SSH_KEY_DIR/ssh_host_rsa_key" ]; then
-      ssh-keygen -q -t rsa -b 4096 -N '' -f "$SSH_KEY_DIR/ssh_host_rsa_key"
-      echo "[Entrypoint] SSH: generated rsa host key"
     fi
     chmod 600 "$SSH_KEY_DIR"/ssh_host_*_key
     chmod 644 "$SSH_KEY_DIR"/ssh_host_*_key.pub

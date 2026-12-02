@@ -9619,24 +9619,16 @@ export function renderVisionCaptionerPage(
         </div>
         <div class="llm-field">
           <label for="cap-gemini-model">Model</label>
-          <select id="cap-gemini-model" class="input-field llm-input">
-            <option value="gemini-2.5-flash" ${
-    (c.settings.gemini?.model || "") === "gemini-2.5-flash" ? "selected" : ""
-  }>gemini-2.5-flash</option>
-            <option value="gemini-2.5-flash-lite" ${
-    (c.settings.gemini?.model || "") === "gemini-2.5-flash-lite"
-      ? "selected"
-      : ""
-  }>gemini-2.5-flash-lite</option>
-            <option value="gemini-2.5-pro" ${
-    (c.settings.gemini?.model || "") === "gemini-2.5-pro" ? "selected" : ""
-  }>gemini-2.5-pro</option>
-            <option value="gemini-3-flash-preview" ${
-    (c.settings.gemini?.model || "") === "gemini-3-flash-preview"
-      ? "selected"
-      : ""
-  }>gemini-3-flash-preview</option>
-          </select>
+          <input type="text" id="cap-gemini-model" class="input-field llm-input" list="cap-gemini-model-options" value="${
+    escapeHtml(c.settings.gemini?.model || "gemini-2.5-flash")
+  }" placeholder="gemini-2.5-flash">
+          <datalist id="cap-gemini-model-options">
+            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+            <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+          </datalist>
+          <p class="settings-note">Free text — any Google AI Studio vision model; the suggestions are just the common ones.</p>
         </div>
       </div>
 

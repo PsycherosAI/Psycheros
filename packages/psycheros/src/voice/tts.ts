@@ -57,7 +57,10 @@ export type PCMAudioChunk = Uint8Array;
  * failure mode B). The timer covers CONNECT + HEADERS only — streamed
  * audio bodies legitimately run long, so it clears the moment the
  * response arrives. */
-const TTS_FETCH_TIMEOUT_MS = 10_000;
+// 25s: sized for degraded-provider days (2026-12-02: MiniMax took 10-20s to
+// open the stream at p90; a 10s guard aborted half of all replies) while
+// still catching truly hung requests within one retry cycle.
+const TTS_FETCH_TIMEOUT_MS = 25_000;
 async function fetchWithHeaderTimeout(
   input: string,
   init: RequestInit,

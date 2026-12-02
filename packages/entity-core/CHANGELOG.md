@@ -4,6 +4,16 @@ All notable changes to entity-core are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this package follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-02
+
+**Export/import can no longer destroy significant memories.** Past exports saved
+significant memories under names the store later deleted on import — backups
+carried the flaw themselves. Exports now keep every significant memory's name,
+imports of older export packages recover those memories under recovered names,
+and malformed significant-memory files are quarantined, never deleted. If an
+earlier import already erased significant memories, importing the saved backup
+on this build brings them back.
+
 ## [1.0.0] - 2026-11-28
 
 entity-core's first stable release: the self MCP server behind Psycheros

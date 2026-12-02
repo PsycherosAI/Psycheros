@@ -210,12 +210,33 @@ export function createEntityImportHandler(
 
           // Restore from zip — iterate the full file map and filter by prefix
           // (JSZip folder().files returns ALL entries, not just the subfolder)
+          let recoveredBareDate = 0;
           for (const [filename, file] of Object.entries(zip.files)) {
             if (file.dir || !filename.startsWith(prefix)) continue;
             const basename = filename.slice(prefix.length);
             if (!basename || basename.includes("/")) continue;
+
+            // Legacy exports (<=1.1.2) stripped the slug from significant
+            // memory filenames, writing {date}.md. Restoring that name as-is
+            // hands the store a file it treats as malformed. Recover instead:
+            // the slug is not stored in file content, so refile under a
+            // synthetic, listable name.
+            const bareDateMatch = granularity === "significant" &&
+              basename.match(/^(\d{4}(?:-W\d{2}|-\d{2}(?:-\d{2})?)?)\.md$/);
+            const restoreName = bareDateMatch
+              ? `${bareDateMatch[1]}_recovered-${++recoveredBareDate}.md`
+              : basename;
+            if (bareDateMatch) {
+              console.warn(
+                `[entity-core] Significant memory exported with legacy bare-date name "${basename}" — restoring as "${restoreName}" (slug not recoverable from the file).`,
+              );
+            }
+
             const content = await file.async("string");
-            await Deno.writeTextFile(join(granularityDir, basename), content);
+            await Deno.writeTextFile(
+              join(granularityDir, restoreName),
+              content,
+            );
             memoriesRestored++;
           }
         }
