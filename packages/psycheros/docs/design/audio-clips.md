@@ -68,15 +68,15 @@ text-to-speech exists but only inside live calls.
   (owner: "let the provider decide what that looks like").
 - **Every service that turns sound into words is the same kind of thing — a
   listening profile.** The browser's own speech recognition, Deepgram, an
-  OpenAI-compatible or self-hosted speech server, Google Gemini, Inworld,
-  Speechmatics, AssemblyAI and Gladia all sit in one list. What a service can do
-  is a fact about its provider (`LISTENING_PROVIDERS`): whether it can run
-  inside a call, whether it can be handed a recording, whether it returns words
-  only or words and how they sounded. The browser's recognition hears the live
-  microphone only, so it can never listen to a clip. Rejected (2026-11-26,
-  owner): a tick for audio on the Vision page's captioning profiles — "not what
-  I asked for; incredibly confusing"; four kinds of listener in three places was
-  the confusion.
+  OpenAI-compatible or self-hosted speech server, ElevenLabs, Google Gemini,
+  Inworld, Speechmatics, AssemblyAI and Gladia all sit in one list. What a
+  service can do is a fact about its provider (`LISTENING_PROVIDERS`): whether
+  it can run inside a call, whether it can be handed a recording, whether it
+  returns words only or words and how they sounded. The browser's recognition
+  hears the live microphone only, so it can never listen to a clip. Rejected
+  (2026-11-26, owner): a tick for audio on the Vision page's captioning profiles
+  — "not what I asked for; incredibly confusing"; four kinds of listener in
+  three places was the confusion.
 - **The marker keeps the answer inside the brackets:**
   `[USER_AUDIO: /audio/<id>.wav | audio clip, 0:41 | <answer>]`, uploads reading
   `audio file, <name>, 3:12`. The kind and length describe the file, not the

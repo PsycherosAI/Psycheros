@@ -5,14 +5,15 @@
  * browser via the Web Speech API — text arrives over the WebSocket as
  * `{ type: "transcript", text }` messages and never touches this module.
  *
- * Server-side providers (deepgram, openai, custom) take a PCM audio buffer
- * and return transcribed text. The PCM is wrapped in a minimal WAV header
- * so providers that expect a file upload can parse it.
+ * Server-side providers (deepgram, openai, custom, elevenlabs) take a PCM
+ * audio buffer and return transcribed text. The PCM is wrapped in a minimal
+ * WAV header so providers that expect a file upload can parse it.
  */
 
 import type {
   CustomSTTSettings,
   DeepgramSTTSettings,
+  ElevenLabsListenSettings,
   OpenAISTTSettings,
   VoiceProfile,
 } from "../llm/voice-settings.ts";
@@ -146,13 +147,14 @@ export function normalizeSttBaseUrl(raw: string): string {
     .replace(/\/audio\/transcriptions\/?$/i, "");
 }
 
-async function transcribeOpenAICompatible(
+/** One OpenAI-shaped transcription request to `url`: an audio file, the
+ *  model, and a language unless the provider should detect it. */
+async function postTranscription(
+  url: string,
   audio: Uint8Array,
-  settings: OpenAISTTSettings | CustomSTTSettings,
+  settings: { apiKey?: string; model: string; language?: string },
   languageOverride?: string,
 ): Promise<TranscriptionResult> {
-  ensureRealKey("STT", settings.apiKey);
-  const baseUrl = normalizeSttBaseUrl(settings.baseUrl);
   const form = new FormData();
   const file = new Blob([asArrayBuffer(audio)], { type: "audio/wav" });
   form.append("file", file, "voice.wav");
@@ -166,9 +168,73 @@ async function transcribeOpenAICompatible(
   const headers: Record<string, string> = {};
   if (settings.apiKey) headers["Authorization"] = `Bearer ${settings.apiKey}`;
 
-  const resp = await fetch(`${baseUrl}/audio/transcriptions`, {
+  const resp = await fetch(url, {
     method: "POST",
     headers,
+    body: form,
+  });
+
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => "");
+    throw new Error(`STT HTTP ${resp.status}: ${detail.slice(0, 200)}`);
+  }
+
+  const body = await resp.json() as { text?: string };
+  return { text: (body.text ?? "").trim() };
+}
+
+async function transcribeOpenAICompatible(
+  audio: Uint8Array,
+  settings: OpenAISTTSettings,
+  languageOverride?: string,
+): Promise<TranscriptionResult> {
+  ensureRealKey("STT", settings.apiKey);
+  return await postTranscription(
+    `${normalizeSttBaseUrl(settings.baseUrl)}/audio/transcriptions`,
+    audio,
+    settings,
+    languageOverride,
+  );
+}
+
+/** A Custom listening service: the saved address is the full endpoint,
+ *  called exactly as written — nothing is appended to it. */
+async function transcribeCustom(
+  audio: Uint8Array,
+  settings: CustomSTTSettings,
+  languageOverride?: string,
+): Promise<TranscriptionResult> {
+  ensureRealKey("STT", settings.apiKey);
+  return await postTranscription(
+    settings.endpoint.trim().replace(/\/+$/, ""),
+    audio,
+    settings,
+    languageOverride,
+  );
+}
+
+const ELEVENLABS_SPEECH_TO_TEXT = "https://api.elevenlabs.io/v1/speech-to-text";
+
+/** ElevenLabs Scribe: a recording in, the words out. */
+async function transcribeElevenLabs(
+  audio: Uint8Array,
+  settings: ElevenLabsListenSettings,
+  languageOverride?: string,
+): Promise<TranscriptionResult> {
+  ensureRealKey("STT", settings.apiKey);
+  const form = new FormData();
+  const file = new Blob([asArrayBuffer(audio)], { type: "audio/wav" });
+  form.append("file", file, "voice.wav");
+  form.append("model_id", settings.model || "scribe_v2");
+  const language = languageOverride ?? settings.language;
+  // Omitted language_code = detected per recording.
+  if (language && language !== "auto") {
+    form.append("language_code", language);
+  }
+
+  const resp = await fetch(ELEVENLABS_SPEECH_TO_TEXT, {
+    method: "POST",
+    headers: { "xi-api-key": settings.apiKey },
     body: form,
   });
 
@@ -217,7 +283,12 @@ export async function transcribe(
 
   if (stt.provider === "custom") {
     if (!stt.custom) throw new Error("Custom STT settings missing");
-    return transcribeOpenAICompatible(wav, stt.custom, languageOverride);
+    return transcribeCustom(wav, stt.custom, languageOverride);
+  }
+
+  if (stt.provider === "elevenlabs") {
+    if (!stt.elevenlabs) throw new Error("ElevenLabs STT settings missing");
+    return transcribeElevenLabs(wav, stt.elevenlabs, languageOverride);
   }
 
   throw new Error(`Unsupported server-side STT provider: ${stt.provider}`);

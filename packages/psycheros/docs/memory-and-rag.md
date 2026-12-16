@@ -140,17 +140,20 @@ prevents high-volume channels from blowing out the daily memory context window.
    pre-summarizer runs:
    - Collects Discord messages for the date via
      `getMessagesByDate(date, modifier, "discord")`
-   - Groups by server/channel, formats with headers
-   - Truncates from oldest to newest if total exceeds 100k chars (~25k tokens) —
-     FIFO safeguard
-   - Calls worker model with entity's full identity context, producing a
-     first-person summary
+   - Walks them in time order and cuts them into batches that each fit one
+     request (100k chars, ~25k tokens, identity and prompt included). Nothing is
+     dropped; a message too long for any batch is split into numbered parts
+   - Summarizes each batch with the worker model and the entity's full identity
+     context, then combines the batch summaries into one first-person summary
+   - A batch that fails, comes back empty or is cut off at the output limit
+     fails the stage: nothing is marked summarized and no memory is written for
+     the day, so the next catch-up tries the whole day again
 3. The Discord summary is injected into the daily memory prompt as a
    `{{PLATFORM_ACTIVITY}}` section
 4. Entity writes memories referencing both web and Discord activity, using
    synthetic chat IDs (e.g. `[chat:Discord-Psycheros-2026-05-08]`)
 5. Real Discord conversation IDs are tracked in `summarized_chats` alongside
-   synthetic IDs
+   synthetic IDs — once the stage has succeeded
 
 **Settings** (Discord gateway config, `.psycheros/discord-gateway.json`):
 
@@ -227,6 +230,14 @@ them. Daily memory bullet points include inline `[chat:id]` and
 memories when multiple embodiments contribute to the same file. Consolidated
 memories (weekly, monthly, yearly) preserve `[via:instanceId]` tags but omit
 `[chat:id]` tags — these are thematic summaries, not conversation logs.
+
+The writer is shown each conversation's full id and asks the model to tag
+bullets with it, and models often keep only the leading characters of an id.
+Before a daily memory is saved, a tag that begins exactly one of the ids the
+writer was shown is written out in full (`canonicalizeChatTags`); an unknown or
+ambiguous tag is left as written. A reroll reads old tags the same way — one
+conversation is this instance's own, none is another writer's (kept), several
+cannot be told apart (kept, and reported in the result).
 
 ### MCP Requirements
 

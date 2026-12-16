@@ -11744,11 +11744,11 @@ export function renderListeningEditPage(profile: SttProfile | null): string {
   }">
           <div class="llm-fields">
             <div class="llm-field">
-              <label for="stt-custom-base-url">Base URL</label>
-              <input type="text" id="stt-custom-base-url" class="input-field llm-input" value="${
-    stt?.provider === "custom" ? escapeHtml(stt.custom?.baseUrl || "") : ""
-  }" placeholder="http://localhost:8000/v1">
-              <span class="field-hint">OpenAI-compatible server URL. Psycheros calls <code>&lt;this&gt;/audio/transcriptions</code>. Check your STT server's startup log for the port (common defaults: 5000, 8000, 8005, 7851). Add <code>/v1</code> if the server prefixes its routes; try without if you get a 404.</span>
+              <label for="stt-custom-endpoint">Transcription endpoint</label>
+              <input type="text" id="stt-custom-endpoint" class="input-field llm-input" value="${
+    stt?.provider === "custom" ? escapeHtml(stt.custom?.endpoint || "") : ""
+  }" placeholder="http://localhost:8000/v1/audio/transcriptions">
+              <span class="field-hint">The full address of your STT server's transcription endpoint, exactly as its documentation gives it; Psycheros calls it as written with an OpenAI-style request (an audio file and a model). Check your STT server's startup log for the port (common defaults: 5000, 8000, 8005, 7851). Many servers prefix their routes with <code>/v1</code>; try without if you get a 404.</span>
             </div>
             <div class="llm-field">
               <label for="stt-custom-api-key">API Key</label>
@@ -11772,6 +11772,41 @@ export function renderListeningEditPage(profile: SttProfile | null): string {
               <input type="text" id="stt-custom-language" class="input-field llm-input" value="${
     stt?.provider === "custom" ? escapeHtml(stt.custom?.language || "") : ""
   }" placeholder="en">
+            </div>
+          </div>
+        </div>
+
+        <!-- ElevenLabs STT fields -->
+        <div id="stt-fields-elevenlabs" class="voice-provider-fields" style="display: ${
+    stt?.provider === "elevenlabs" ? "block" : "none"
+  }">
+          <div class="llm-fields">
+            <div class="llm-field">
+              <label for="stt-elevenlabs-api-key">API Key</label>
+              <div class="llm-api-key-row">
+                <input type="password" id="stt-elevenlabs-api-key" class="input-field llm-input" value="${
+    stt?.provider === "elevenlabs"
+      ? escapeHtml(stt.elevenlabs?.apiKey || "")
+      : ""
+  }" placeholder="ElevenLabs API key">
+                <button class="btn btn--ghost btn--sm llm-toggle-key" onclick="toggleVoiceFieldVisibility('stt-elevenlabs-api-key')" title="Show/hide key">${KEY_EYE_SVG}</button>
+              </div>
+            </div>
+            <div class="llm-field">
+              <label for="stt-elevenlabs-model">Model</label>
+              <input type="text" id="stt-elevenlabs-model" class="input-field llm-input" value="${
+    stt?.provider === "elevenlabs"
+      ? escapeHtml(stt.elevenlabs?.model || "scribe_v2")
+      : "scribe_v2"
+  }" placeholder="scribe_v2">
+            </div>
+            <div class="llm-field">
+              <label for="stt-elevenlabs-language">Language</label>
+              <input type="text" id="stt-elevenlabs-language" class="input-field llm-input" value="${
+    stt?.provider === "elevenlabs"
+      ? escapeHtml(stt.elevenlabs?.language || "")
+      : ""
+  }" placeholder="Optional, e.g. en">
             </div>
           </div>
         </div>

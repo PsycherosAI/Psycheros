@@ -275,6 +275,22 @@ export class DBClient {
   }
 
   /**
+   * Conversations whose id begins with `prefix`. A memory's chat tag is
+   * written by a model, which often keeps only the leading characters of
+   * an id; this is how such a tag is read back. A tag shorter than
+   * `minChars` names nothing — too many ids could share it.
+   */
+  findConversationIdsByPrefix(prefix: string, minChars = 8): string[] {
+    if (prefix.length < minChars) return [];
+    const stmt = this.db.prepare(
+      `SELECT id FROM conversations WHERE substr(id, 1, ?) = ?`,
+    );
+    const rows = stmt.all<{ id: string }>(prefix.length, prefix);
+    stmt.finalize();
+    return rows.map((row) => row.id);
+  }
+
+  /**
    * Lists all conversations, ordered by most recently updated.
    *
    * @returns Array of conversations

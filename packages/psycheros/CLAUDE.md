@@ -1205,11 +1205,19 @@ Traps:
   the old `settings.profiles`.
 - **Every service that turns sound into words is a listening profile**
   (`SttProfile`): the browser's recognition, Deepgram, OpenAI-compatible,
-  Gemini, Inworld, Speechmatics, AssemblyAI, Gladia. What a provider can do is
-  `LISTENING_PROVIDERS` — one table; don't restate it. `transcribe()` knows only
-  the call-capable four; the rest are dispatched on the profile (`listenWith`).
-  The browser's recognition hears the live microphone only — it can never be
-  handed a clip.
+  ElevenLabs, Gemini, Inworld, Speechmatics, AssemblyAI, Gladia. What a provider
+  can do is `LISTENING_PROVIDERS` — one table; don't restate it. `transcribe()`
+  knows only the call-capable ones; the rest are dispatched on the profile
+  (`listenWith`). The browser's recognition hears the live microphone only — it
+  can never be handed a clip.
+- **A Custom listening address is the full endpoint, called exactly as saved.**
+  Nothing is appended to it (it used to get `/audio/transcriptions`, which ruled
+  out every service with a path of its own; the request is still OpenAI-shaped).
+  A profile saved before 2026-12-16 holds the base URL under `baseUrl`;
+  `normalizeListening` converts it on every load, so an old file keeps working
+  and the next save writes `endpoint`. A service that speaks another shape is an
+  option of its own, never a Custom address — ElevenLabs is one
+  (`/v1/speech-to-text`, `model_id`, `xi-api-key`).
 - **Saving is an overlay or one profile — never the whole object.**
   `POST /api/voice/settings` carries the switches, `calls` and `clipVoiceId`;
   voices and listening go through `/api/voice/voice` and `/api/voice/listening`.
@@ -1768,6 +1776,28 @@ else: it puts back bullets naming chats this instance never held
 (`bulletsFromElsewhere`), refuses a day another instance wrote, and restores the
 previous memory when generation fails. Until 2026-11-24 its delete carried no
 instance, so nothing was replaced and the regeneration merged into the old text.
+
+**A chat tag is read by what it begins, never by exact match alone.** The writer
+shows the model each conversation's full id, and the model keeps the leading
+characters (a UUID's first eight). `canonicalizeChatTags` writes such a tag out
+in full before a daily memory is saved; the reroll judges old tags through
+`judgeChatTags` + `DBClient.findConversationIdsByPrefix` (eight characters or
+more): one conversation is own, none is another writer's (kept), several cannot
+be told apart (kept, `ambiguousChatTags` in the result). An exact-match reading
+took every one of the instance's own lines for another writer's, and each reroll
+appended the whole old entry after the new one. Each reroll also writes a
+per-run copy of the previous text beside the latest (`stampedBackupName`, ten
+kept) — the latest-copy file alone was overwritten by every run. Don't
+reintroduce either.
+
+**The Discord pre-summary never drops a message.** A busy day is walked in time
+order and cut into batches that each fit one request (`splitIntoBatches`), an
+oversized message arrives in numbered parts, and the batch summaries are
+combined. A failed, empty or cut-off batch fails the stage (`failed: true`,
+`conversationIds: []`), and `summarizeDay` then writes nothing for the day and
+marks nothing — the next catch-up tries again. The old overflow rule discarded
+from the front of a conversation-grouped list (whole channels vanished, the
+newest message went first) and still marked every conversation summarized.
 
 **"Not found" and "could not ask" are different answers.** `readMemory` returns
 null for both. The startup integrity check (`repairOrphanedSummaries`,

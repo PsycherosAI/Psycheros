@@ -56,9 +56,23 @@ export {
 
 // Content utilities
 export { extractChatIds, formatMemoryContent } from "./file-writer.ts";
+export {
+  canonicalizeChatTags,
+  chatTagsIn,
+  MIN_TAG_PREFIX_CHARS,
+  resolveChatTag,
+} from "./chat-tags.ts";
 
 // What a daily reroll replaces, and what it puts back
-export { bulletLines, bulletsFromElsewhere, withBullets } from "./reroll.ts";
+export {
+  bulletLines,
+  bulletsFromElsewhere,
+  judgeChatTags,
+  pruneBackups,
+  stampedBackupName,
+  type TagVerdict,
+  withBullets,
+} from "./reroll.ts";
 
 // Memory settings (custom daily instructions)
 export {

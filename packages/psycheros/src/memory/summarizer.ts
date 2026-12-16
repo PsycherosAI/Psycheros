@@ -24,6 +24,7 @@ import type {
 } from "./types.ts";
 import { getDateFormatInfo } from "./types.ts";
 import { extractChatIds, formatMemoryContent } from "./file-writer.ts";
+import { canonicalizeChatTags } from "./chat-tags.ts";
 import { buildIdentitySystemMessage } from "../entity/context.ts";
 import { getTimezoneModifier } from "./date-utils.ts";
 import { summarizeDiscordActivity } from "./discord-summarizer.ts";
@@ -579,6 +580,12 @@ export async function summarizeDay(
       discordSyntheticChatId = result.syntheticChatId;
       discordConversationIds = result.conversationIds;
       discordMemoryInstructions = gatewayConfig.memoryInstructions || "";
+      if (result.failed) {
+        // The stage logged why. Nothing is written and nothing marked
+        // summarized, so the next catch-up tries the whole day again — a
+        // day's memory is written once, whole, or not yet.
+        return null;
+      }
       if (platformActivity) {
         console.log(
           `[Memory] Discord activity summary generated for ${dateStr} [chat:${discordSyntheticChatId}]`,
@@ -587,9 +594,10 @@ export async function summarizeDay(
     }
   } catch (error) {
     console.warn(
-      `[Memory] Discord pre-summary failed, continuing without it:`,
+      `[Memory] Discord pre-summary failed, the day's memory waits for the next catch-up:`,
       error instanceof Error ? error.message : String(error),
     );
+    return null;
   }
 
   if (conversations.length === 0 && !platformActivity) {
@@ -654,9 +662,18 @@ export async function summarizeDay(
       return null;
     }
 
-    // Format the memory file
+    // Format the memory file. The model is shown each conversation's full
+    // id to tag bullets with, and often keeps only its leading characters;
+    // everything downstream reads those tags, so they are written out in
+    // full before anything is recorded.
     const dateInfo = getDateFormatInfo(date, "daily", getInstanceId());
-    const content = formatMemoryContent(dateInfo.title, bulletPoints);
+    const content = canonicalizeChatTags(
+      formatMemoryContent(dateInfo.title, bulletPoints),
+      [
+        ...conversations.map((c) => c.id),
+        ...(discordSyntheticChatId ? [discordSyntheticChatId] : []),
+      ],
+    );
 
     // Extract chat IDs from the content
     const chatIds = extractChatIds(content);

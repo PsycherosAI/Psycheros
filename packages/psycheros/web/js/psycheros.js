@@ -2528,10 +2528,16 @@ function gatherListening() {
     };
   } else if (provider === 'custom') {
     profile.settings.custom = {
-      baseUrl: fieldValue('stt-custom-base-url'),
+      endpoint: fieldValue('stt-custom-endpoint'),
       apiKey: fieldValue('stt-custom-api-key') || undefined,
       model: fieldValue('stt-custom-model'),
       language: fieldValue('stt-custom-language') || undefined,
+    };
+  } else if (provider === 'elevenlabs') {
+    profile.settings.elevenlabs = {
+      apiKey: fieldValue('stt-elevenlabs-api-key'),
+      model: fieldValue('stt-elevenlabs-model') || 'scribe_v2',
+      language: fieldValue('stt-elevenlabs-language') || undefined,
     };
   } else if (provider === 'gemini') {
     profile.settings.gemini = {
@@ -6289,6 +6295,12 @@ async function rerollMemory(granularity, date) {
         ' written by another installation or an import';
     }
     var needsWarning = false;
+    var unclear = result.ambiguousChatTags ? result.ambiguousChatTags.length : 0;
+    if (unclear > 0) {
+      summary += '. ' + unclear + ' old label' + (unclear === 1 ? '' : 's') +
+        ' fit more than one conversation, so their lines were kept — check the memory';
+      needsWarning = true;
+    }
     if (result.downstream && result.downstream.exists) {
       summary += '. The ' + result.downstream.granularity + ' memory for ' +
         result.downstream.date + ' still holds the old text — regenerate it too';

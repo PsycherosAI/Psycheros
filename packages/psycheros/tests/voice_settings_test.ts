@@ -536,6 +536,7 @@ Deno.test("listening: one table says where each service works and what it return
     ["deepgram", true, true, true],
     ["openai", true, true, true],
     ["custom", true, true, true],
+    ["elevenlabs", true, true, true],
     ["gemini", false, true, false],
     ["inworld", false, true, false],
     ["speechmatics", false, true, false],
@@ -569,10 +570,18 @@ Deno.test("listening: one table says where each service works and what it return
   );
   assertEquals(
     listeningConfigured(
-      listening("l-custom", "custom", { custom: { baseUrl: "http://x" } }),
+      listening("l-custom", "custom", { custom: { endpoint: "http://x" } }),
     ),
     true,
     "a local server needs no key",
+  );
+  assertEquals(
+    listeningConfigured(
+      listening("l-elevenlabs", "elevenlabs", {
+        elevenlabs: { apiKey: "k", model: "scribe_v2" },
+      }),
+    ),
+    true,
   );
   assertEquals(ttsConfigured(voice("v", "V")), true);
   assertEquals(
@@ -750,7 +759,10 @@ Deno.test("route: a listening service saves, copies, tests and deletes", async (
           name: "Local whisper",
           provider: "custom",
           settings: {
-            custom: { baseUrl: "https://stt.test", model: "whisper-1" },
+            custom: {
+              endpoint: "https://stt.test/audio/transcriptions",
+              model: "whisper-1",
+            },
           },
         },
       }),
@@ -765,7 +777,10 @@ Deno.test("route: a listening service saves, copies, tests and deletes", async (
         listening: {
           provider: "custom",
           settings: {
-            custom: { baseUrl: "https://stt.test", model: "whisper-1" },
+            custom: {
+              endpoint: "https://stt.test/audio/transcriptions",
+              model: "whisper-1",
+            },
           },
         },
       }),

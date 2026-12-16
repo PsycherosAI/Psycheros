@@ -76,7 +76,11 @@ card:
   `https://api.openai.com/v1` yourself); model defaults to `whisper-1`. Words
   only.
 - **Custom endpoint (OpenAI-compatible)** — any server speaking the
-  `/audio/transcriptions` shape, local or remote. Words only.
+  `/audio/transcriptions` shape, local or remote. Enter the full address of its
+  transcription endpoint exactly as the server's documentation gives it;
+  Psycheros calls it as written with an audio file and a model. Words only.
+- **ElevenLabs** — ElevenLabs' Scribe speech-to-text. Needs an API Key; model
+  defaults to `scribe_v2`. Words only.
 - **Google Gemini**, **Inworld**, **Speechmatics**, **AssemblyAI**, **Gladia** —
   these take a whole recording and return the words _and_ how they sounded
   (tone, emotion, background sounds). Clips only: too slow for a live call.

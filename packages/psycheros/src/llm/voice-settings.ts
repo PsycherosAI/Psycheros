@@ -31,7 +31,12 @@ import {
 export type VoiceTTSProvider = "minimax" | "elevenlabs" | "openai" | "custom";
 
 /** Listening that can run inside a live call. */
-export type CallSTTProvider = "browser" | "deepgram" | "openai" | "custom";
+export type CallSTTProvider =
+  | "browser"
+  | "deepgram"
+  | "openai"
+  | "custom"
+  | "elevenlabs";
 
 /** Every service that turns sound into words. The last five take a whole
  * recording and answer afterwards, so they are for clips, not calls. */
@@ -119,12 +124,23 @@ export interface OpenAISTTSettings {
 }
 
 // Custom OpenAI-compatible STT (e.g. local Whisper HTTP server, remote
-// Whisper endpoint). Point baseUrl at any server that speaks the
-// OpenAI `/audio/transcriptions` shape.
+// Whisper endpoint): any server that speaks the OpenAI
+// `/audio/transcriptions` shape — an audio file and a model.
 export interface CustomSTTSettings {
-  baseUrl: string;
+  /** The full URL of the server's transcription endpoint, called exactly
+   *  as saved — nothing is appended to it. */
+  endpoint: string;
   apiKey?: string;
   model: string;
+  language?: string;
+}
+
+/** ElevenLabs speech-to-text (Scribe): a recording in, the words out. */
+export interface ElevenLabsListenSettings {
+  apiKey: string;
+  /** The Scribe model the recording is sent with, e.g. `scribe_v2`. */
+  model: string;
+  /** ISO language code; omitted, the language is detected per recording. */
   language?: string;
 }
 
@@ -202,6 +218,7 @@ export interface VoiceProviderSettings {
     deepgram?: DeepgramSTTSettings;
     openai?: OpenAISTTSettings;
     custom?: CustomSTTSettings;
+    elevenlabs?: ElevenLabsListenSettings;
   };
 }
 
@@ -341,6 +358,7 @@ export interface SttProfile {
     deepgram?: DeepgramSTTSettings;
     openai?: OpenAISTTSettings;
     custom?: CustomSTTSettings;
+    elevenlabs?: ElevenLabsListenSettings;
     gemini?: GeminiListenSettings;
     inworld?: ServiceListenSettings;
     speechmatics?: ServiceListenSettings;
@@ -461,6 +479,11 @@ export const LISTENING_PROVIDERS: Record<
   deepgram: { label: LISTENING_LABELS.deepgram, calls: true, wordsOnly: true },
   openai: { label: LISTENING_LABELS.openai, calls: true, wordsOnly: true },
   custom: { label: LISTENING_LABELS.custom, calls: true, wordsOnly: true },
+  elevenlabs: {
+    label: LISTENING_LABELS.elevenlabs,
+    calls: true,
+    wordsOnly: true,
+  },
   gemini: { label: LISTENING_LABELS.gemini, calls: false, wordsOnly: false },
   inworld: { label: LISTENING_LABELS.inworld, calls: false, wordsOnly: false },
   speechmatics: {
@@ -530,7 +553,9 @@ export function listeningConfigured(profile: SttProfile | undefined): boolean {
     case "openai":
       return !!profile.settings.openai?.baseUrl;
     case "custom":
-      return !!profile.settings.custom?.baseUrl;
+      return !!profile.settings.custom?.endpoint;
+    case "elevenlabs":
+      return !!profile.settings.elevenlabs?.apiKey;
     case "gemini":
       return !!profile.settings.gemini?.apiKey;
     case "inworld":
@@ -589,6 +614,27 @@ export function normalizeVoice(voice: Partial<TtsProfile>): TtsProfile {
 }
 
 /** A listening profile as saved, with every field present. */
+/**
+ * The Custom listening address is the full endpoint since 2026-12-16. A
+ * profile saved before then holds the server's base URL under `baseUrl`,
+ * to which `/audio/transcriptions` was appended; it is converted here, on
+ * every load, so an old file keeps working and the next save writes the
+ * new shape. A pasted full endpoint was always accepted and still is.
+ */
+function withCustomSttEndpoint(
+  settings: Partial<SttProfile["settings"]>,
+): Partial<SttProfile["settings"]> {
+  const custom = settings.custom as
+    | (CustomSTTSettings & { baseUrl?: string })
+    | undefined;
+  if (!custom) return settings;
+  const { baseUrl, ...rest } = custom;
+  if (rest.endpoint || !baseUrl) return { ...settings, custom: rest };
+  const endpoint = baseUrl.trim().replace(/\/+$/, "")
+    .replace(/\/audio\/transcriptions\/?$/i, "") + "/audio/transcriptions";
+  return { ...settings, custom: { ...rest, endpoint } };
+}
+
 export function normalizeListening(
   profile: Partial<SttProfile>,
 ): SttProfile {
@@ -599,7 +645,9 @@ export function normalizeListening(
     provider: profile.provider && profile.provider in LISTENING_PROVIDERS
       ? profile.provider
       : "browser",
-    settings: profile.settings ?? {},
+    settings: withCustomSttEndpoint(
+      profile.settings ?? {},
+    ) as SttProfile["settings"],
     corrections: Array.isArray(profile.corrections) ? profile.corrections : [],
     ...(profile.languages && profile.languages.length
       ? { languages: profile.languages }

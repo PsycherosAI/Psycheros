@@ -86,6 +86,9 @@ import { DEFAULT_CUTOFF_HOUR } from "../memory/date-utils.ts";
 import {
   bulletsFromElsewhere,
   getDownstreamPeriod,
+  judgeChatTags,
+  pruneBackups,
+  stampedBackupName,
   summarizeDay,
   withBullets,
 } from "../memory/mod.ts";
@@ -4001,9 +4004,17 @@ export async function handleRerollMemory(
   }
   const bakDir = join(ctx.dataRoot, ".psycheros", "memory-baks");
   const bakPath = join(bakDir, `${gran}-${mcpDate}.md.bak`);
+  // The latest copy, and one per run beside it: repeated rerolls used to
+  // leave only the text of the run before the last.
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   try {
     await Deno.mkdir(bakDir, { recursive: true });
     await Deno.writeTextFile(bakPath, previous);
+    await Deno.writeTextFile(
+      join(bakDir, stampedBackupName(gran, mcpDate, stamp)),
+      previous,
+    );
+    await pruneBackups(bakDir, gran, mcpDate, 10);
   } catch (err) {
     console.warn("[Memory:reroll] .bak archive failed:", err);
   }
@@ -4072,13 +4083,22 @@ export async function handleRerollMemory(
     }
 
     // Lines another writer left in this file are not this run's to replace.
-    // The Discord summary is filed under a synthetic chat id that no
-    // conversation table holds.
+    // A tag names one of this instance's conversations by its full id or by
+    // the leading characters a model kept of it; the Discord summary is
+    // filed under a synthetic chat id that no conversation table holds.
+    const verdicts = judgeChatTags(
+      previous,
+      (tag) =>
+        tag.startsWith("Discord-")
+          ? [tag]
+          : ctx.db.findConversationIdsByPrefix(tag),
+    );
+    const ambiguousChatTags = [...verdicts]
+      .filter(([, verdict]) => verdict === "ambiguous")
+      .map(([tag]) => tag);
     const kept = bulletsFromElsewhere(
       previous,
-      (chatId) =>
-        chatId.startsWith("Discord-") ||
-        ctx.db.getConversation(chatId) !== null,
+      (chatId) => verdicts.get(chatId) === "own",
     );
     let content = memoryFile.content;
     if (kept.length > 0) content = withBullets(memoryFile.content, kept);
@@ -4090,6 +4110,10 @@ export async function handleRerollMemory(
     console.log(
       `[Memory:reroll] daily ${mcpDate} regenerated${
         kept.length > 0 ? `; kept ${kept.length} bullet(s) from elsewhere` : ""
+      }${
+        ambiguousChatTags.length > 0
+          ? `; ${ambiguousChatTags.length} tag(s) fit more than one conversation, their lines kept`
+          : ""
       }`,
     );
     return new Response(
@@ -4102,6 +4126,7 @@ export async function handleRerollMemory(
         bakPath,
         downstream,
         keptFromElsewhere: kept.length,
+        ambiguousChatTags,
       }),
       { headers: { "Content-Type": "application/json" } },
     );

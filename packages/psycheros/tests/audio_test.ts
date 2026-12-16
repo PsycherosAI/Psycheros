@@ -248,7 +248,12 @@ function sttVoiceSettings(baseUrl: string): VoiceSettings {
         id: "vp1",
         name: "Calls",
         provider: "custom",
-        settings: { custom: { baseUrl, model: "whisper-1" } },
+        settings: {
+          custom: {
+            endpoint: `${baseUrl}/audio/transcriptions`,
+            model: "whisper-1",
+          },
+        },
         corrections: [{ misheard: "sike ros", correct: "Psycheros" }],
       }),
       normalizeListening({

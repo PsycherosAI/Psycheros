@@ -4,6 +4,34 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] - 2026-12-16
+
+**Three more ways a day could go wrong, fixed.** Busy Discord days were quietly
+losing their first hours; rerolls were stacking duplicate copies of a day; and
+listening profiles couldn't reach servers that don't speak the OpenAI shape.
+
+### Fixed
+
+- A busy Discord day is summarized whole. The daily memory's Discord stage used
+  to squeeze the day into one request and discard the overflow from the front of
+  the list — whole channels vanished while every conversation was still marked
+  as processed, so the lost hours never came back. One reported day lost 170 of
+  231 messages this way.
+- A reroll replaces the memory's own lines however the model wrote their tags.
+  The reroll used to match tags so literally that it mistook every one of the
+  entity's own lines for another writer's: the old entry stayed beneath the new
+  one, and each reroll added another copy.
+- A Custom listening address is the full transcription endpoint, called exactly
+  as written. It used to append an OpenAI path to whatever was saved, so a
+  server with a path of its own was unreachable at any address. Saved profiles
+  carry over automatically.
+
+### Added
+
+- ElevenLabs in the listening dropdown.
+
+---
+
 ## [1.1.4] - 2026-12-15
 
 **Daily memories heal.** A leftover of the import era could stop new daily

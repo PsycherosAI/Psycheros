@@ -52,6 +52,7 @@ export const LISTENING_LABELS: Record<string, string> = {
   deepgram: "Deepgram",
   openai: "OpenAI",
   custom: "Custom endpoint (OpenAI-compatible)",
+  elevenlabs: "ElevenLabs",
   gemini: "Google Gemini",
   inworld: "Inworld",
   speechmatics: "Speechmatics",
