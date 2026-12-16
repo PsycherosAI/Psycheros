@@ -17,7 +17,10 @@ import {
   tryAcquireRebuild,
   yieldToEventLoop,
 } from "../embeddings/mod.ts";
-import { computeMemoryKey } from "../embeddings/mod.ts";
+import {
+  computeMemoryKey,
+  loadEmbeddingRuntimeConfig,
+} from "../embeddings/mod.ts";
 import { chunkContent, shouldChunk } from "../embeddings/chunker.ts";
 
 /**
@@ -533,7 +536,9 @@ async function vectorSearch(
     keywordBoost: number;
     instanceScore: number;
     finalScore: number;
-    chunkIndex: number;
+    /** The chunk whose embedding matched — 0 is the first chunk. Unknown
+     *  for memories found by words, or matched as a whole. */
+    chunkIndex: number | undefined;
   }> = [];
 
   if (cache && cache.isAvailable() && cache.getStats().totalCached > 0) {
@@ -638,7 +643,7 @@ async function vectorSearch(
 
       for (const memory of memories) {
         let bestVectorScore = 0;
-        let bestChunkIndex = 0;
+        let bestChunkIndex: number | undefined;
         const fullContent = memory.content.toLowerCase();
 
         // Try cache first, compute and cache on miss
@@ -665,8 +670,12 @@ async function vectorSearch(
             );
           }
         } else {
-          // Long memory without cache: chunk and embed each
-          const chunks = chunkContent(memory.content);
+          // Long memory without cache: chunk and embed each — with the
+          // configured sizes, the same ones the excerpt is rebuilt with
+          const chunks = chunkContent(
+            memory.content,
+            loadEmbeddingRuntimeConfig().chunkParams,
+          );
           for (const chunk of chunks) {
             const emb = await embedder.embed(chunk.content);
             if (!emb) continue;
@@ -819,7 +828,7 @@ async function vectorSearch(
           keywordBoost: kwBoost,
           instanceScore,
           finalScore,
-          chunkIndex: 0,
+          chunkIndex: undefined,
         });
         existingIds.add(memory.id);
       }
@@ -879,13 +888,15 @@ async function vectorSearch(
  * Extract the most relevant excerpt from memory content for RAG retrieval.
  *
  * For short memories (<2000 chars), returns the full content — no truncation.
- * For longer memories with a known chunkIndex, returns the matching chunk's
- * content directly. Otherwise falls back to keyword-matching on bullet sections.
+ * With a known chunkIndex — 0 included, it is the first chunk — returns that
+ * chunk's content, rebuilt with the chunk sizes the index was built with.
+ * Otherwise (no index: found by words, or matched as a whole) falls back to
+ * keyword-matching on bullet sections.
  */
 function findBestExcerpt(
   content: string,
   query: string,
-  chunkIndex = 0,
+  chunkIndex?: number,
   granularity?: string,
 ): string {
   const MAX_EXCERPT = 2000;
@@ -900,9 +911,14 @@ function findBestExcerpt(
     return content;
   }
 
-  // If we know which chunk matched, extract that portion directly
-  if (chunkIndex > 0) {
-    const chunks = chunkContent(content);
+  // If we know which chunk matched, extract that portion directly. The
+  // index fingerprint carries the chunk sizes, so a settings change without
+  // a re-index is already flagged as drift before this can disagree.
+  if (chunkIndex !== undefined) {
+    const chunks = chunkContent(
+      content,
+      loadEmbeddingRuntimeConfig().chunkParams,
+    );
     if (chunks[chunkIndex]) {
       return chunks[chunkIndex].content;
     }

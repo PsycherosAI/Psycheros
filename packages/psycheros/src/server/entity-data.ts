@@ -24,6 +24,7 @@ import { reloadConversationLooks } from "../avatar/settings-store.ts";
 import { invalidateSceneCache, scanScenes } from "../stage/scenes.ts";
 import { reloadConversationScenes } from "../stage/settings-store.ts";
 import { openZipFile, zipDestination } from "../utils/zip-read.ts";
+import { parseChatIds } from "../db/client.ts";
 
 /**
  * Convert a Uint8Array to base64 without blowing the call stack.
@@ -677,7 +678,7 @@ export async function importEntityData(
               String(s.date),
               String(s.granularity),
               String(s.file_path ?? ""),
-              String(s.chat_ids ?? "[]"),
+              JSON.stringify(parseChatIds(String(s.chat_ids ?? "[]"))),
               String(s.created_at ?? new Date().toISOString()),
             ],
           );

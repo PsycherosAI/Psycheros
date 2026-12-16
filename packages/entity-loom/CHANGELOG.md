@@ -4,6 +4,19 @@ All notable changes to entity-loom are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.4] - 2026-12-15
+
+### Fixed
+
+- The wizard page loads nothing from another host.
+
+### Changed
+
+- Imported chat lists are written as JSON — the shape the Psycheros daemon reads
+  — so a fresh import can't hand it an unreadable index.
+
+---
+
 ## [0.4.1] - 2026-10-23
 
 ### Changed

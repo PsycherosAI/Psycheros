@@ -1474,8 +1474,8 @@
           }
           await new Promise((resolve, reject) => {
             const script = document.createElement("script");
-            script.src =
-              "https://unpkg.com/vis-network/standalone/umd/vis-network.min.js";
+            // The vendored copy, served by this wizard (web/vendor/vis-network).
+            script.src = "/vendor/vis-network/vis-network.min.js";
             script.onload = resolve;
             script.onerror = reject;
             document.head.appendChild(script);

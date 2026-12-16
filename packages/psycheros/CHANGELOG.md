@@ -4,6 +4,37 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2026-12-15
+
+**Daily memories heal.** A leftover of the import era could stop new daily
+memories from ever being written again — one unreadable old index, hit once a
+night, silently starved every day after it. Installs hit by this find the whole
+gap regenerates from history on first boot. Imported threads are remembered too:
+their past stays as it was, and what's said in them now lands in daily memories
+like any other conversation.
+
+### Fixed
+
+- **Daily memories no longer stop permanently.** A single unreadable old index
+  no longer starves every day queued behind it, and days lost while it was
+  broken regenerate from message history.
+- Imported threads join daily memories. Inactivity pulses and the entity's sense
+  of your last message count them too.
+- A summary that runs out of room mid-sentence is never filed as a memory — the
+  day retries on the main model, and if it still can't finish it waits instead
+  of lying.
+- Helper models that think by default are told to stop before writing small
+  jobs: GLM 4.5+ and DeepSeek hybrids get an explicit off-switch, Qwen3+ helpers
+  on Model Studio get theirs, and anything through OpenRouter gets the unified
+  switch. Summaries carry their own output budget instead of inheriting a
+  chat-sized one.
+- Local MCP servers gain an environment variables box. Editing a server keeps
+  its saved environment, Cancel closes the editor, stale external MCP sessions
+  heal, and Connect & Browse tests a server with its saved key.
+- The daemon's pages can no longer load content from another host.
+
+---
+
 ## [1.1.3] - 2026-12-02
 
 **Critical fix for entity backups.** On 1.1.2 and earlier, an export saved

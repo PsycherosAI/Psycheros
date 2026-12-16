@@ -21,6 +21,22 @@ import { getVersionPayload, injectVersionChip } from "./version-chip.ts";
 const __dirname = dirname(fromFileUrl(import.meta.url));
 const ROOT_DIR = join(__dirname, "..", "..");
 
+/**
+ * The graph viewer's one static asset: the vendored vis-network bundle
+ * (web/vendor/vis-network — a pinned copy; the viewer used to fetch it
+ * from a CDN at runtime, so an offline machine got an endless spinner and
+ * whatever that host served ran in the viewer). One exact path — there
+ * is no directory to traverse.
+ */
+export const VIS_NETWORK_PATH = "/vendor/vis-network/vis-network.min.js";
+
+/** The vendored bundle's bytes, or null when it is not in place. */
+export async function loadVisNetwork() {
+  return await Deno.readFile(
+    join(ROOT_DIR, "web", "vendor", "vis-network", "vis-network.min.js"),
+  ).catch(() => null);
+}
+
 export interface Handler {
   (req: Request, ctx: RouteHandlerContext): Promise<Response>;
 }
@@ -41,6 +57,7 @@ export async function startServer(port = 3210): Promise<void> {
   ).then(injectVersionChip).catch(() => null);
   const graphHtml = await Deno.readTextFile(join(ROOT_DIR, "web", "graph.html"))
     .then(injectVersionChip).catch(() => null);
+  const visNetworkJs = await loadVisNetwork();
 
   // Build router with all stage routes
   const router = new Router();
@@ -71,6 +88,18 @@ export async function startServer(port = 3210): Promise<void> {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-cache, no-store",
+        },
+      });
+    }
+
+    if (url.pathname === VIS_NETWORK_PATH && req.method === "GET") {
+      if (!visNetworkJs) {
+        return json({ error: "vis-network.min.js not found" }, 500);
+      }
+      return new Response(visNetworkJs, {
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
         },
       });
     }

@@ -1,6 +1,6 @@
 {
   "name": "@entity/entity-loom",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "exports": "./src/mod.ts",
   "imports": {
     "fflate": "npm:fflate@^0.8"
@@ -13,11 +13,19 @@
     "lint": "deno lint"
   },
   "lint": {
+    "exclude": [
+      "web/vendor/"
+    ],
     "rules": {
       "exclude": [
         "no-slow-types",
         "require-await"
       ]
     }
+  },
+  "fmt": {
+    "exclude": [
+      "web/vendor/"
+    ]
   }
 }

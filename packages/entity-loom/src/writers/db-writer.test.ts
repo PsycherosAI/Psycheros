@@ -285,3 +285,25 @@ Deno.test({
     });
   },
 });
+
+Deno.test("recordMemorySummary writes chat_ids as a JSON array", async () => {
+  // The daemon's consolidation JSON.parses this column; a bare
+  // comma-joined cell here used to kill its catch-up on the imported day.
+  await withTempDb(async (writer, dbPath) => {
+    writer.recordMemorySummary(
+      "2026-12-01",
+      "daily",
+      "memories/daily/2026-12-01.md",
+      ["chat-a", "chat-b"],
+    );
+    const db = new Database(dbPath);
+    try {
+      const row = db.prepare(
+        "SELECT chat_ids FROM memory_summaries WHERE id = ?",
+      ).get("loom-daily-2026-12-01") as { chat_ids: string };
+      assertEquals(JSON.parse(row.chat_ids), ["chat-a", "chat-b"]);
+    } finally {
+      db.close();
+    }
+  });
+});

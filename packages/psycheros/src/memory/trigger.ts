@@ -7,6 +7,7 @@
  */
 
 import type { DBClient } from "../db/mod.ts";
+import { IMPORT_COVERAGE_SUMMARY_ID } from "../db/client.ts";
 import type { MCPClient, MemoryEntry } from "../mcp-client/mod.ts";
 import type { LLMConnectionProfile } from "../llm/mod.ts";
 import type { SummarizerConfig } from "./types.ts";
@@ -50,6 +51,11 @@ export async function repairOrphanedSummaries(
   let cleared = 0;
 
   for (const [i, record] of summaries.entries()) {
+    // The import-coverage parent is a ledger anchor, not a memory
+    // reference — entity-core rightly holds no memory for it, and
+    // deleting it would cascade the coverage rows away with it.
+    if (record.id === IMPORT_COVERAGE_SUMMARY_ID) continue;
+
     // Verify the memory exists in entity-core
     let memory: MemoryEntry | null;
     try {
@@ -150,37 +156,46 @@ export async function catchUpSummarization(
     // Don't summarize today (still in progress)
     if (date === today) continue;
 
-    // Skip dates where Psycheros or entity-loom already created a daily
-    // memory. Record locally so we don't re-check on every startup.
-    if (ownedCoreDates.has(date)) {
-      console.log(
-        `[Memory] Date ${date} already has an owned memory in entity-core, skipping`,
-      );
-      const summaryId = db.upsertMemorySummary(
-        date,
-        "daily",
-        `entity-core://${date}`,
-        [],
-      );
-      // Mark every conversation with messages on this date as summarized,
-      // otherwise getUnsummarizedDates keeps re-listing it on every restart.
-      db.markConversationsForDateSummarized(date, summaryId, modifier);
-      continue;
-    }
+    try {
+      // Skip dates where Psycheros or entity-loom already created a daily
+      // memory. Record locally so we don't re-check on every startup.
+      if (ownedCoreDates.has(date)) {
+        console.log(
+          `[Memory] Date ${date} already has an owned memory in entity-core, skipping`,
+        );
+        const summaryId = db.upsertMemorySummary(
+          date,
+          "daily",
+          `entity-core://${date}`,
+          [],
+        );
+        // Mark every conversation with messages on this date as summarized,
+        // otherwise getUnsummarizedDates keeps re-listing it on every restart.
+        db.markConversationsForDateSummarized(date, summaryId, modifier);
+        continue;
+      }
 
-    console.log(`[Memory] Catching up on ${date}...`);
-    const memoryFile = await summarizeDay(
-      new Date(date),
-      db,
-      mcpClient,
-      dataRoot,
-      config,
-      { activeProfile },
-    );
+      console.log(`[Memory] Catching up on ${date}...`);
+      const memoryFile = await summarizeDay(
+        new Date(date),
+        db,
+        mcpClient,
+        dataRoot,
+        config,
+        { activeProfile },
+      );
 
-    if (memoryFile) {
-      summarized++;
-      console.log(`[Memory] Created memory for ${date}: ${memoryFile.date}`);
+      if (memoryFile) {
+        summarized++;
+        console.log(`[Memory] Created memory for ${date}: ${memoryFile.date}`);
+      }
+    } catch (error) {
+      // One poisoned date must not starve every day queued behind it —
+      // legacy rows this loop once died on, silently, every single day.
+      console.error(
+        `[Memory] Catch-up failed on ${date}, continuing:`,
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 

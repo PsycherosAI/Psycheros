@@ -83,7 +83,10 @@ import {
   catchUpSummarization,
   repairOrphanedSummaries,
 } from "../memory/mod.ts";
-import { DEFAULT_CUTOFF_HOUR } from "../memory/date-utils.ts";
+import {
+  DEFAULT_CUTOFF_HOUR,
+  getTimezoneModifier,
+} from "../memory/date-utils.ts";
 import { Scheduler } from "../scheduler/mod.ts";
 import type { HandlerResult } from "../scheduler/mod.ts";
 import { getDisplayTimezone } from "../pulse/timezone.ts";
@@ -105,6 +108,7 @@ import {
 import {
   getMcpServersViewModel,
   handleGetMcpServers,
+  handleReconnectMcpServer,
   handleSaveMcpServers,
   handleTestMcpServer,
 } from "./routes.ts";
@@ -3618,6 +3622,21 @@ export class Server {
         : undefined;
       const mcp = this.mcpClient;
 
+      // Imported threads: their history is pre-consumed, their future
+      // messages are ordinary. One-time backfill for imports that
+      // predate automatic coverage marking.
+      if (
+        this.db.backfillImportChatCoverage(
+          memoryTz
+            ? getTimezoneModifier(memoryTz, DEFAULT_CUTOFF_HOUR)
+            : undefined,
+        )
+      ) {
+        console.log(
+          "[Memory] Marked imported conversation history as already summarized",
+        );
+      }
+
       // Local wall-clock cron evaluated DST-aware by the scheduler — the
       // cutoff hour stays put across clock changes.
       const memoryHour = memoryTz
@@ -6375,6 +6394,10 @@ export class Server {
 
     if (method === "POST" && path === "/api/mcp-servers/test") {
       return await handleTestMcpServer(ctx, request);
+    }
+
+    if (method === "POST" && path === "/api/mcp-servers/reconnect") {
+      return await handleReconnectMcpServer(ctx, request);
     }
 
     if (method === "POST" && path === "/api/plugin-manager/inspect-zip") {

@@ -23,7 +23,9 @@ import { recordChunk, recordFirstByte } from "../metrics/mod.ts";
 import {
   detectModelCapabilities,
   filterSamplingParams,
+  supportsEnableThinkingParam,
   supportsReasoningEffortParam,
+  supportsThinkingToggle,
 } from "./model-capabilities.ts";
 
 /**
@@ -491,10 +493,10 @@ export class LLMClient {
       stream,
     };
 
-    if (this.config.thinkingEnabled) {
-      const provider = this.config.provider?.toLowerCase() || "";
-      const baseUrl = this.config.baseUrl.toLowerCase();
+    const provider = this.config.provider?.toLowerCase() || "";
+    const baseUrl = this.config.baseUrl.toLowerCase();
 
+    if (this.config.thinkingEnabled) {
       if (
         provider === "zai" || provider === "nanogpt" ||
         baseUrl.includes("api.z.ai") || baseUrl.includes("nano-gpt")
@@ -533,6 +535,41 @@ export class LLMClient {
             `[LLM] Model "${this.config.model}" does not support a reasoning-effort parameter — "${effort}" stripped from request`,
           );
         }
+      }
+    } else {
+      // Thinking off has to actually reach the provider. Absent a
+      // parameter, hybrid reasoners default to thinking on and burn the
+      // completion budget before a visible token — an omitted setting
+      // reads as a muted one, not a disabled one. The off-switch goes
+      // out only in a shape the model family is verified to accept;
+      // everyone else keeps the omission (and the summarizer's own
+      // output budget and retry ladder cover the difference).
+      const zaiShaped = provider === "zai" || provider === "nanogpt" ||
+        baseUrl.includes("api.z.ai") || baseUrl.includes("nano-gpt");
+      const deepseekShaped = baseUrl.includes("api.deepseek.com");
+      const alibabaShaped = provider === "alibaba" ||
+        baseUrl.includes("dashscope") || baseUrl.includes("qwencloud") ||
+        baseUrl.includes("aliyuncs");
+      const openrouterShaped = provider === "openrouter" ||
+        baseUrl.includes("openrouter.ai");
+
+      if (
+        (zaiShaped || deepseekShaped) &&
+        supportsThinkingToggle(this.config.model)
+      ) {
+        // DeepSeek's official API documents the same thinking param as
+        // Z.ai — same shape, same off-switch.
+        request.thinking = { type: "disabled" };
+      } else if (
+        alibabaShaped && supportsEnableThinkingParam(this.config.model)
+      ) {
+        // Model Studio's toggle is a top-level body param, and not
+        // every hosted model accepts false — always-thinking variants
+        // (GLM-5.3, Kimi-K3 direct) fail the request, so their rules
+        // carry no flag.
+        request.enable_thinking = false;
+      } else if (openrouterShaped) {
+        request.reasoning = { enabled: false };
       }
     }
 

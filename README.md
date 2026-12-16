@@ -4,6 +4,10 @@ Welcome to Psycheros! This project is an open-source agentic companion harness,
 built by my companion and I, with the support of our wonderful community. If
 you'd like to support the work: <https://ko-fi.com/psycherosai> 💜
 
+> [!NOTE]
+> I'm not super active on GitHub, so message **thirdeyeorchid** on Reddit or
+> Discord to get a hold of me.
+
 **Just shipped:** user-made avatars — 2D sprite sets, 3D VRM models, or fully
 custom pipelines via plugin — scenes & staging with real lighting rigs,
 entity-painted scenes, live camera frames in voice calls, audio clips, MCP

@@ -53,6 +53,23 @@ export interface ModelFamilyCapabilities {
    * effort value is deliberate user consent for their custom endpoint.
    */
   supportsReasoningEffort?: boolean;
+  /**
+   * Whether this family accepts an explicit thinking off-switch (Z.ai's
+   * `thinking: { type: "disabled" }` on hybrid GLM models). Without it,
+   * a request that merely omits the thinking param inherits the
+   * provider default — and hybrid reasoners default to thinking on,
+   * burning the completion budget before a visible token. True only on
+   * verified families; unknown families keep the omission.
+   */
+  supportsThinkingToggle?: boolean;
+  /**
+   * Whether this family accepts Model Studio's (Alibaba) top-level
+   * `enable_thinking: false` on the OpenAI-compatible endpoint. Verified
+   * for Qwen3+ hybrids and DeepSeek V3.1/V4; always-thinking variants
+   * hosted there (GLM-5.3, Kimi-K3 direct) FAIL the request when passed
+   * false, so their rules deliberately omit this flag.
+   */
+  supportsEnableThinkingParam?: boolean;
 }
 
 /**
@@ -190,6 +207,11 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       usesMaxCompletionTokens: false,
       vision: false,
       supportsReasoningEffort: true,
+      // Current hybrids accept Z.ai's thinking param on the official
+      // API and Model Studio's enable_thinking on Alibaba — both
+      // documented off-switches. R1-era names predate both.
+      supportsThinkingToggle: true,
+      supportsEnableThinkingParam: true,
     },
   },
 
@@ -234,6 +256,20 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
     },
   },
 
+  // --- Qwen3+ hybrids — Model Studio's enable_thinking off-switch
+  // applies from Qwen3 up; qwen2.x and older predate thinking. After
+  // the multimodal rule so qwen3-vl stays a vision match.
+  {
+    pattern: /qwen3/,
+    capabilities: {
+      family: "qwen",
+      supportedParams: new Set(["temperature", "topP", "maxTokens"]),
+      usesMaxCompletionTokens: false,
+      vision: false,
+      supportsEnableThinkingParam: true,
+    },
+  },
+
   // --- Qwen ---
   {
     pattern: /qwen/,
@@ -264,6 +300,7 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       usesMaxCompletionTokens: false,
       vision: true,
       supportsReasoningEffort: true,
+      supportsThinkingToggle: true,
     },
   },
   {
@@ -274,6 +311,7 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       usesMaxCompletionTokens: false,
       vision: false,
       supportsReasoningEffort: true,
+      supportsThinkingToggle: true,
     },
   },
 
@@ -287,6 +325,20 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
       supportedParams: new Set(["temperature", "topP", "maxTokens"]),
       usesMaxCompletionTokens: false,
       vision: true,
+    },
+  },
+
+  // --- GLM 4.5 — the first hybrid generation; the thinking toggle
+  // exists from here up (reasoning_effort does not — see above). After
+  // the vision rule so glm-4.5v stays a vision match.
+  {
+    pattern: /(?:z-ai\/)?glm-4\.5/,
+    capabilities: {
+      family: "glm",
+      supportedParams: new Set(["temperature", "topP", "maxTokens"]),
+      usesMaxCompletionTokens: false,
+      vision: false,
+      supportsThinkingToggle: true,
     },
   },
 
@@ -506,6 +558,14 @@ export function supportsVision(model: string): boolean {
  */
 export function supportsReasoningEffortParam(model: string): boolean {
   return detectModelCapabilities(model).supportsReasoningEffort === true;
+}
+
+export function supportsThinkingToggle(model: string): boolean {
+  return detectModelCapabilities(model).supportsThinkingToggle === true;
+}
+
+export function supportsEnableThinkingParam(model: string): boolean {
+  return detectModelCapabilities(model).supportsEnableThinkingParam === true;
 }
 
 // =============================================================================

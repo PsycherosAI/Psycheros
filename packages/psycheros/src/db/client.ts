@@ -35,6 +35,28 @@ import type {
 const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
 
 /**
+ * Parse a memory_summaries.chat_ids cell. Psycheros writes JSON arrays;
+ * entity-loom-era rows carried over by imports store bare comma-joined
+ * ids. Read both shapes — a malformed legacy row must never take the
+ * memory system down.
+ */
+/**
+ * The synthetic memory_summaries row that import-coverage markers in
+ * summarized_chats hang off of (foreign key — they need a parent).
+ */
+export const IMPORT_COVERAGE_SUMMARY_ID = "import-backfill";
+
+export function parseChatIds(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.map((id) => String(id));
+  } catch {
+    // Bare comma-joined legacy shape falls through to the split below.
+  }
+  return raw.split(",").map((id) => id.trim()).filter((id) => id.length > 0);
+}
+
+/**
  * Row type for conversations as stored in SQLite.
  */
 interface ConversationRow {
@@ -1599,7 +1621,7 @@ export class DBClient {
     return {
       id: row.id,
       filePath: row.file_path,
-      chatIds: JSON.parse(row.chat_ids),
+      chatIds: parseChatIds(row.chat_ids),
     };
   }
 
@@ -1742,6 +1764,72 @@ export class DBClient {
   }
 
   /**
+   * Imported threads keep their history out of the nightly catch-up, but
+   * their future messages are ordinary conversations. The ledger draws
+   * that line: every date an import already carries is recorded as
+   * consumed, so only messages the thread gains from now on are queued.
+   * Uses the same modifier the unsummarized-date query uses — coverage
+   * keys must match it exactly or the days re-list forever.
+   */
+  markImportConversationsCovered(modifier?: string): void {
+    this.ensureImportCoverageParent();
+    const now = new Date().toISOString();
+    if (modifier) {
+      this.db.exec(
+        `INSERT OR IGNORE INTO summarized_chats (chat_id, message_date, summary_id, summarized_at)
+         SELECT DISTINCT m.conversation_id, DATE(datetime(m.created_at, ?)), '${IMPORT_COVERAGE_SUMMARY_ID}', ?
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.source_type = 'import' AND m.created_at IS NOT NULL`,
+        [modifier, now],
+      );
+    } else {
+      this.db.exec(
+        `INSERT OR IGNORE INTO summarized_chats (chat_id, message_date, summary_id, summarized_at)
+         SELECT DISTINCT m.conversation_id, DATE(m.created_at), '${IMPORT_COVERAGE_SUMMARY_ID}', ?
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.source_type = 'import' AND m.created_at IS NOT NULL`,
+        [now],
+      );
+    }
+  }
+
+  /**
+   * The coverage rows point into memory_summaries by foreign key, so
+   * they share one synthetic parent. The startup integrity check must
+   * not mistake that parent for a lost memory and cascade-delete the
+   * coverage underneath it (see the exemption in trigger.ts).
+   */
+  ensureImportCoverageParent(): void {
+    this.db.exec(
+      `INSERT OR IGNORE INTO memory_summaries (id, date, granularity, file_path, chat_ids, created_at)
+       VALUES ('${IMPORT_COVERAGE_SUMMARY_ID}', '1970-01-01', 'daily', 'import://backfill', '[]', ?)`,
+      [new Date().toISOString()],
+    );
+  }
+
+  /**
+   * One-time backfill for installs whose imports predate coverage
+   * marking. The app_metadata marker keeps it from ever re-firing — a
+   * second sweep would swallow dates an imported thread gains AFTER the
+   * backfill, which the nightly catch-up must still see. Returns true
+   * when the sweep ran.
+   */
+  backfillImportChatCoverage(modifier?: string): boolean {
+    const done = this.db.prepare(
+      "SELECT value FROM app_metadata WHERE key = 'import_chat_coverage_backfilled'",
+    ).get();
+    if (done) return false;
+    this.markImportConversationsCovered(modifier);
+    this.db.exec(
+      "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('import_chat_coverage_backfilled', ?)",
+      [new Date().toISOString()],
+    );
+    return true;
+  }
+
+  /**
    * Gets the most recent memory summary for a granularity level.
    *
    * @param granularity - The granularity level
@@ -1852,7 +1940,7 @@ export class DBClient {
       SELECT m.created_at, m.conversation_id, c.title
       FROM messages m
       LEFT JOIN conversations c ON c.id = m.conversation_id
-      WHERE m.role = 'user' AND m.pulse_id IS NULL AND (c.source_type IS NULL OR c.source_type = 'web')
+      WHERE m.role = 'user' AND m.pulse_id IS NULL AND (c.source_type IS NULL OR c.source_type IN ('web', 'import'))
       ORDER BY m.created_at DESC
       LIMIT 1
     `);
@@ -2491,7 +2579,7 @@ export class DBClient {
     const stmt = this.db.prepare(
       `SELECT m.created_at FROM messages m
        LEFT JOIN conversations c ON c.id = m.conversation_id
-       WHERE m.role = 'user' AND m.pulse_id IS NULL AND (c.source_type IS NULL OR c.source_type = 'web')
+       WHERE m.role = 'user' AND m.pulse_id IS NULL AND (c.source_type IS NULL OR c.source_type IN ('web', 'import'))
        ORDER BY m.created_at DESC LIMIT 1`,
     );
     const row = stmt.get<{ created_at: string }>();

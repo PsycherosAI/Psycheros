@@ -175,9 +175,11 @@ match the historical hardcoded values. The vec0 table dimension is dynamic
 6. Results are sorted by final score and filtered by `minScore`
 7. Excerpts are returned: significant memories are always returned in full
    (capped at 10k chars as a safety net); other granularities use the matched
-   chunk's content directly, or fall back to extracting the title line plus the
-   most query-relevant bullet section (capped at 2000 chars, with oversized
-   segments truncated to fit rather than dropped)
+   chunk's content directly — the first chunk included, rebuilt with the
+   configured chunk sizes — or, for a match that came by words rather than by a
+   chunk, fall back to extracting the title line plus the most query-relevant
+   bullet section (capped at 2000 chars, with oversized segments truncated to
+   fit rather than dropped)
 
 ### Fallback
 

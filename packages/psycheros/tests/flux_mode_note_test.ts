@@ -145,18 +145,19 @@ Deno.test("Flux session's block: state paragraph, mood and instructions inside o
   assertEquals(open, '<flux_state status="on" mode="normal">');
   assert(parts[0].startsWith("My Flux State is currently ON"), parts[0]);
   assert(parts[1].startsWith("The `existing` toolcall"), parts[1]);
+  assert(parts[2].startsWith("Replies generated in this session"), parts[2]);
   assertEquals(
-    parts[2],
+    parts[3],
     `<mood>\n${MOOD_LEAD}\nvalence −0.4, arousal 0.2\n</mood>`,
   );
-  assertEquals(parts[3], INSTRUCTIONS);
+  assertEquals(parts[4], INSTRUCTIONS);
 });
 
 Deno.test("Flux session's block: no mood reading, no mode, no instructions — nothing added", () => {
   const bare = fluxSessionBlock({});
   const [open, parts] = unwrap(bare);
   assertEquals(open, '<flux_state status="on">');
-  assertEquals(parts.length, 2, bare);
+  assertEquals(parts.length, 3, bare);
   for (const mood of [undefined, null, ""]) {
     assertEquals(
       fluxSessionBlock({ mood, instructions: INSTRUCTIONS }),

@@ -71,7 +71,11 @@ Each `src/*/` has a `mod.ts` barrel.
   life of the instance. Per-task temperatures (0.2 / 0.3 / 0.7) are preserved
   wherever the provider allows them — don't flatten them to a single value just
   because one provider is picky.
-- `src/server/` — HTTP, SSE, router, logger, cost estimator, stage-lock
+- `src/server/` — HTTP, SSE, router, logger, cost estimator, stage-lock; serves
+  the graph viewer's one static file (`/vendor/vis-network/vis-network.min.js`,
+  the pinned copy under `web/vendor/` — nothing in the wizard loads from a CDN;
+  the daemon's `tests/no_remote_code_test.ts` reads the wizard's pages too, so
+  move that copy with the daemon's)
 - `src/stages/` — one file per wizard stage
 - `src/parsers/` — one file per platform; ChatGPT is split into a dispatcher
   (`chatgpt.ts`), an official export parser (`chatgpt-official.ts`), a plugin

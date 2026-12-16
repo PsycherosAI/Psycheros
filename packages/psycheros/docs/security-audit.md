@@ -35,6 +35,7 @@ public deployment.
 | S8  | Error messages leak internal paths                      | Low      | **FIXED**                                     |
 | S9  | No auth/IDOR checks on HTTP routes                      | Low      | **Accepted** — the auth proxy handles auth    |
 | S10 | MIME type validation trusts client-provided type        | Low      | **Accepted** — filenames are server-generated |
+| S11 | Page loads third-party scripts from CDNs at runtime     | High     | **FIXED**                                     |
 
 ## Fixed in Psycheros
 
@@ -47,6 +48,14 @@ public deployment.
   uploads, returns 413
 - **S8 (Error leaks)**: 18 catch blocks sanitized — generic messages to clients,
   real errors logged server-side
+- **S11 (Third-party code at runtime)**: the page imported js-tiktoken from
+  esm.sh and fetched its table from tiktoken.pages.dev on every load, and the
+  graph view loaded vis-network from unpkg with no version in the address. All
+  three are pinned copies under `web/vendor/` (its README is the record).
+  `tests/no_remote_code_test.ts` fails on any remote script, module, stylesheet,
+  font or fetch in the page's own code — the daemon's, the import wizard's and
+  the launchers' — and on an outside address written as a string in browser
+  script.
 
 ## Fixed in entity-core
 

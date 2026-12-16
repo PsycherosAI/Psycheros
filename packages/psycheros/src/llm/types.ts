@@ -128,7 +128,9 @@ export interface ChatRequest {
   model: string;
   messages: ChatMessage[];
   stream: boolean;
-  /** Z.ai / NanoGPT: enables chain-of-thought reasoning */
+  /** Model Studio (Alibaba): top-level thinking toggle for hybrid models */
+  enable_thinking?: boolean;
+  /** Z.ai / NanoGPT / DeepSeek: enables chain-of-thought reasoning */
   thinking?: {
     type: "enabled" | "disabled";
     /**

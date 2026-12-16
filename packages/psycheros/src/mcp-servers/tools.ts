@@ -23,7 +23,10 @@ function textResult(
   return { toolCallId: ctx.toolCallId, content, isError };
 }
 
-/** Build every tool the manager's current state warrants. */
+/** Build every tool the manager's cached discovery warrants. The lists
+ *  are the last successful ones, so a session that died keeps its tools
+ *  offered — the call opens a fresh session — and tools never appear or
+ *  vanish mid-conversation over a dropped connection. */
 export function buildMcpTools(
   manager: ReturnType<typeof getMcpServerManager> = getMcpServerManager(),
 ): Tool[] {
@@ -31,8 +34,7 @@ export function buildMcpTools(
 
   for (const cfg of manager.enabledConfigs()) {
     const conn = manager.states().find((s) => s.id === cfg.id);
-    if (conn?.status !== "connected") continue;
-    for (const info of conn.tools) {
+    for (const info of conn?.tools ?? []) {
       if (cfg.tools[info.name] !== true) continue; // per-tool opt-in
       const wireName = mcpToolWireName(cfg.id, info.name);
       const serverLabel = cfg.name || cfg.id;
@@ -65,7 +67,7 @@ export function buildMcpTools(
     }
   }
 
-  if (manager.hasConnectedServer()) {
+  if (manager.hasDiscoveredServer()) {
     tools.push(
       {
         definition: {

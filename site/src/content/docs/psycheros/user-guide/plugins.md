@@ -91,10 +91,18 @@ servers. Tools, resources, and prompts from other projects arrive as new
 capabilities, local or remote, as long as it speaks MCP.
 
 Add a server with a name, an id, and either a launch command for a local process
-(stdio, with optional env vars) or a URL and headers for a remote one (HTTP).
-**Test Connection** runs the server and lists what it offers, and every tool
-stays **off until you switch it on**, one checkbox per tool. Changes apply on
-the entity's next turn, no restart.
+(stdio) or a URL and headers for a remote one (HTTP). A local server's
+**Environment variables** box takes one `NAME: value` per line; that is where a
+server's key usually goes. A value whose name contains key, token, secret or
+authorization is shown masked — type over it to replace it, or empty the box to
+remove them all. **Connect & Browse** connects to the server and lists what it
+offers, and every tool stays **off until you switch it on**, one checkbox per
+tool. Changes apply on the entity's next turn, no restart.
+
+Remote servers forget their sessions now and then (a redeploy, an expired
+session). When that happens, the next request opens a fresh session with the
+saved settings on its own. **Refresh** on a server's card reconnects it by hand,
+and a red dot marks a server that could not connect, with the reason.
 
 Tools arrive namespaced `mcp_<id>_<tool>`, so it's always clear which server a
 tool belongs to and collisions with built-ins are impossible. While any server

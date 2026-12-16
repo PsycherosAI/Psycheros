@@ -374,7 +374,7 @@ async function toggleView(view) {
     if (listView) listView.classList.add('gv-hidden');
     if (graphView) graphView.classList.remove('gv-hidden');
 
-    // Lazy-load vis-network on first toggle
+    // Lazy-load the vendored vis-network (web/vendor/vis-network) on first toggle
     if (!network && typeof vis === 'undefined') {
       const container = document.getElementById('graph-container');
       if (container) {
@@ -382,7 +382,7 @@ async function toggleView(view) {
       }
       await new Promise((resolve, reject) => {
         const script = document.createElement('script');
-        script.src = 'https://unpkg.com/vis-network/standalone/umd/vis-network.min.js';
+        script.src = '/vendor/vis-network/vis-network.min.js';
         script.onload = resolve;
         script.onerror = reject;
         document.head.appendChild(script);

@@ -1162,6 +1162,27 @@ at `.psycheros/mcp-servers.json`. Design + owner rulings:
   warranted; new dynamic tools must keep that prefix or they leak.
 - Stdio spawns get a MINIMAL env (PATH/HOME/TMPDIR + user-configured vars) —
   never the daemon's whole environment.
+- **What the page cannot hold comes from the stored config on every route that
+  uses a server as the page sent it** (`restoreFromStored` — save AND Connect &
+  Browse): the real value behind a masked secret, in a header or an environment
+  variable (`MCP_SENSITIVE_NAME_RE` decides what is masked in API responses). A
+  route that skips it sends the mask to the server (the SDK's `Headers` rejects
+  it: `Failed to construct 'Headers': … ByteString`) or saves the mask away. A
+  stdio transport that arrives with NO env at all keeps the stored one (an older
+  page, an API client); an env box the page sends is what counts, emptied or
+  not.
+- **Sessions are disposable; the cached lists are what the entity is offered.**
+  `McpServerManager.request()` is the ONE path for tools, resources and prompts:
+  a 404/410 (the server forgot the session) opens a fresh session with the saved
+  config and sends the request once more; a 401 ends the session and is never
+  retried; anything that may have run is never replayed; `client.onclose` marks
+  the state and keeps the lists. Connects are single-flight, `applySettings`
+  reconnects only absent / errored / changed-transport servers, Refresh is a
+  forced reconnect (`POST /api/mcp-servers/reconnect`). Don't reintroduce a
+  `status === "connected"` gate in `buildMcpTools` — a dead session then made
+  the entity's tools vanish mid-conversation — and don't swallow a failed
+  `tools/list` for a server that declares tools (`discoverTools`): "connected, 0
+  tools" reads as a server that offers nothing.
 
 ## Audio settings, audio clips and files
 
@@ -1587,6 +1608,15 @@ unchanged). Entity-directed, per-conversation scene backdrops. Design + phasing
   color).
 - New frontend features get a design doc from
   [`docs/design/TEMPLATE.md`](docs/design/TEMPLATE.md) before implementation.
+- **No third-party code at runtime.** Browser libraries are pinned copies under
+  `web/vendor/` (its README is the record — add a row when adding one).
+  `tests/no_remote_code_test.ts` reads every browser surface in the repo and
+  fails on a remote script, module, stylesheet, font or fetch, or on an outside
+  address written as a string in browser script; the addresses the page opens
+  FOR the person are listed in that test, one line each. The last three CDN
+  loads were the token counter (js-tiktoken from esm.sh, its table from
+  tiktoken.pages.dev, both on every page load) and the network graph view
+  (vis-network from unpkg, unpinned).
 - **The content column never widens past the screen** — `.main`'s track is
   `minmax(0, 1fr)`, so a view cannot grow to fit one wide element; anything
   wider than the screen has to handle that itself. Dropdowns shrink

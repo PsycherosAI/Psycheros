@@ -69,8 +69,6 @@ let tokenizerFailed = false;
 // Tokenizer
 // =============================================================================
 
-const TOKENIZER_RANKS_URL = 'https://tiktoken.pages.dev/js/cl100k_base.json';
-
 /**
  * Estimate tokens using the simple chars/4 heuristic (fallback).
  */
@@ -93,15 +91,16 @@ function countTokens(text) {
 }
 
 /**
- * Initialize the tokenizer by loading js-tiktoken from esm.sh and
- * fetching cl100k_base ranks from tiktoken CDN.
+ * Initialize the tokenizer from the vendored js-tiktoken and its
+ * cl100k_base ranks (web/vendor/js-tiktoken — see its README). Both are
+ * local files: counting tokens never asks another host for anything.
  */
 async function initTokenizer() {
   try {
-    const { Tiktoken } = await import('https://esm.sh/js-tiktoken@1.0.21/lite');
-    const res = await fetch(TOKENIZER_RANKS_URL);
-    if (!res.ok) throw new Error(`Failed to fetch ranks: ${res.status}`);
-    const ranks = await res.json();
+    const [{ Tiktoken }, { default: ranks }] = await Promise.all([
+      import('/vendor/js-tiktoken/lite.js'),
+      import('/vendor/js-tiktoken/ranks/cl100k_base.js')
+    ]);
     tokenizer = new Tiktoken(ranks);
     tokenizerReady = true;
     // Re-render if context inspector is open
@@ -6702,25 +6701,30 @@ async function mcpFetchList() {
   return await resp.json();
 }
 
+// "Name: value", one per line — the headers box and the env box.
+function mcpParsePairs(el) {
+  var pairs = {};
+  (el.value || '').split('\n').forEach(function (line) {
+    var i = line.indexOf(':');
+    if (i > 0) {
+      var k = line.slice(0, i).trim();
+      var v = line.slice(i + 1).trim();
+      if (k && v) pairs[k] = v;
+    }
+  });
+  return pairs;
+}
+
 function mcpBuildConfigFromForm() {
   var id = (document.getElementById('mcp-f-id').value || '').trim();
   var name = (document.getElementById('mcp-f-name').value || '').trim();
   var type = document.getElementById('mcp-f-type').value;
   var transport;
   if (type === 'http') {
-    var headers = {};
-    (document.getElementById('mcp-f-headers').value || '').split('\n').forEach(function (line) {
-      var i = line.indexOf(':');
-      if (i > 0) {
-        var k = line.slice(0, i).trim();
-        var v = line.slice(i + 1).trim();
-        if (k && v) headers[k] = v;
-      }
-    });
-    transport = { type: 'http', url: (document.getElementById('mcp-f-url').value || '').trim(), headers: headers };
+    transport = { type: 'http', url: (document.getElementById('mcp-f-url').value || '').trim(), headers: mcpParsePairs(document.getElementById('mcp-f-headers')) };
   } else {
     var parts = (document.getElementById('mcp-f-command').value || '').trim().split(/\s+/);
-    transport = { type: 'stdio', command: parts[0] || '', args: parts.slice(1) };
+    transport = { type: 'stdio', command: parts[0] || '', args: parts.slice(1), env: mcpParsePairs(document.getElementById('mcp-f-env')) };
   }
   return {
     id: id,
@@ -6737,6 +6741,9 @@ function mcpRenderEditor() {
   var t = mcpDraft.transport || { type: 'stdio', command: '' };
   var isHttp = t.type === 'http';
   var argsStr = t.type === 'stdio' ? [t.command].concat(t.args || []).join(' ') : '';
+  var envStr = t.type === 'stdio'
+    ? Object.entries(t.env || {}).map(function (e) { return e[0] + ': ' + e[1]; }).join('\n')
+    : '';
   var headersStr = t.type === 'http'
     ? Object.entries(t.headers || {}).map(function (e) { return e[0] + ': ' + e[1]; }).join('\n')
     : '';
@@ -6750,6 +6757,8 @@ function mcpRenderEditor() {
     '<option value="http"' + (isHttp ? ' selected' : '') + '>Remote server (HTTP)</option></select></div>' +
     '<div class="llm-field" id="mcp-f-stdio-wrap" style="' + (isHttp ? 'display:none;' : '') + '"><label>Launch command (with arguments)</label>' +
     '<input type="text" id="mcp-f-command" class="input-field llm-input" value="' + mcpEscape(argsStr) + '" placeholder="deno run -A village-server.ts"></div>' +
+    '<div class="llm-field" id="mcp-f-env-wrap" style="' + (isHttp ? 'display:none;' : '') + '"><label>Environment variables (one per line, <code>NAME: value</code>)</label>' +
+    '<textarea id="mcp-f-env" class="settings-textarea" rows="2" style="font-family:monospace;">' + mcpEscape(envStr) + '</textarea></div>' +
     '<div class="llm-field" id="mcp-f-http-wrap" style="' + (isHttp ? '' : 'display:none;') + '"><label>URL</label>' +
     '<input type="text" id="mcp-f-url" class="input-field llm-input" value="' + mcpEscape(t.url || '') + '" placeholder="https://village.example.com/mcp"></div>' +
     '<div class="llm-field" id="mcp-f-headers-wrap" style="' + (isHttp ? '' : 'display:none;') + '"><label>Headers (one per line, <code>Key: value</code>)</label>' +
@@ -6758,7 +6767,7 @@ function mcpRenderEditor() {
     '<div style="display:flex;gap:var(--sp-2);margin-top:var(--sp-3);flex-wrap:wrap;">' +
     '<button type="button" class="btn btn--ghost" onclick="Psycheros.mcpTestServer()">Connect &amp; Browse</button>' +
     '<button type="button" class="btn btn--primary" onclick="Psycheros.mcpSaveServer()">Save</button>' +
-    '<button type="button" class="btn btn--ghost" onclick="Psychros.mcpCloseEditor()">Cancel</button>' +
+    '<button type="button" class="btn btn--ghost" onclick="Psycheros.mcpCloseEditor()">Cancel</button>' +
     '</div>' +
     '<div id="mcp-discovery" style="margin-top:var(--sp-3);"></div>' +
     '</div>';
@@ -6768,6 +6777,7 @@ function mcpRenderEditor() {
 function mcpTransportChanged() {
   var type = document.getElementById('mcp-f-type').value;
   document.getElementById('mcp-f-stdio-wrap').style.display = type === 'stdio' ? '' : 'none';
+  document.getElementById('mcp-f-env-wrap').style.display = type === 'stdio' ? '' : 'none';
   document.getElementById('mcp-f-http-wrap').style.display = type === 'http' ? '' : 'none';
   document.getElementById('mcp-f-headers-wrap').style.display = type === 'http' ? '' : 'none';
 }
@@ -6920,19 +6930,17 @@ async function mcpDeleteServer(id) {
   }
 }
 
-// Re-apply settings — reconnects servers stuck in error and refreshes counts.
+// Reconnect — drops the server's session and opens a fresh one with the saved settings.
 async function mcpRefresh(id) {
   try {
-    var data = await mcpFetchList();
-    var servers = data.servers || [];
-    if (!servers.some(function (s) { return s.id === id; })) return;
-    var resp = await fetch('/api/mcp-servers', {
+    var resp = await fetch('/api/mcp-servers/reconnect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ servers: servers }),
+      body: JSON.stringify({ id: id }),
     });
     var result = await resp.json();
     if (!result.success) { showToast(result.error || 'Refresh failed', 'error'); return; }
+    if (!result.connected) { showToast('Could not connect: ' + (result.error || 'unknown reason'), 'error'); }
     htmx.ajax('GET', '/fragments/settings/plugins/mcp', { target: '#settings-content', swap: 'innerHTML' });
   } catch (e) {
     showToast('Refresh failed: ' + e.message, 'error');

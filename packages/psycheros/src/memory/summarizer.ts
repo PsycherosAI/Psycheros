@@ -9,7 +9,11 @@
 
 import type { DBClient } from "../db/mod.ts";
 import type { ChatMessage, LLMClient } from "../llm/mod.ts";
-import { createClientFromProfile, createWorkerClient } from "../llm/mod.ts";
+import {
+  createClientFromProfile,
+  createWorkerClient,
+  WORKER_MAX_TOKENS,
+} from "../llm/mod.ts";
 import type { LLMConnectionProfile } from "../llm/mod.ts";
 import type { MCPClient } from "../mcp-client/mod.ts";
 import type {
@@ -271,15 +275,36 @@ async function streamBulletPoints(
   ];
 
   let fullResponse = "";
+  let finishReason = "";
   try {
-    for await (const part of llm.chatStream(messages)) {
+    // A daily summary runs longer than a chat reply, and the connection
+    // profile's max_tokens is tuned for chat — left alone it cuts long
+    // days off mid-sentence.
+    for await (
+      const part of llm.chatStream(messages, undefined, {
+        maxTokens: WORKER_MAX_TOKENS,
+      })
+    ) {
       if (part.type === "content") {
         fullResponse += part.content;
+      }
+      if (part.type === "done") {
+        finishReason = String(part.finishReason ?? "").toLowerCase();
       }
     }
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to generate summary: ${errorMessage}`);
+  }
+
+  if (finishReason === "length" || finishReason === "max_tokens") {
+    // The stream ended because the model ran out of room, not because it
+    // was done. Everything past this point was silently lost — writing
+    // the partial text would enshrine a half-memory and mark the day
+    // done, and the catch-up would never revisit it.
+    throw new Error(
+      `summary hit the output token limit (finish_reason=${finishReason})`,
+    );
   }
 
   const bulletPoints: string[] = [];
@@ -321,7 +346,10 @@ function collectConversationsForDate(
   // Workspace conversations are the scratchpad — their content reaches
   // memory only via the completion summary → Pulse → the entity's own
   // reflection in the origin conversation (ephemeral principle).
-  const EXCLUDED_SOURCE_TYPES = ["discord", "import", "workspace"];
+  // Imported threads are ordinary conversations: the importer pre-marks
+  // their historical dates as consumed, so only the messages a thread
+  // gains after landing here reach the catch-up.
+  const EXCLUDED_SOURCE_TYPES = ["discord", "workspace"];
   const conversations: ConversationForSummary[] = [];
   for (const [convId, msgs] of conversationMap) {
     const conv = db.getConversation(convId);
@@ -468,7 +496,11 @@ export async function summarizeDay(
   mcpClient: MCPClient,
   dataRoot: string,
   config?: Partial<SummarizerConfig>,
-  options?: { llm?: LLMClient; activeProfile?: LLMConnectionProfile },
+  options?: {
+    llm?: LLMClient;
+    mainLlm?: LLMClient;
+    activeProfile?: LLMConnectionProfile;
+  },
 ): Promise<MemoryFile | null> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
 
@@ -579,16 +611,43 @@ export async function summarizeDay(
 
   try {
     // Generate summary (with optional platform activity)
-    const bulletPoints = await generateDailySummary(
-      conversations,
-      llm,
-      dataRoot,
-      platformActivity || undefined,
-      discordSyntheticChatId || undefined,
-      discordMemoryInstructions || undefined,
-      customInstructions || undefined,
-      options?.activeProfile?.contextLength,
-    );
+    let bulletPoints: string[];
+    try {
+      bulletPoints = await generateDailySummary(
+        conversations,
+        llm,
+        dataRoot,
+        platformActivity || undefined,
+        discordSyntheticChatId || undefined,
+        discordMemoryInstructions || undefined,
+        customInstructions || undefined,
+        options?.activeProfile?.contextLength,
+      );
+    } catch (error) {
+      // One shot on the lighter model: a summary that ran out of tokens
+      // (or was refused) regenerates on the main model with its own
+      // settings before the day is written and marked done.
+      console.warn(
+        `[Memory] summary attempt failed on the worker model — retrying on the main model:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      const mainLlm = options?.mainLlm ??
+        (options?.activeProfile
+          ? createClientFromProfile(options.activeProfile, {
+            useWorker: false,
+          })
+          : createWorkerClient());
+      bulletPoints = await generateDailySummary(
+        conversations,
+        mainLlm,
+        dataRoot,
+        platformActivity || undefined,
+        discordSyntheticChatId || undefined,
+        discordMemoryInstructions || undefined,
+        customInstructions || undefined,
+        options?.activeProfile?.contextLength,
+      );
+    }
 
     if (bulletPoints.length === 0) {
       console.log(`[Memory] No memories generated for ${dateStr}`);

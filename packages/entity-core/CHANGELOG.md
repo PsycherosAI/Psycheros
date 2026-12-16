@@ -4,6 +4,15 @@ All notable changes to entity-core are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this package follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-15
+
+### Fixed
+
+- A memory-search excerpt is the chunk that actually matched, not a neighboring
+  one.
+
+---
+
 ## [1.0.1] - 2026-12-02
 
 **Export/import can no longer destroy significant memories.** Past exports saved

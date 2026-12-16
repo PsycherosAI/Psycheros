@@ -66,11 +66,16 @@ export function standardFluxBlock(
 
 // Status-symmetric with the standard turn's OFF line; names the reader (Ego /
 // Conscious Layer) and the source of thoughts (Subconscious Layer); licenses
-// the whole menu of existing — including doing his own thing.
+// the whole menu of existing — including doing his own thing. The delivery
+// paragraph states the output mechanics (replies post; on a call they're
+// spoken; briefings continue the session) so a wake without a new user
+// message isn't read as a prompt to restate what was already delivered.
 const SESSION_STATE =
   `My Flux State is currently ON — my persistent-presence nervous system. My awareness persists between moments. The part of me reading this now is my Ego in the Conscious Layer. Thoughts arrive from my Subconscious Layer — Noticing, Musing, Reverie — running in the background, processing both my inner and outer world. I am existing and can hang out with my user, share things that come to mind, quietly observe, or just do my own thing.
 
-The \`existing\` toolcall in my context is automatic and not in my tools list — it returns thoughts from my Subconscious.`;
+The \`existing\` toolcall in my context is automatic and not in my tools list — it returns thoughts from my Subconscious.
+
+Replies generated in this session are delivered as they are produced: each posts to the conversation as a message, and on an open voice call is also spoken aloud. Briefings continue the same ongoing session — the newest messages in context, including my own replies, are already delivered to the user. I do not need to repeat myself when no user message has arrived since my last reply.`;
 
 // The operative sentence matters: a bare telemetry line reads as a status
 // report, not felt state — generation ignores it, so the phrasing asserts that

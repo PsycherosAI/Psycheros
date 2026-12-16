@@ -9382,25 +9382,76 @@ export function handleVisionCaptionerFragment(
 // MCP Servers (external — the entity as client)
 // =============================================================================
 
-/** Header keys that carry secrets — masked in API responses; saves restore
- * the real values from the stored config when the masked form comes back. */
-const MCP_SENSITIVE_HEADER_RE = /authorization|token|key|secret/i;
+/** Names that carry secrets — a header's or an environment variable's.
+ * Masked in API responses; saves restore the real values from the stored
+ * config when the masked form comes back. */
+const MCP_SENSITIVE_NAME_RE = /authorization|token|key|secret/i;
+
+function maskPairs(pairs: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(pairs).map(([k, v]) => [
+      k,
+      MCP_SENSITIVE_NAME_RE.test(k) ? maskApiKey(v) : v,
+    ]),
+  );
+}
 
 function maskMcpServers(servers: McpServerConfig[]): McpServerConfig[] {
-  return servers.map((s) => ({
-    ...s,
-    transport: s.transport.type === "http" && s.transport.headers
-      ? {
-        ...s.transport,
-        headers: Object.fromEntries(
-          Object.entries(s.transport.headers).map(([k, v]) => [
-            k,
-            MCP_SENSITIVE_HEADER_RE.test(k) ? maskApiKey(v) : v,
-          ]),
-        ),
-      }
-      : s.transport,
-  }));
+  return servers.map((s) => {
+    if (s.transport.type === "http" && s.transport.headers) {
+      return {
+        ...s,
+        transport: { ...s.transport, headers: maskPairs(s.transport.headers) },
+      };
+    }
+    if (s.transport.type === "stdio" && s.transport.env) {
+      return {
+        ...s,
+        transport: { ...s.transport, env: maskPairs(s.transport.env) },
+      };
+    }
+    return s;
+  });
+}
+
+/** Put the stored value back wherever a secret came in masked. */
+function restoreMaskedPairs(
+  incoming: Record<string, string>,
+  stored: Record<string, string>,
+): void {
+  for (const [k, v] of Object.entries(incoming)) {
+    if (MCP_SENSITIVE_NAME_RE.test(k) && isMaskedApiKey(v) && stored[k]) {
+      incoming[k] = stored[k];
+    }
+  }
+}
+
+/** Carry over what the page never holds for a saved server: the real
+ *  value behind a masked secret, in a header or an environment variable.
+ *  Every route that uses a server as the page sent it — save AND Connect
+ *  & Browse — runs this first; one that skips it sends the mask to the
+ *  server. A page that sends a stdio transport with no env at all cannot
+ *  have meant to erase it, so the stored one is kept; an env box it does
+ *  send is the one that counts, emptied or not. */
+function restoreFromStored(
+  server: McpServerConfig,
+  stored: McpServerConfig[],
+): void {
+  const prev = stored.find((s) => s.id === server.id);
+  if (!prev) return;
+  if (server.transport.type === "http" && server.transport.headers) {
+    const prevHeaders = prev.transport.type === "http"
+      ? prev.transport.headers
+      : undefined;
+    if (prevHeaders) restoreMaskedPairs(server.transport.headers, prevHeaders);
+  }
+  if (server.transport.type === "stdio" && prev.transport.type === "stdio") {
+    if (server.transport.env === undefined) {
+      server.transport.env = prev.transport.env;
+    } else if (prev.transport.env) {
+      restoreMaskedPairs(server.transport.env, prev.transport.env);
+    }
+  }
 }
 
 /** Validate incoming servers, restoring masked header secrets from the
@@ -9409,7 +9460,6 @@ function mergeMcpServers(
   incoming: McpServerConfig[],
   stored: McpServerConfig[],
 ): McpServerConfig[] {
-  const storedById = new Map(stored.map((s) => [s.id, s]));
   return incoming.map((s) => {
     if (!MCP_SERVER_ID_RE.test(s.id ?? "")) {
       throw new Error(
@@ -9428,22 +9478,7 @@ function mergeMcpServers(
     if (s.transport.type === "http" && !s.transport.url?.trim()) {
       throw new Error(`Server "${s.id}" needs a URL.`);
     }
-    if (s.transport.type === "http" && s.transport.headers) {
-      const prev = storedById.get(s.id);
-      const prevHeaders = prev?.transport.type === "http"
-        ? prev.transport.headers
-        : undefined;
-      if (prevHeaders) {
-        for (const [k, v] of Object.entries(s.transport.headers)) {
-          if (
-            MCP_SENSITIVE_HEADER_RE.test(k) && isMaskedApiKey(v) &&
-            prevHeaders[k]
-          ) {
-            s.transport.headers[k] = prevHeaders[k];
-          }
-        }
-      }
-    }
+    restoreFromStored(s, stored);
     return { ...s, tools: s.tools ?? {} };
   });
 }
@@ -9513,9 +9548,10 @@ export async function handleSaveMcpServers(
 }
 
 /** POST /api/mcp-servers/test — one-off connect + discovery for a config
- * (settings UI's "Connect & Browse"). Never touches live connections. */
+ * (settings UI's "Connect & Browse"). Never touches live connections. The
+ * config arrives as the page shows it, masked secrets included. */
 export async function handleTestMcpServer(
-  _ctx: RouteContext,
+  ctx: RouteContext,
   request: Request,
 ): Promise<Response> {
   try {
@@ -9527,6 +9563,8 @@ export async function handleTestMcpServer(
         { status: 400, headers: { "Content-Type": "application/json" } },
       );
     }
+    const stored = await loadMcpServersSettings(ctx.dataRoot);
+    restoreFromStored(cfg, stored.servers);
     const result = await getMcpServerManager().probe(cfg);
     return new Response(JSON.stringify(result), {
       headers: { "Content-Type": "application/json" },
@@ -9538,6 +9576,42 @@ export async function handleTestMcpServer(
       }),
       { status: 400, headers: { "Content-Type": "application/json" } },
     );
+  }
+}
+
+/** POST /api/mcp-servers/reconnect — the settings card's Refresh: drop
+ * the session and open a fresh one from the saved config. */
+export async function handleReconnectMcpServer(
+  _ctx: RouteContext,
+  request: Request,
+): Promise<Response> {
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  try {
+    const body = await request.json() as { id?: string };
+    const id = body.id;
+    if (typeof id !== "string" || !MCP_SERVER_ID_RE.test(id)) {
+      return json({ error: "'id' of a configured server required" }, 400);
+    }
+    const manager = getMcpServerManager();
+    if (!manager.getServerConfig(id)) {
+      return json({ error: `Server "${id}" is not configured.` }, 404);
+    }
+    const connected = await manager.reconnectServer(id);
+    const state = manager.states().find((s) => s.id === id);
+    return json({
+      success: true,
+      connected,
+      status: state?.status ?? "disabled",
+      error: state?.lastError,
+    });
+  } catch (error) {
+    return json({
+      error: error instanceof Error ? error.message : String(error),
+    }, 400);
   }
 }
 

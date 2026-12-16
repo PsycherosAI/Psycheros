@@ -11,6 +11,11 @@ import { join } from "@std/path";
 import { Database } from "@db/sqlite";
 import type { RouteContext } from "./routes.ts";
 import {
+  DEFAULT_CUTOFF_HOUR,
+  getTimezoneModifier,
+} from "../memory/date-utils.ts";
+import { getDisplayTimezone } from "../pulse/timezone.ts";
+import {
   getLogComponents,
   getLogLevelCounts,
   type LogLevel,
@@ -1415,6 +1420,13 @@ export async function handleAdminDataMigrationChats(
 
     const psychDb = ctx.db.getRawDb();
 
+    // Imported history is pre-consumed — coverage uses the same
+    // modifier the nightly unsummarized-date query uses.
+    const tz = getDisplayTimezone();
+    const modifier = tz
+      ? getTimezoneModifier(tz, DEFAULT_CUTOFF_HOUR)
+      : undefined;
+
     const stream = new ReadableStream({
       async start(controller) {
         const overallStart = Date.now();
@@ -1630,6 +1642,10 @@ export async function handleAdminDataMigrationChats(
               });
             }
           }
+
+          // Imported history is pre-consumed: mark every date these
+          // threads carry so only their future messages reach catch-up.
+          ctx.db.markImportConversationsCovered(modifier);
 
           // Phase 1 done
           emit(controller, {

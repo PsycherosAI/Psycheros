@@ -207,7 +207,10 @@ export class DBWriter {
 
   /**
    * Record a memory summary in the database for tracking.
-   * Matches Psycheros' pattern so the consolidation system recognizes it.
+   * Matches Psycheros' pattern so the consolidation system recognizes it:
+   * chat_ids is a JSON array — the exact shape Psycheros' memory system
+   * parses. A bare comma-joined string here lands in the daemon's
+   * memory_summaries on import and is not the shape it reads.
    */
   recordMemorySummary(
     date: string,
@@ -216,7 +219,7 @@ export class DBWriter {
     chatIds: string[],
   ): void {
     const summaryId = `loom-${granularity}-${date}`;
-    const chatIdsStr = chatIds.join(",");
+    const chatIdsStr = JSON.stringify(chatIds);
 
     this.db.prepare(
       `INSERT OR IGNORE INTO memory_summaries (id, date, granularity, file_path, chat_ids, created_at)

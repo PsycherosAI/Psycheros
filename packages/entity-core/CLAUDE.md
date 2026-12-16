@@ -170,6 +170,14 @@ Traps:
   `src/embeddings/mod.ts`. Deno has the Web Cache API, so Xenova defaults to it
   and skips the filesystem — breaking on-disk download detection. Don't remove
   the override.
+- **A search excerpt is the chunk that matched, rebuilt with the index's own
+  chunk sizes.** `findBestExcerpt` takes `chunkIndex | undefined`: 0 is the
+  first chunk, `undefined` means found by words or matched as a whole (then the
+  keyword window). It re-chunks with `loadEmbeddingRuntimeConfig().chunkParams`,
+  as indexing does. A `> 0` gate and default-sized re-chunking each handed the
+  entity the right memory with the wrong passage —
+  `tests/memory_excerpt_test.ts` drives the real search with a hand-seeded cache
+  to pin it.
 
 ## Knowledge graph
 
