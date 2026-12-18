@@ -28,6 +28,8 @@
 import type { LLMClient } from "../llm/mod.ts";
 import type { ChatMessage } from "../llm/types.ts";
 import type { ToolCall, ToolDefinition } from "../types.ts";
+import { delay } from "@std/async";
+import { cancelOnClose } from "../utils/cancel-on-close.ts";
 
 // =============================================================================
 // Types
@@ -40,6 +42,7 @@ export interface TurnCoreToolResult {
   toolCallId: string;
   content: string;
   isError?: boolean;
+  cancelled?: boolean;
   metadata?: unknown;
   affectedRegions?: string[];
 }
@@ -97,6 +100,8 @@ export function plainToolMessage(
 
 /** The core's outcome for the caller's post-loop policies. */
 export interface TurnCoreOutcome {
+  /** I stopped this turn after its already-running tool results settled. */
+  cancelled?: boolean;
   /** All spoken content, iteration fragments joined by blank lines. */
   spoke: string;
   /** All reasoning, concatenated. */
@@ -118,6 +123,7 @@ export interface TurnCoreOutcome {
 
 export interface TurnCoreConfig {
   client: LLMClient;
+  signal?: AbortSignal;
   /** Iteration budget (classic's DEFAULT_MAX_TOOL_ITERATIONS parity). */
   maxIterations: number;
   /** Tool definitions, re-resolved each iteration (skills index etc.). */
@@ -132,6 +138,7 @@ export interface TurnCoreConfig {
    */
   executeTools: (
     calls: ToolCall[],
+    signal?: AbortSignal,
   ) => Promise<TurnCoreToolResult[]>;
   /** Transient-error retry (provider hiccups). Classic parity: 3×3s.
    * `expectedFinishReasons` + `onRetry` carry classic's retry-on-bad-
@@ -207,8 +214,15 @@ const DEFAULT_SHAPERS: TurnCoreMessageShapers = {
   shapeToolMessage: plainToolMessage,
 };
 
-/** Sleep helper for retry delays. */
-const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** I record a committed call that stopped before it could start. */
+export function cancelledToolResult(call: ToolCall): TurnCoreToolResult {
+  return {
+    toolCallId: call.id,
+    content: "Error: Tool call canceled before execution.",
+    isError: true,
+    cancelled: true,
+  };
+}
 
 /** Boundary markers for reasoning-to-content promotion (any provider's
  * convention — split at the LAST one so late content survives). */
@@ -278,6 +292,7 @@ export async function runAgentLoop(
 ): Promise<TurnCoreOutcome> {
   const {
     client,
+    signal,
     maxIterations,
     toolDefs,
     executeTools,
@@ -310,8 +325,16 @@ export async function runAgentLoop(
   // explanation instead.
   const failStreakByKey = new Map<string, number>();
   let loopGuard = false;
+  const retryDelay = async () => {
+    try {
+      await delay(retry.delayMs, { signal });
+    } catch (error) {
+      if (!signal?.aborted) throw error;
+    }
+  };
 
   while (iter < maxIterations) {
+    if (signal?.aborted) break;
     let gen: TurnCoreGeneration | null = null;
     let lastError: Error | null = null;
 
@@ -326,14 +349,19 @@ export async function runAgentLoop(
         finishReason: "stop",
       };
       try {
+        signal?.throwIfAborted();
         const defs = await toolDefs();
+        signal?.throwIfAborted();
         for await (
           const chunk of client.chatStream(
             messages,
             defs,
-            chatOptions?.() as never,
+            (signal
+              ? { ...chatOptions?.(), signal }
+              : chatOptions?.()) as never,
           )
         ) {
+          signal?.throwIfAborted();
           if (chunk.type === "thinking") {
             g.thinking += chunk.content;
             chunkHandlers.onThinking?.(chunk.content);
@@ -355,12 +383,27 @@ export async function runAgentLoop(
         // retryable-finish recovery unreachable (empty unexpected
         // finishes never retried).
       } catch (error) {
+        if (signal?.aborted) {
+          g.finishReason = "cancelled";
+          gen = g;
+          break;
+        }
         lastError = error instanceof Error ? error : new Error(String(error));
         if (attempt < retry.maxAttempts) {
           retry.onRetry?.(attempt, retry.maxAttempts, "stream_error");
-          await delay(retry.delayMs);
+          await retryDelay();
+          if (signal?.aborted) {
+            g.finishReason = "cancelled";
+            gen = g;
+            break;
+          }
         }
         continue;
+      }
+      if (signal?.aborted) {
+        g.finishReason = "cancelled";
+        gen = g;
+        break;
       }
       // Retryable finish: unexpected finish_reason with NOTHING produced
       // (classic's "upstream connection lost" retry).
@@ -375,7 +418,12 @@ export async function runAgentLoop(
           retry.maxAttempts,
           `finish_reason=${g.finishReason}`,
         );
-        await delay(retry.delayMs);
+        await retryDelay();
+        if (signal?.aborted) {
+          g.finishReason = "cancelled";
+          gen = g;
+          break;
+        }
         continue;
       }
       gen = g;
@@ -383,6 +431,7 @@ export async function runAgentLoop(
     }
 
     if (!gen) {
+      if (signal?.aborted) break;
       // Every attempt failed — the caller's no-speech policies apply.
       console.warn(
         `[TurnCore] generation failed after ${retry.maxAttempts} attempts: ${
@@ -392,10 +441,14 @@ export async function runAgentLoop(
       fatal = lastError;
       break;
     }
+    if (
+      signal?.aborted && !gen.content && !gen.thinking &&
+      gen.toolCalls.length === 0
+    ) break;
 
     // -- Misroute signature 1: finished tool_calls, nothing parsed -----
     if (
-      gen.toolCalls.length === 0 && !gen.content.trim() &&
+      !signal?.aborted && gen.toolCalls.length === 0 && !gen.content.trim() &&
       gen.finishReason === "tool_calls" && misrouteStreak < misroute.maxRetries
     ) {
       misrouteStreak++;
@@ -417,7 +470,8 @@ export async function runAgentLoop(
     // stays thinking (promoting it verbatim into speech leaks the whole
     // reasoning block into the message).
     if (
-      gen.toolCalls.length === 0 && !gen.content.trim() && gen.thinking.trim()
+      !signal?.aborted && gen.toolCalls.length === 0 && !gen.content.trim() &&
+      gen.thinking.trim()
     ) {
       // Classic's full recovery semantics: boundary-split keeps the
       // thinking part as thinking and promotes only the reply; no marker
@@ -441,7 +495,7 @@ export async function runAgentLoop(
     onIterationSummary?.(iter - 1, gen, gen.toolCalls.length);
 
     // -- The caller's policy voice (sleep parks, end_flux, silence) ---
-    if (afterGeneration?.(iter - 1, gen) === "break") {
+    if (afterGeneration?.(iter - 1, gen) === "break" && !signal?.aborted) {
       policyBroke = true;
       break;
     }
@@ -465,13 +519,15 @@ export async function runAgentLoop(
         }
         : shapers.shapeAssistantMessage(gen),
     );
-    const results = await executeTools(gen.toolCalls);
+    const results = signal?.aborted
+      ? gen.toolCalls.map(cancelledToolResult)
+      : await executeTools(gen.toolCalls, signal);
     for (let i = 0; i < gen.toolCalls.length; i++) {
       const call = gen.toolCalls[i];
       const r = results.find((x) => x.toolCallId === call.id) ??
         { toolCallId: call.id, content: "(tool unavailable)" };
       messages.push(shapers.shapeToolMessage(call, r));
-      executedCalls.push(call);
+      if (!r.cancelled) executedCalls.push(call);
 
       // Loop-guard streak: same call (name + exact arguments) failing
       // consecutively. Success or any variation resets the key.
@@ -498,15 +554,16 @@ export async function runAgentLoop(
       }
     }
     afterToolBatch?.(results);
-    if (loopGuard) break;
+    if (loopGuard || signal?.aborted) break;
   }
 
   // Exhausted = the budget ran out naturally. A policy break on the
   // very last iteration must not read as exhaustion (the caller's
   // no-speech endgame is for budget death, not chosen stops).
-  const exhausted = iter >= maxIterations && !policyBroke;
+  const exhausted = iter >= maxIterations && !policyBroke && !signal?.aborted;
 
   return {
+    ...(signal?.aborted ? { cancelled: true } : {}),
     spoke,
     thought,
     toolCalls: executedCalls,
@@ -548,14 +605,27 @@ export type TurnCoreEvent =
  * final event carries the outcome. Caller chunkHandlers/retry
  * callbacks are composed in — events flow regardless.
  */
-export async function* runAgentLoopEvents(
+export function runAgentLoopEvents(
   messages: ChatMessage[],
   config: TurnCoreConfig,
+): AsyncGenerator<TurnCoreEvent> {
+  const lifetime = new AbortController();
+  return cancelOnClose(
+    produceAgentLoopEvents(messages, config, lifetime),
+    lifetime,
+  );
+}
+
+async function* produceAgentLoopEvents(
+  messages: ChatMessage[],
+  config: TurnCoreConfig,
+  lifetime: AbortController,
 ): AsyncGenerator<TurnCoreEvent> {
   const queue: TurnCoreEvent[] = [];
   let notify: (() => void) | null = null;
   let closed = false;
   const push = (ev: TurnCoreEvent) => {
+    if (abandoned) return;
     queue.push(ev);
     notify?.();
     notify = null;
@@ -565,8 +635,16 @@ export async function* runAgentLoopEvents(
   const userRetry = config.retry;
   const userAfterGen = config.afterGeneration;
 
-  void runAgentLoop(messages, {
+  const signal = config.signal
+    ? AbortSignal.any([config.signal, lifetime.signal])
+    : lifetime.signal;
+  let abandoned = false;
+  let completed = false;
+  let failure: unknown;
+  let failed = false;
+  const producer = runAgentLoop(messages, {
     ...config,
+    signal,
     chunkHandlers: {
       onThinking: (c) => {
         push({ type: "thinking", content: c });
@@ -595,12 +673,13 @@ export async function* runAgentLoopEvents(
       config.onReasoningPromoted?.(thinking, content);
     },
     afterGeneration: (i, gen) => {
+      const policy = userAfterGen?.(i, gen) ?? "continue";
       push({ type: "generation", gen });
-      return userAfterGen?.(i, gen) ?? "continue";
+      return policy;
     },
     afterToolBatch: (results) => {
-      push({ type: "tool_results", results });
       config.afterToolBatch?.(results);
+      push({ type: "tool_results", results });
     },
   }).then((outcome) => {
     push({ type: "outcome", outcome });
@@ -608,6 +687,8 @@ export async function* runAgentLoopEvents(
     notify?.();
     notify = null;
   }).catch((error) => {
+    failed = true;
+    failure = error;
     // The core catches per-generation errors; reaching here means a
     // caller hook threw. Surface as a failed outcome.
     push({
@@ -626,13 +707,25 @@ export async function* runAgentLoopEvents(
     notify = null;
   });
 
-  while (true) {
-    while (queue.length > 0) {
-      yield queue.shift()!;
+  try {
+    while (true) {
+      while (queue.length > 0) {
+        yield queue.shift()!;
+      }
+      if (closed) {
+        completed = true;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        notify = resolve;
+      });
     }
-    if (closed) return;
-    await new Promise<void>((resolve) => {
-      notify = resolve;
-    });
+  } finally {
+    abandoned = true;
+    lifetime.abort();
+    await producer;
+    // I surface producer persistence failures when my consumer closes.
+    // deno-lint-ignore no-unsafe-finally
+    if (!completed && failed) throw failure;
   }
 }

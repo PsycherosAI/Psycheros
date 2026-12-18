@@ -11,16 +11,18 @@ handling depends on **why** the stream was cancelled:
 
 - **Network drop / tab close / conversation switch** — the server keeps draining
   the generator to completion, just stops forwarding chunks to the gone client.
-  This guarantees post-yield persistence (notably tool results) still runs,
-  preventing orphaned tool_calls that historically caused infinite re-issuing
-  loops on the next turn.
+  Completed generation and tool-result writes belong to the producer callbacks;
+  disconnects keep that turn running and retain its normal tool/history
+  behavior.
 - **Explicit Stop button (double-tap)** — the client POSTs to `/api/chat/stop`
   first, then aborts. The chat handler's `cancel()` consumes that flag and
   aborts with `reason: { name: "StopRequested" }`, which the for-await branches
-  on to `break` instead of draining. The turn halts: further persistence and
-  tool execution are skipped. This is required to limit cost during glitched
-  generations and to interrupt tool misuse (e.g., the entity running wild with
-  `shell`).
+  on to stop forwarding. A separate turn signal cancels pending model I/O and
+  retry waits and prevents new iterations or undispatched tools. Already-running
+  tools finish; their real results are persisted before the producer settles and
+  the conversation lock is released. Committed calls stopped before execution
+  receive explicit canceled results. Closing the generator also cancels and
+  joins its producer. Stop does not roll back a tool's external effects.
 
 Event flow:
 `message_id (user) → context → thinking → content → tool_call → tool_result → image_generated → metrics → done → message_id (assistant)`
@@ -49,10 +51,11 @@ context.
 
 Body: `{ conversationId: string }`. Marks the conversation's in-flight turn as
 user-stopped. The next `cancel()` on the per-request stream consumes the flag
-and aborts with `reason.name === "StopRequested"` so the for-await breaks
-instead of draining. The flag is consumed on next turn start if it wasn't (e.g.,
-the POST arrived after the turn completed), so stale flags don't affect future
-turns.
+and aborts both the output stream and its turn signal with
+`reason.name === "StopRequested"`. The producer stops new work, settles and
+persists running tools, then releases serialization. The flag is consumed on
+next turn start if it wasn't (e.g., the POST arrived after the turn completed),
+so stale flags don't affect future turns.
 
 ### Persistent Channel (`GET /api/events`)
 
@@ -943,3 +946,18 @@ ID. Subsystem deep reference: [`workspace.md`](workspace.md).
 | `src/voice/pipeline.ts`              | WalkieTalkieSession — per-session walkie-talkie state machine                                               |
 | `src/workspace/supervisor.ts`        | WorkspaceSupervisor singleton — OpenCode spawn, event stream, stall watchdog                                |
 | `src/workspace/engaged-runner.ts`    | Turn-based entity↔OpenCode loop, suspend/resume                                                             |
+
+### My cooperative turn-cancellation contract
+
+I accept an optional `ProcessOptions.signal` for a turn and pass the combined
+turn-lifetime signal to tools as optional `ToolContext.signal`. I cancel pending
+model requests and retry waits and stop dispatching new tools when that signal
+aborts. A cooperative tool should observe the signal, stop further side effects,
+and settle with its actual outcome. I do not claim to terminate a tool that
+ignores cancellation or to undo an effect already delivered.
+
+I wait for every dispatched tool to settle and persist its real result before
+releasing my tool and conversation serialization. An uncooperative tool can keep
+its conversation locked until it finishes. I keep ordinary chat disconnection
+separate from explicit Stop: a disconnect drains the existing turn, while Stop
+cancels new work. Voice-call signal wiring is a separate follow-up.

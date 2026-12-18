@@ -5,6 +5,7 @@
  * Provides a central registry for looking up tool definitions and executors.
  */
 
+import { abortable } from "@std/async";
 import type { ToolCall, ToolDefinition, ToolResult } from "../types.ts";
 import type { Tool, ToolContext, ToolVisibilityContext } from "./types.ts";
 import { shellTool } from "./shell.ts";
@@ -317,7 +318,7 @@ export class ToolRegistry {
    * Acquires a mutex lock before executing any tools, ensuring that shared
    * resources (identity files, knowledge graph, memories) are never modified
    * by two turns simultaneously. Tools within a single call still run in
-   * parallel via Promise.all.
+   * parallel; every dispatched call settles before this mutex releases.
    *
    * @param toolCalls - Array of tool calls to execute
    * @param baseContext - The execution context (toolCallId added per-call)
@@ -326,6 +327,7 @@ export class ToolRegistry {
   async executeAll(
     toolCalls: ToolCall[],
     baseContext: Omit<ToolContext, "toolCallId">,
+    signal?: AbortSignal,
   ): Promise<ToolResult[]> {
     // Acquire lock: replace the promise before awaiting to prevent the
     // microtask race where two callers both pass `await` on the same promise.
@@ -334,13 +336,42 @@ export class ToolRegistry {
       release = resolve;
     });
     const previous = this.toolLock;
-    this.toolLock = myTurn;
-
-    await previous;
+    // I release a cancelled waiter while keeping future callers behind
+    // its still-running predecessor.
+    this.toolLock = previous.then(() => myTurn);
+    const cancelled = (toolCall: ToolCall): ToolResult => ({
+      toolCallId: toolCall.id,
+      content: "Error: Tool call canceled before execution.",
+      isError: true,
+      cancelled: true,
+    });
 
     try {
-      return await Promise.all(
-        toolCalls.map((toolCall) => this.execute(toolCall, baseContext)),
+      try {
+        await (signal ? abortable(previous, signal) : previous);
+      } catch (error) {
+        if (signal?.aborted) return toolCalls.map(cancelled);
+        throw error;
+      }
+      const settled = await Promise.allSettled(
+        toolCalls.map((toolCall) =>
+          signal?.aborted ? cancelled(toolCall) : this.execute(toolCall, {
+            ...baseContext,
+            signal: signal ?? baseContext.signal,
+          })
+        ),
+      );
+      // I settle running siblings even when another dispatch fails unexpectedly.
+      return settled.map((entry, index) =>
+        entry.status === "fulfilled" ? entry.value : {
+          toolCallId: toolCalls[index].id,
+          content: `Error executing tool '${toolCalls[index].function.name}': ${
+            entry.reason instanceof Error
+              ? entry.reason.message
+              : String(entry.reason)
+          }`,
+          isError: true,
+        }
       );
     } finally {
       release();

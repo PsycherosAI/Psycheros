@@ -1829,7 +1829,7 @@ interface RetryChatRequestBody {
 // Stop-requested registry
 // -----------------------------------------------------------------------------
 // The Stop button needs different semantics from a network disconnect: stop
-// must actually halt the turn (no further persistence, no further tool calls)
+// must stop new work while running tools settle and persist before unlock
 // to limit cost during glitched generations and to interrupt tool misuse.
 // Network disconnect must drain the generator so tool results persist and
 // don't orphan.
@@ -2049,6 +2049,7 @@ export async function handleChat(
   consumeStopRequest(body.conversationId);
   const abortController = new AbortController();
   const { signal } = abortController;
+  const turnAbortController = new AbortController();
 
   // Create a ReadableStream that will produce SSE events
   // Heartbeat: emit a ping every 15s to keep the connection alive through
@@ -2131,14 +2132,13 @@ export async function handleChat(
         );
 
         // Process the message and stream chunks. After client disconnect we
-        // drain the generator so post-yield persistence (tool results) still
-        // runs — breaking would orphan tool calls. The exception is an
+        // drain the normal turn while its producer persists results. An
         // explicit user Stop (signal.reason.name === "StopRequested"), which
-        // must halt the turn to limit cost during glitched generations and
-        // interrupt tool misuse.
+        // cancels the producer and waits for running tools before unlock.
         for await (
           const chunk of turn.process(body.conversationId, userMessage, {
             deviceType: body.deviceType,
+            signal: turnAbortController.signal,
             visionImages: visionImages.length > 0 ? visionImages : undefined,
           })
         ) {
@@ -2229,9 +2229,12 @@ export async function handleChat(
       if (heartbeat) clearInterval(heartbeat);
       const wasStopRequested = consumeStopRequest(body.conversationId);
       if (wasStopRequested) {
-        abortController.abort(
-          new DOMException("User requested stop", STOP_REASON_NAME),
+        const reason = new DOMException(
+          "User requested stop",
+          STOP_REASON_NAME,
         );
+        turnAbortController.abort(reason);
+        abortController.abort(reason);
       } else {
         abortController.abort();
       }
@@ -2313,6 +2316,7 @@ export async function handleChatRetry(
   consumeStopRequest(body.conversationId);
   const abortController = new AbortController();
   const { signal } = abortController;
+  const turnAbortController = new AbortController();
 
   // Heartbeat — see the chat handler for full rationale.
   let heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -2374,6 +2378,7 @@ export async function handleChatRetry(
         for await (
           const chunk of turn.process(body.conversationId, userMessage, {
             retry: true,
+            signal: turnAbortController.signal,
           })
         ) {
           if (signal.aborted) {
@@ -2442,9 +2447,12 @@ export async function handleChatRetry(
       if (heartbeat) clearInterval(heartbeat);
       const wasStopRequested = consumeStopRequest(body.conversationId);
       if (wasStopRequested) {
-        abortController.abort(
-          new DOMException("User requested stop", STOP_REASON_NAME),
+        const reason = new DOMException(
+          "User requested stop",
+          STOP_REASON_NAME,
         );
+        turnAbortController.abort(reason);
+        abortController.abort(reason);
       } else {
         abortController.abort();
       }
