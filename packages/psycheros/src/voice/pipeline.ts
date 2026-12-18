@@ -264,7 +264,8 @@ export class WalkieTalkieSession {
     this.audioBuffer = [];
 
     this.setState("processing");
-    this.currentTurnAbort = new AbortController();
+    const turnAbort = new AbortController();
+    this.currentTurnAbort = turnAbort;
     try {
       // Diagnostic: log audio duration so we can tell whether truncation
       // happens before Deepgram (frames missing) or after (Deepgram endpointing).
@@ -278,6 +279,7 @@ export class WalkieTalkieSession {
         this.profile,
         this.sttLanguage ?? undefined,
       );
+      if (turnAbort.signal.aborted) return;
       console.log(
         `[Voice:debug] STT returned ${rawText.length} chars: ${
           rawText.slice(0, 200)
@@ -288,8 +290,9 @@ export class WalkieTalkieSession {
         this.setState("idle");
         return;
       }
-      await this.runEntityTurn(text);
+      await this.runEntityTurn(text, turnAbort.signal);
     } catch (err) {
+      if (turnAbort.signal.aborted) return;
       // Journaled in the daemon log — STT failures were once visible only
       // as a clipped status line on iOS, leaving nothing greppable.
       console.error(
@@ -304,7 +307,7 @@ export class WalkieTalkieSession {
       });
       this.setState("idle");
     } finally {
-      this.currentTurnAbort = null;
+      if (this.currentTurnAbort === turnAbort) this.currentTurnAbort = null;
     }
   }
 
@@ -336,10 +339,12 @@ export class WalkieTalkieSession {
     if (!text) return;
 
     this.setState("processing");
-    this.currentTurnAbort = new AbortController();
+    const turnAbort = new AbortController();
+    this.currentTurnAbort = turnAbort;
     try {
-      await this.runEntityTurn(text);
+      await this.runEntityTurn(text, turnAbort.signal);
     } catch (err) {
+      if (turnAbort.signal.aborted) return;
       // Journaled in the daemon log — STT failures were once visible only
       // as a clipped status line on iOS, leaving nothing greppable.
       console.error(
@@ -354,7 +359,7 @@ export class WalkieTalkieSession {
       });
       this.setState("idle");
     } finally {
-      this.currentTurnAbort = null;
+      if (this.currentTurnAbort === turnAbort) this.currentTurnAbort = null;
     }
   }
 
@@ -386,16 +391,16 @@ export class WalkieTalkieSession {
     // briefly so the cue plays cleanly before TTS starts.
     this.setState("processing");
     this._isPulseTurn = true;
-    this.emit({ type: "pulse_start", name: pulseMeta.pulseName });
-    // Brief pause so the cue plays cleanly before the entity's response
-    // starts streaming through TTS. 250ms is enough for the bah-bump rhythm.
-    await new Promise((r) => setTimeout(r, 250));
-    if (this._stopped) return;
-
-    this.currentTurnAbort = new AbortController();
+    const turnAbort = new AbortController();
+    this.currentTurnAbort = turnAbort;
     try {
-      await this.runEntityTurn(promptText, pulseMeta);
+      this.emit({ type: "pulse_start", name: pulseMeta.pulseName });
+      // I own cancellation while the pulse cue plays before my response.
+      await new Promise((r) => setTimeout(r, 250));
+      if (this._stopped || turnAbort.signal.aborted) return;
+      await this.runEntityTurn(promptText, turnAbort.signal, pulseMeta);
     } catch (err) {
+      if (turnAbort.signal.aborted) return;
       // Journaled in the daemon log — STT failures were once visible only
       // as a clipped status line on iOS, leaving nothing greppable.
       console.error(
@@ -410,7 +415,7 @@ export class WalkieTalkieSession {
       });
       this.setState("idle");
     } finally {
-      this.currentTurnAbort = null;
+      if (this.currentTurnAbort === turnAbort) this.currentTurnAbort = null;
       this._isPulseTurn = false;
       // If the user's transcript arrived during the Pulse response (race
       // case the userSpeaking guard didn't catch), process it now that
@@ -454,7 +459,8 @@ export class WalkieTalkieSession {
     const cleanedFull = prepareSpeechText(text, this.profile).trim();
     if (!cleanedFull) return;
 
-    this.currentTurnAbort = new AbortController();
+    const turnAbort = new AbortController();
+    this.currentTurnAbort = turnAbort;
     const signal = this.currentTurnAbort.signal;
     this.setState("processing");
     this.emit({ type: "spontaneous_start" });
@@ -526,7 +532,7 @@ export class WalkieTalkieSession {
       }
       if (!signal.aborted && sentenceBuffer.trim()) await flushSentence();
     } finally {
-      this.currentTurnAbort = null;
+      if (this.currentTurnAbort === turnAbort) this.currentTurnAbort = null;
       this._isSpontaneousTurn = false;
       this.finishVoiceTurn(cleanedFull, signal);
       // A transcript that arrived while he spoke spontaneously (the
@@ -619,6 +625,7 @@ export class WalkieTalkieSession {
    */
   private async runEntityTurn(
     userText: string,
+    signal: AbortSignal,
     pulseOptions?: {
       pulseId: string;
       pulseName: string;
@@ -626,6 +633,7 @@ export class WalkieTalkieSession {
       skipTriggerScan?: boolean;
     },
   ): Promise<void> {
+    if (signal.aborted) return;
     // Live-camera frame (single-frame video): consume the frame the
     // browser sent at this utterance's end and resolve it through the
     // vision gate — pixels transient, marker persisted (the chat
@@ -651,6 +659,8 @@ export class WalkieTalkieSession {
       }
     }
 
+    if (signal.aborted) return;
+
     // Emit the user-side transcript for browser UI display. EntityTurn
     // persists the same text (with prefix) to the DB. displayText drops
     // the live-frame marker — the call view and chat rows never show the
@@ -662,7 +672,6 @@ export class WalkieTalkieSession {
       displayText: userText.replace(LIVE_FRAME_MARKER_RE, "").trim(),
     });
 
-    const signal = this.currentTurnAbort?.signal;
     let fullResponse = "";
     let sentenceBuffer = "";
     let firstFrameSent = false;
@@ -816,6 +825,7 @@ export class WalkieTalkieSession {
       }
 
       const stream = this.entityTurn.process(this.conversationId, userText, {
+        signal,
         voiceMode: true,
         systemPromptSuffix: this.systemPromptSuffix,
         messagePrefix: "[Voice Chat] ",
@@ -903,7 +913,7 @@ export class WalkieTalkieSession {
     signal: AbortSignal | undefined,
   ): void {
     if (signal?.aborted) {
-      this.setState("idle");
+      if (this.currentTurnAbort?.signal === signal) this.setState("idle");
       return;
     }
     // Emit the assistant-side transcript (raw response, no TTS

@@ -63,8 +63,28 @@ function* emitAccumulatedToolCalls(
 }
 
 /** Promise-based delay for retry backoff. */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timer = setTimeout(resolve, ms);
+      onAbort = () => reject(signal!.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export interface ChatStreamOptions {
+  temperature?: number;
+  maxTokens?: number;
+  metricsCollector?: MetricsCollector;
+  /** I never retry or hand off a job after caller cancellation. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -161,11 +181,36 @@ export class LLMClient {
   async *chatStream(
     messages: ChatMessage[],
     tools?: ToolDefinition[],
-    options?: {
-      temperature?: number;
-      maxTokens?: number;
-      metricsCollector?: MetricsCollector;
-    },
+    options?: ChatStreamOptions,
+  ): AsyncGenerator<StreamChunk, void, unknown> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    // I own my signaled request lifetime, including early consumer exit.
+    const lifetime = signal ? new AbortController() : undefined;
+    const requestOptions = lifetime
+      ? { ...options, signal: AbortSignal.any([signal!, lifetime.signal]) }
+      : options;
+    try {
+      for await (
+        const chunk of this.chatStreamResponse(messages, tools, requestOptions)
+      ) {
+        signal?.throwIfAborted();
+        yield chunk;
+      }
+      signal?.throwIfAborted();
+    } catch (error) {
+      // I preserve the caller's abort reason when error-body parsing wraps it.
+      signal?.throwIfAborted();
+      throw error;
+    } finally {
+      lifetime?.abort();
+    }
+  }
+
+  private async *chatStreamResponse(
+    messages: ChatMessage[],
+    tools?: ToolDefinition[],
+    options?: ChatStreamOptions,
   ): AsyncGenerator<StreamChunk, void, unknown> {
     const request = this.buildRequest(messages, tools, true, options);
     const firstChunkTimeout = this.config.firstChunkTimeout ?? 180_000;
@@ -186,7 +231,7 @@ export class LLMClient {
     );
     const requestStart = Date.now();
 
-    const response = await this.makeRequest(request);
+    const response = await this.makeRequest(request, options?.signal);
 
     const connectMs = Date.now() - requestStart;
     console.log(
@@ -646,7 +691,11 @@ export class LLMClient {
    * with reasoning off, and remembers that for the model.
    * @throws LLMError on permanent failures or after exhausting retries
    */
-  private async makeRequest(request: ChatRequest): Promise<Response> {
+  private async makeRequest(
+    request: ChatRequest,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    signal?.throwIfAborted();
     const maxRetries = this.config.maxRetries ?? 3;
     const baseDelayMs = 1000;
     const jitterMs = 500;
@@ -656,6 +705,7 @@ export class LLMClient {
     }
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      signal?.throwIfAborted();
       const connectTimeout = this.config.connectTimeout ?? 180_000;
       const controller = new AbortController();
       const timer = setTimeout(() => {
@@ -677,10 +727,13 @@ export class LLMClient {
             ...this.providerHeaders,
           },
           body: JSON.stringify(request),
-          signal: controller.signal,
+          signal: signal
+            ? AbortSignal.any([signal, controller.signal])
+            : controller.signal,
         });
       } catch (error) {
         clearTimeout(timer);
+        signal?.throwIfAborted();
         if (error instanceof DOMException && error.name === "AbortError") {
           if (attempt < maxRetries) {
             const delay = baseDelayMs * (2 ** attempt) +
@@ -690,7 +743,7 @@ export class LLMClient {
                 attempt + 1
               }/${maxRetries} after ${Math.round(delay)}ms`,
             );
-            await sleep(delay);
+            await sleep(delay, signal);
             continue;
           }
           throw new LLMError(
@@ -706,7 +759,7 @@ export class LLMClient {
               Math.round(delay)
             }ms`,
           );
-          await sleep(delay);
+          await sleep(delay, signal);
           continue;
         }
         const message = error instanceof Error
@@ -716,6 +769,7 @@ export class LLMClient {
       }
 
       clearTimeout(timer);
+      signal?.throwIfAborted();
 
       // Check if the response status warrants a retry
       const status = response.status;
@@ -738,7 +792,7 @@ export class LLMClient {
           );
           // Consume the body so the connection can be reused
           await response.body?.cancel();
-          await sleep(retryAfterMs);
+          await sleep(retryAfterMs, signal);
           continue;
         }
         // Exhausted retries — return the error response and let the caller handle it
@@ -757,7 +811,7 @@ export class LLMClient {
           console.warn(
             `[LLM] ${this.config.model} at ${this.config.baseUrl} refused function tools with reasoning on: "${refusal}" — sending reasoning_effort "none" with tools from now on`,
           );
-          return await this.makeRequest(request);
+          return await this.makeRequest(request, signal);
         }
       }
 
@@ -1150,30 +1204,33 @@ class WorkerClient extends LLMClient {
   override async *chatStream(
     messages: ChatMessage[],
     tools?: ToolDefinition[],
-    options?: {
-      temperature?: number;
-      maxTokens?: number;
-      metricsCollector?: MetricsCollector;
-    },
+    options?: ChatStreamOptions,
   ): AsyncGenerator<StreamChunk, void, unknown> {
+    options?.signal?.throwIfAborted();
     const worker = super.chatStream(messages, tools, options)
       [Symbol.asyncIterator]();
-    let first: IteratorResult<StreamChunk>;
     try {
-      first = await worker.next();
-    } catch (error) {
-      if (!handsOver(error)) throw error;
-      console.warn(
-        `[LLM] Worker model "${this.workerModel}" failed (${
-          error instanceof Error ? error.message : String(error)
-        }) — the main model is doing this job instead`,
-      );
-      this.main ??= this.buildMain();
-      yield* this.main.chatStream(messages, tools, options);
-      return;
+      let first: IteratorResult<StreamChunk>;
+      try {
+        first = await worker.next();
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        if (!handsOver(error)) throw error;
+        console.warn(
+          `[LLM] Worker model "${this.workerModel}" failed (${
+            error instanceof Error ? error.message : String(error)
+          }) — the main model is doing this job instead`,
+        );
+        this.main ??= this.buildMain();
+        yield* this.main.chatStream(messages, tools, options);
+        return;
+      }
+      options?.signal?.throwIfAborted();
+      if (!first.done) yield first.value;
+      yield* worker;
+    } finally {
+      await worker.return(undefined);
     }
-    if (!first.done) yield first.value;
-    yield* worker;
   }
 }
 
