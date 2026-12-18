@@ -960,4 +960,7 @@ I wait for every dispatched tool to settle and persist its real result before
 releasing my tool and conversation serialization. An uncooperative tool can keep
 its conversation locked until it finishes. I keep ordinary chat disconnection
 separate from explicit Stop: a disconnect drains the existing turn, while Stop
-cancels new work. Voice-call signal wiring is a separate follow-up.
+cancels new work. I pass my Voice Call turn signal into the same foundation.
+Cancel, End Call and call disconnect cancel my pending model/tool work; an older
+cancelled turn cannot borrow a newer turn's controller after asynchronous
+preparation.
