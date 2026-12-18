@@ -18,6 +18,8 @@ import type { EntityConfig } from "../entity/loop.ts";
  * Provides access to app services and execution metadata.
  */
 export interface ToolContext {
+  /** I abort cooperative tools when my turn stops. */
+  signal?: AbortSignal;
   /** The unique ID of this tool call (for result tracking) */
   toolCallId: string;
   /** The conversation this tool is executing within */

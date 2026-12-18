@@ -1,26 +1,15 @@
 /**
  * Entity Loop
  *
- * The main orchestration module that handles a single conversation turn.
- * Manages the full agentic loop: LLM call -> tool execution -> continue.
+ * I assemble shared context and drive each conversation turn through my model
+ * and tools. I commit user and assistant tool-call messages before dispatching
+ * effects; a failed assistant commit stops dispatch. I persist every completed
+ * tool result before presenting its batch, attempting later writes even when an
+ * earlier one fails. I surface persistence failures before releasing the turn.
  *
- * ## Error Handling Strategy
- *
- * This module uses a "best-effort persistence" strategy:
- *
- * 1. **User message persistence** - CRITICAL. If this fails, the turn is aborted
- *    because we cannot proceed without the foundation message. Throws an error.
- *
- * 2. **Assistant message persistence** - IMPORTANT but non-fatal. If this fails,
- *    the content has already been streamed to the client. We log the error and
- *    continue so the user sees the response. Data may be lost on server restart.
- *
- * 3. **Tool result persistence** - IMPORTANT but non-fatal. Tool results have
- *    already been yielded to the client and added to the LLM context. We log
- *    the error and continue. The LLM will still see and process the results.
- *
- * This strategy prioritizes user experience (not breaking mid-stream) over
- * data integrity, with the assumption that DB failures are rare and transient.
+ * I cancel new work and join my producer before releasing serialization, while
+ * preserving actual results from tools that were already running. Cancellation
+ * cannot undo an effect or forcibly terminate an uncooperative tool.
  */
 
 import type {
@@ -31,6 +20,7 @@ import type {
   StreamChunk,
 } from "../llm/mod.ts";
 import { runAgentLoopEvents } from "./turn-core.ts";
+import { cancelOnClose } from "../utils/cancel-on-close.ts";
 import type { WebSearchSettings } from "../llm/web-search-settings.ts";
 import type { DiscordSettings } from "../llm/discord-settings.ts";
 import type { HomeSettings } from "../llm/home-settings.ts";
@@ -115,6 +105,8 @@ function estimateChatContentChars(content: ChatContent): number {
  * (e.g., Pulse system).
  */
 export interface ProcessOptions {
+  /** I settle and persist running tools before unlocking a cancelled turn. */
+  signal?: AbortSignal;
   /** If this turn was triggered by a Pulse, the Pulse's ID */
   pulseId?: string;
   /** If this turn was triggered by a Pulse, the Pulse's display name */
@@ -379,11 +371,27 @@ export class EntityTurn {
    * @param options - Optional process options (e.g., Pulse metadata)
    * @yields Stream chunks and tool results as they occur
    */
-  async *process(
+  process(
     conversationId: string,
     userMessage: string,
     options?: ProcessOptions,
   ): AsyncGenerator<EntityYield, void, unknown> {
+    const lifetime = new AbortController();
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, lifetime.signal])
+      : lifetime.signal;
+    return cancelOnClose(
+      this.processTurn(conversationId, userMessage, { ...options, signal }),
+      lifetime,
+    );
+  }
+
+  private async *processTurn(
+    conversationId: string,
+    userMessage: string,
+    options: ProcessOptions,
+  ): AsyncGenerator<EntityYield, void, unknown> {
+    options?.signal?.throwIfAborted();
     // Ensure conversation exists - if not, create one and use its ID
     let conversation = this.db.getConversation(conversationId);
     if (!conversation) {
@@ -395,323 +403,328 @@ export class EntityTurn {
       );
     }
 
-    // Self-heal orphaned tool calls left by an interrupted turn (user Stop
-    // or stream death between persisting an assistant tool_calls message and
-    // its tool result). Without a result row, every later turn shows the
-    // model a call that never answered, and guidance-free models re-issue
-    // it — the "stuck in a loop" signature. Cap each dangling call with a
-    // synthetic tool result; this turn's context (built below) already
-    // includes the healed rows.
-    this.healOrphanedToolCalls(conversationId);
+    const releaseLock = await acquireLock(conversationId);
+    try {
+      options?.signal?.throwIfAborted();
+      // Self-heal orphaned tool calls left by an interrupted turn (user Stop
+      // or stream death between persisting an assistant tool_calls message and
+      // its tool result). Without a result row, every later turn shows the
+      // model a call that never answered, and guidance-free models re-issue
+      // it — the "stuck in a loop" signature. Cap each dangling call with a
+      // synthetic tool result; this turn's context (built below) already
+      // includes the healed rows.
+      this.healOrphanedToolCalls(conversationId);
 
-    // When self-initiated (subconscious escalation), use contextQuery for
-    // RAG retrieval instead of userMessage. The entity has no user message
-    // — it's waking from its own awareness, not responding to input.
-    const ragQuery = options?.selfInitiated && options?.contextQuery
-      ? options.contextQuery
-      : userMessage;
+      // When self-initiated (subconscious escalation), use contextQuery for
+      // RAG retrieval instead of userMessage. The entity has no user message
+      // — it's waking from its own awareness, not responding to input.
+      const ragQuery = options?.selfInitiated && options?.contextQuery
+        ? options.contextQuery
+        : userMessage;
 
-    // Load self files, user files, relationship files, and custom files, build system message
-    // Use MCP client if available, otherwise fall back to local files
-    const selfContent = await loadSelfContent(
-      this.config.dataRoot,
-      this.config.mcpClient,
-    );
-    const userContent = await loadUserContent(
-      this.config.dataRoot,
-      this.config.mcpClient,
-    );
-    const relationshipContent = await loadRelationshipContent(
-      this.config.dataRoot,
-      this.config.mcpClient,
-    );
-    const customContent = await loadCustomContent(
-      this.config.dataRoot,
-      this.config.mcpClient,
-    );
-
-    // Retrieve relevant memories via MCP search
-    let memoriesContent: string | undefined;
-    if (this.config.mcpClient) {
-      console.debug(
-        "[Memory] Searching memories for query:",
-        ragQuery.substring(0, 50),
+      // Load self files, user files, relationship files, and custom files, build system message
+      // Use MCP client if available, otherwise fall back to local files
+      const selfContent = await loadSelfContent(
+        this.config.dataRoot,
+        this.config.mcpClient,
       );
-      try {
-        const memSettings = await loadMemorySettings(this.config.dataRoot);
-        const results = await this.config.mcpClient.searchMemories(
-          userMessage,
-          {
-            maxResults: memSettings.ragMaxChunks,
-          },
-        );
-        if (results.length > 0) {
-          memoriesContent = results.map((r, i) =>
-            `[${i + 1}] (${r.granularity}/${r.date}, ${
-              Math.round(r.score * 100)
-            }% relevant)\n${r.excerpt}`
-          ).join("\n\n");
-          console.debug(
-            "[Memory] Found",
-            results.length,
-            "memories (",
-            memoriesContent.length,
-            "chars)",
-          );
-        }
-      } catch (error) {
-        console.error(
-          "EntityTurn: Memory search failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-
-    // Retrieve relevant chat history using Chat RAG if available
-    let chatHistoryContent: string | undefined;
-    if (this.config.chatRAG) {
-      console.debug(
-        "[ChatRAG] Searching chat history for:",
-        ragQuery.substring(0, 50),
+      const userContent = await loadUserContent(
+        this.config.dataRoot,
+        this.config.mcpClient,
       );
-      try {
-        const chatMessages = await this.config.chatRAG.searchTiered({
-          query: ragQuery,
-          conversationId: conversationId,
-          limit: 5,
-          minScore: 0.3,
-          currentThreshold: 0.5,
-        });
+      const relationshipContent = await loadRelationshipContent(
+        this.config.dataRoot,
+        this.config.mcpClient,
+      );
+      const customContent = await loadCustomContent(
+        this.config.dataRoot,
+        this.config.mcpClient,
+      );
+
+      // Retrieve relevant memories via MCP search
+      let memoriesContent: string | undefined;
+      if (this.config.mcpClient) {
         console.debug(
-          "[ChatRAG] Found",
-          chatMessages.length,
-          "relevant messages",
+          "[Memory] Searching memories for query:",
+          ragQuery.substring(0, 50),
         );
-        chatHistoryContent = formatChatHistoryForContext(chatMessages);
-        if (chatHistoryContent) {
-          console.debug(
-            "[ChatRAG] Injected chat history into context (",
-            chatHistoryContent.length,
-            "chars)",
+        try {
+          const memSettings = await loadMemorySettings(this.config.dataRoot);
+          const results = await this.config.mcpClient.searchMemories(
+            userMessage,
+            {
+              maxResults: memSettings.ragMaxChunks,
+            },
           );
-        }
-      } catch (error) {
-        // Non-fatal: log and continue without chat history
-        console.error(
-          "EntityTurn: Chat RAG search failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-
-    // Evaluate lorebook triggers if manager is available
-    let lorebookContent: string | undefined;
-    if (this.config.lorebookManager) {
-      try {
-        // Get conversation history for lorebook evaluation (before adding current user message)
-        const history = this.db.getMessages(conversationId);
-        const historyForLorebook = history.map((msg) => ({
-          role: msg.role,
-          content: msg.content,
-          fromUser: msg.role === "user" && !msg.pulseId,
-        }));
-
-        const result = this.config.lorebookManager.evaluate(
-          ragQuery,
-          historyForLorebook,
-          conversationId,
-          {
-            inputFromUser: !options?.skipTriggerScan,
-            skipStickyDecrement: options?.skipStickyDecrement,
-          },
-        );
-
-        if (result.context) {
-          lorebookContent = result.context;
-          console.debug(
-            "[Lorebook] Triggered",
-            result.entries.length,
-            "entries (",
-            result.totalTokens,
-            "tokens)",
-          );
-        }
-      } catch (error) {
-        // Non-fatal: log and continue without lorebook content
-        console.error(
-          "EntityTurn: Lorebook evaluation failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-
-    // Retrieve relevant knowledge graph context if MCP client is available
-    let graphContent: string | undefined;
-    if (this.config.mcpClient) {
-      console.debug(
-        "[Graph] Searching knowledge graph for:",
-        ragQuery.substring(0, 50),
-      );
-      try {
-        const graphResult = await buildGraphContext(
-          ragQuery,
-          this.config.mcpClient,
-          {
-            maxNodes: 8,
-            minScore: 0.3,
-            includeRelated: true,
-            traversalDepth: 1,
-          },
-        );
-        if (graphResult.context) {
-          graphContent = graphResult.context;
-          console.debug(
-            "[Graph] Found",
-            graphResult.nodeCount,
-            "nodes and",
-            graphResult.edgeCount,
-            "edges (",
-            graphContent.length,
-            "chars)",
-          );
-        }
-      } catch (error) {
-        // Non-fatal: log and continue without graph context
-        console.error(
-          "EntityTurn: Graph context retrieval failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-
-    const baseInstructions = await loadBaseInstructions(
-      this.config.dataRoot,
-      this.config.mcpClient,
-      conversationId,
-    );
-
-    // Build image generation context from enabled generators — the
-    // shared builder; the Flux session composes the same block into its
-    // late dynamic block (classic parity, one source of truth).
-    const imageGenContent = buildImageGenContent(
-      this.config.imageGenSettings,
-      this.db.getRawDb(),
-    );
-
-    // Search vault for relevant documents if manager is available
-    let vaultContent: string | undefined;
-    if (this.config.vaultManager) {
-      // Obsidian mode: adopt external vault edits so RAG sees them (no-op
-      // when off / throttled).
-      await this.config.vaultManager.reconcile().catch(() => {});
-      console.debug("[Vault] Searching for:", ragQuery.substring(0, 50));
-      try {
-        const vaultResults = await this.config.vaultManager.search(
-          ragQuery,
-          {
-            conversationId,
-            maxChunks: 5,
-            minScore: 0.3,
-          },
-        );
-        if (vaultResults.length > 0) {
-          const { formatVaultContext } = await import("../vault/retriever.ts");
-          vaultContent = formatVaultContext(vaultResults);
-          console.debug(
-            "[Vault] Found",
-            vaultResults.length,
-            "chunks (",
-            vaultContent!.length,
-            "chars)",
-          );
-        }
-      } catch (error) {
-        console.error(
-          "EntityTurn: Vault search failed:",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-
-    // Live State (the kit's SA builder — environmental fact only)
-    const saContent = buildSituationalAwareness({
-      lastInteraction: this.db.getLatestUserInteraction(),
-      conversation,
-      deviceType: options?.deviceType,
-      deviceStatusCache: this.config.deviceStatusCache,
-      lovenseSettings: this.config.lovenseSettings,
-      buttplugSettings: this.config.buttplugSettings,
-      bleSettings: this.config.bleSettings,
-      avatarStanza: this.config.buildAvatarStanza?.(conversation.id),
-      sceneStanza: this.config.buildSceneStanza?.(conversation.id),
-    });
-
-    // Build Discord channel context block
-    let discordChannelContent: string | undefined;
-    if (this.config.discordContext) {
-      const ctx = this.config.discordContext;
-      const parts: string[] = ["My current Discord context:"];
-      if (ctx.isDM) {
-        parts.push(
-          `\nThis is a direct message conversation with ${ctx.senderUsername} (${ctx.senderUserId}).`,
-        );
-        const wlEntry = this.config.discordGatewayConfig?.dmWhitelist.find(
-          (e) => e.userId === ctx.senderUserId,
-        );
-        if (wlEntry?.notes?.trim()) {
-          parts.push(`User notes: ${wlEntry.notes}`);
-        }
-      } else {
-        parts.push(
-          `\nI am in the server "${
-            ctx.serverName || ctx.serverId
-          }" in the channel "#${ctx.channelName}".`,
-        );
-        parts.push(`Channel mode: ${ctx.channelMode}.`);
-      }
-      // Add global instructions if present
-      if (this.config.discordSettings?.globalInstructions?.trim()) {
-        parts.push(
-          `\nMy instructions for Discord:\n${this.config.discordSettings.globalInstructions}`,
-        );
-      }
-      // Add per-channel instructions if present
-      if (this.config.discordGatewayConfig) {
-        for (const server of this.config.discordGatewayConfig.servers) {
-          const channel = server.channels.find((c) =>
-            c.channelId === ctx.channelId
-          );
-          if (channel?.instructions?.trim()) {
-            parts.push(
-              `\nChannel-specific rules for #${ctx.channelName}:\n${channel.instructions}`,
+          if (results.length > 0) {
+            memoriesContent = results.map((r, i) =>
+              `[${i + 1}] (${r.granularity}/${r.date}, ${
+                Math.round(r.score * 100)
+              }% relevant)\n${r.excerpt}`
+            ).join("\n\n");
+            console.debug(
+              "[Memory] Found",
+              results.length,
+              "memories (",
+              memoriesContent.length,
+              "chars)",
             );
-            break;
           }
+        } catch (error) {
+          console.error(
+            "EntityTurn: Memory search failed:",
+            error instanceof Error ? error.message : String(error),
+          );
         }
       }
-      if (ctx.isDM) {
-        parts.push(
-          `\nThis is a direct message — a one-to-one conversation. I should engage naturally, but like any conversation, it has rhythms. If we've said what there is to say, I can let the exchange wind down by not responding — the other person will understand. If I simply don't call act_in_discord, no message is sent, and that's a natural end, not an error.`,
+
+      // Retrieve relevant chat history using Chat RAG if available
+      let chatHistoryContent: string | undefined;
+      if (this.config.chatRAG) {
+        console.debug(
+          "[ChatRAG] Searching chat history for:",
+          ragQuery.substring(0, 50),
         );
+        try {
+          const chatMessages = await this.config.chatRAG.searchTiered({
+            query: ragQuery,
+            conversationId: conversationId,
+            limit: 5,
+            minScore: 0.3,
+            currentThreshold: 0.5,
+          });
+          console.debug(
+            "[ChatRAG] Found",
+            chatMessages.length,
+            "relevant messages",
+          );
+          chatHistoryContent = formatChatHistoryForContext(chatMessages);
+          if (chatHistoryContent) {
+            console.debug(
+              "[ChatRAG] Injected chat history into context (",
+              chatHistoryContent.length,
+              "chars)",
+            );
+          }
+        } catch (error) {
+          // Non-fatal: log and continue without chat history
+          console.error(
+            "EntityTurn: Chat RAG search failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
 
-      discordChannelContent = parts.join("\n");
+      // Evaluate lorebook triggers if manager is available
+      let lorebookContent: string | undefined;
+      if (this.config.lorebookManager) {
+        try {
+          // Get conversation history for lorebook evaluation (before adding current user message)
+          const history = this.db.getMessages(conversationId);
+          const historyForLorebook = history.map((msg) => ({
+            role: msg.role,
+            content: msg.content,
+            fromUser: msg.role === "user" && !msg.pulseId,
+          }));
 
-      // Add tier-specific instructions for active mode
-      if (ctx.channelMode === "active" && ctx.activeTier) {
-        if (ctx.activeTier === "slow") {
-          parts.push(
-            `\nThis is an active channel with low activity. I've been shown a message (or small group of messages). I should respond naturally if I have something to contribute. If nothing warrants a response, I can simply output nothing — no message will be sent.`,
+          const result = this.config.lorebookManager.evaluate(
+            ragQuery,
+            historyForLorebook,
+            conversationId,
+            {
+              inputFromUser: !options?.skipTriggerScan,
+              skipStickyDecrement: options?.skipStickyDecrement,
+            },
           );
+
+          if (result.context) {
+            lorebookContent = result.context;
+            console.debug(
+              "[Lorebook] Triggered",
+              result.entries.length,
+              "entries (",
+              result.totalTokens,
+              "tokens)",
+            );
+          }
+        } catch (error) {
+          // Non-fatal: log and continue without lorebook content
+          console.error(
+            "EntityTurn: Lorebook evaluation failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+
+      // Retrieve relevant knowledge graph context if MCP client is available
+      let graphContent: string | undefined;
+      if (this.config.mcpClient) {
+        console.debug(
+          "[Graph] Searching knowledge graph for:",
+          ragQuery.substring(0, 50),
+        );
+        try {
+          const graphResult = await buildGraphContext(
+            ragQuery,
+            this.config.mcpClient,
+            {
+              maxNodes: 8,
+              minScore: 0.3,
+              includeRelated: true,
+              traversalDepth: 1,
+            },
+          );
+          if (graphResult.context) {
+            graphContent = graphResult.context;
+            console.debug(
+              "[Graph] Found",
+              graphResult.nodeCount,
+              "nodes and",
+              graphResult.edgeCount,
+              "edges (",
+              graphContent.length,
+              "chars)",
+            );
+          }
+        } catch (error) {
+          // Non-fatal: log and continue without graph context
+          console.error(
+            "EntityTurn: Graph context retrieval failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+
+      const baseInstructions = await loadBaseInstructions(
+        this.config.dataRoot,
+        this.config.mcpClient,
+        conversationId,
+      );
+
+      // Build image generation context from enabled generators — the
+      // shared builder; the Flux session composes the same block into its
+      // late dynamic block (classic parity, one source of truth).
+      const imageGenContent = buildImageGenContent(
+        this.config.imageGenSettings,
+        this.db.getRawDb(),
+      );
+
+      // Search vault for relevant documents if manager is available
+      let vaultContent: string | undefined;
+      if (this.config.vaultManager) {
+        // Obsidian mode: adopt external vault edits so RAG sees them (no-op
+        // when off / throttled).
+        await this.config.vaultManager.reconcile().catch(() => {});
+        console.debug("[Vault] Searching for:", ragQuery.substring(0, 50));
+        try {
+          const vaultResults = await this.config.vaultManager.search(
+            ragQuery,
+            {
+              conversationId,
+              maxChunks: 5,
+              minScore: 0.3,
+            },
+          );
+          if (vaultResults.length > 0) {
+            const { formatVaultContext } = await import(
+              "../vault/retriever.ts"
+            );
+            vaultContent = formatVaultContext(vaultResults);
+            console.debug(
+              "[Vault] Found",
+              vaultResults.length,
+              "chunks (",
+              vaultContent!.length,
+              "chars)",
+            );
+          }
+        } catch (error) {
+          console.error(
+            "EntityTurn: Vault search failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+
+      // Live State (the kit's SA builder — environmental fact only)
+      const saContent = buildSituationalAwareness({
+        lastInteraction: this.db.getLatestUserInteraction(),
+        conversation,
+        deviceType: options?.deviceType,
+        deviceStatusCache: this.config.deviceStatusCache,
+        lovenseSettings: this.config.lovenseSettings,
+        buttplugSettings: this.config.buttplugSettings,
+        bleSettings: this.config.bleSettings,
+        avatarStanza: this.config.buildAvatarStanza?.(conversation.id),
+        sceneStanza: this.config.buildSceneStanza?.(conversation.id),
+      });
+
+      // Build Discord channel context block
+      let discordChannelContent: string | undefined;
+      if (this.config.discordContext) {
+        const ctx = this.config.discordContext;
+        const parts: string[] = ["My current Discord context:"];
+        if (ctx.isDM) {
+          parts.push(
+            `\nThis is a direct message conversation with ${ctx.senderUsername} (${ctx.senderUserId}).`,
+          );
+          const wlEntry = this.config.discordGatewayConfig?.dmWhitelist.find(
+            (e) => e.userId === ctx.senderUserId,
+          );
+          if (wlEntry?.notes?.trim()) {
+            parts.push(`User notes: ${wlEntry.notes}`);
+          }
         } else {
           parts.push(
-            `\nThis is an active channel with ${ctx.activeTier} activity. I've been shown a digest of recent messages from this channel. I should only respond if I have something meaningful to add to the conversation. If the discussion doesn't need my input, I should output nothing — this is a natural pass and no message will be sent.`,
+            `\nI am in the server "${
+              ctx.serverName || ctx.serverId
+            }" in the channel "#${ctx.channelName}".`,
+          );
+          parts.push(`Channel mode: ${ctx.channelMode}.`);
+        }
+        // Add global instructions if present
+        if (this.config.discordSettings?.globalInstructions?.trim()) {
+          parts.push(
+            `\nMy instructions for Discord:\n${this.config.discordSettings.globalInstructions}`,
           );
         }
-      }
+        // Add per-channel instructions if present
+        if (this.config.discordGatewayConfig) {
+          for (const server of this.config.discordGatewayConfig.servers) {
+            const channel = server.channels.find((c) =>
+              c.channelId === ctx.channelId
+            );
+            if (channel?.instructions?.trim()) {
+              parts.push(
+                `\nChannel-specific rules for #${ctx.channelName}:\n${channel.instructions}`,
+              );
+              break;
+            }
+          }
+        }
+        if (ctx.isDM) {
+          parts.push(
+            `\nThis is a direct message — a one-to-one conversation. I should engage naturally, but like any conversation, it has rhythms. If we've said what there is to say, I can let the exchange wind down by not responding — the other person will understand. If I simply don't call act_in_discord, no message is sent, and that's a natural end, not an error.`,
+          );
+        }
 
-      // Add Discord action tool instructions
-      parts.push(`
+        discordChannelContent = parts.join("\n");
+
+        // Add tier-specific instructions for active mode
+        if (ctx.channelMode === "active" && ctx.activeTier) {
+          if (ctx.activeTier === "slow") {
+            parts.push(
+              `\nThis is an active channel with low activity. I've been shown a message (or small group of messages). I should respond naturally if I have something to contribute. If nothing warrants a response, I can simply output nothing — no message will be sent.`,
+            );
+          } else {
+            parts.push(
+              `\nThis is an active channel with ${ctx.activeTier} activity. I've been shown a digest of recent messages from this channel. I should only respond if I have something meaningful to add to the conversation. If the discussion doesn't need my input, I should output nothing — this is a natural pass and no message will be sent.`,
+            );
+          }
+        }
+
+        // Add Discord action tool instructions
+        parts.push(`
 Discord interaction:
 - User messages are piped in from a Discord channel. Each line shows: **author** (<@authorId>) (time) [msg:messageId]: content
 - I use the act_in_discord tool to send messages and reactions. Every message I want to appear in Discord must go through this tool — any text I output without calling it stays internal and is not sent to Discord.
@@ -722,110 +735,110 @@ Discord interaction:
 - I can combine reply and react in one action: { message_id, content, emoji } replies to and reacts to the same message.
 - If I have nothing to add, I simply don't call the tool. No message is sent. This is a natural pass.
 - I reserve @mentions (<@userId>) for when I genuinely need to draw someone's attention. Using @mentions for every reply is redundant when message threading already makes the connection clear.`);
-      discordChannelContent = parts.join("\n");
-    }
-
-    const pluginContentResult = await this.config.pluginManager
-      ?.buildPromptContent({
-        conversationId,
-        sourceType: options?.sourceType ?? (options?.pulseId ? "pulse" : "web"),
-        userMessage: ragQuery,
-        sections: {
-          memories: memoriesContent,
-          chatHistory: chatHistoryContent,
-          lorebook: lorebookContent,
-          graph: graphContent,
-          vault: vaultContent,
-          situationalAwareness: saContent,
-          discord: discordChannelContent,
-        },
-        mcpClient: this.config.mcpClient,
-        userName: this.config.userName,
-      }, this.computePluginContextBudget());
-    const pluginContent = pluginContentResult?.content;
-    const pluginHooks = pluginContentResult?.hooks;
-
-    // Skills index — only advertised when the skill tool is actually enabled,
-    // and re-scanned per request so Settings edits apply next turn. The index
-    // rides with the skill tool's description (appended to the request's tool
-    // definitions below), not in the system message.
-    let skillsIndexContent: string | undefined;
-    if (
-      this.tools().getDefinitions().some((d) => d.function.name === "skill")
-    ) {
-      const skills = await listSkills(this.config.dataRoot);
-      if (skills.length > 0) {
-        skillsIndexContent = buildSkillsIndexBlock(skills);
+        discordChannelContent = parts.join("\n");
       }
-    }
-    let heldSkillsContent = await this.buildHeldSkillsContent(conversationId);
 
-    const stableCoreText = buildStableCore({
-      baseInstructions,
-      selfContent,
-      userContent,
-      relationshipContent,
-      customContent,
-      imageGenContent,
-    });
-    /** Dynamic halves for the current held state; the mode parts are
-     *  fixed per turn. Returns [stable, dynamic]. */
-    const composeContext = (held: string | undefined): [string, string] => {
-      const modeParts: string[] = [];
-      if (discordChannelContent?.trim()) modeParts.push(discordChannelContent);
-      const fluxNote = typeof this.config.fluxModeNote === "function"
-        ? this.config.fluxModeNote()
-        : this.config.fluxModeNote;
-      if (fluxNote) modeParts.push(fluxNote);
-      if (options?.systemPromptSuffix) {
-        modeParts.push(options.systemPromptSuffix);
+      const pluginContentResult = await this.config.pluginManager
+        ?.buildPromptContent({
+          conversationId,
+          sourceType: options?.sourceType ??
+            (options?.pulseId ? "pulse" : "web"),
+          userMessage: ragQuery,
+          sections: {
+            memories: memoriesContent,
+            chatHistory: chatHistoryContent,
+            lorebook: lorebookContent,
+            graph: graphContent,
+            vault: vaultContent,
+            situationalAwareness: saContent,
+            discord: discordChannelContent,
+          },
+          mcpClient: this.config.mcpClient,
+          userName: this.config.userName,
+        }, this.computePluginContextBudget());
+      const pluginContent = pluginContentResult?.content;
+      const pluginHooks = pluginContentResult?.hooks;
+
+      // Skills index — only advertised when the skill tool is actually enabled,
+      // and re-scanned per request so Settings edits apply next turn. The index
+      // rides with the skill tool's description (appended to the request's tool
+      // definitions below), not in the system message.
+      let skillsIndexContent: string | undefined;
+      if (
+        this.tools().getDefinitions().some((d) => d.function.name === "skill")
+      ) {
+        const skills = await listSkills(this.config.dataRoot);
+        if (skills.length > 0) {
+          skillsIndexContent = buildSkillsIndexBlock(skills);
+        }
       }
-      if (options?.selfInitiated) {
-        modeParts.push(
-          "I am speaking from my own awareness. My subconscious escalated something to my attention — I can see it in my sensory state above. This is not a response to a user message. If I have something I want to say to my user, I say it naturally. If not, I say nothing.",
-        );
-      }
-      const dynamic = buildDynamicBlock({
-        lorebookContent,
-        vaultContent,
-        memoriesList: memoriesContent,
-        chatHistoryContent,
-        graphContent,
-        situationalAwarenessContent: saContent,
-        heldSkillsContent: held,
-        pluginContent,
-        modeContent: modeParts.length > 0 ? modeParts.join("\n\n") : undefined,
+      let heldSkillsContent = await this.buildHeldSkillsContent(conversationId);
+
+      const stableCoreText = buildStableCore({
+        baseInstructions,
+        selfContent,
+        userContent,
+        relationshipContent,
+        customContent,
+        imageGenContent,
       });
-      return [stableCoreText, dynamic];
-    };
-    const joinContext = (halves: [string, string]): string =>
-      halves.filter((b) => b.trim()).join("\n");
-    const contextHalves = composeContext(heldSkillsContent);
-    const finalSystemMessage = joinContext(contextHalves);
+      /** Dynamic halves for the current held state; the mode parts are
+       *  fixed per turn. Returns [stable, dynamic]. */
+      const composeContext = (held: string | undefined): [string, string] => {
+        const modeParts: string[] = [];
+        if (discordChannelContent?.trim()) {
+          modeParts.push(discordChannelContent);
+        }
+        const fluxNote = typeof this.config.fluxModeNote === "function"
+          ? this.config.fluxModeNote()
+          : this.config.fluxModeNote;
+        if (fluxNote) modeParts.push(fluxNote);
+        if (options?.systemPromptSuffix) {
+          modeParts.push(options.systemPromptSuffix);
+        }
+        if (options?.selfInitiated) {
+          modeParts.push(
+            "I am speaking from my own awareness. My subconscious escalated something to my attention — I can see it in my sensory state above. This is not a response to a user message. If I have something I want to say to my user, I say it naturally. If not, I say nothing.",
+          );
+        }
+        const dynamic = buildDynamicBlock({
+          lorebookContent,
+          vaultContent,
+          memoriesList: memoriesContent,
+          chatHistoryContent,
+          graphContent,
+          situationalAwarenessContent: saContent,
+          heldSkillsContent: held,
+          pluginContent,
+          modeContent: modeParts.length > 0
+            ? modeParts.join("\n\n")
+            : undefined,
+        });
+        return [stableCoreText, dynamic];
+      };
+      const joinContext = (halves: [string, string]): string =>
+        halves.filter((b) => b.trim()).join("\n");
+      const contextHalves = composeContext(heldSkillsContent);
+      const finalSystemMessage = joinContext(contextHalves);
 
-    // Get conversation history from DB
-    const history = this.db.getMessages(conversationId);
+      // Get conversation history from DB
+      const history = this.db.getMessages(conversationId);
 
-    // For Pulse messages, prefix the content so the entity perceives it as system-initiated
-    const baseContent = options?.pulseId && options?.pulseName
-      ? `[System — Pulse "${options.pulseName}"] ${userMessage}`
-      : userMessage;
-    // Voice mode prefixes persisted messages so voice attribution is
-    // visible in history. Same pattern as <t> tags: system inserts once,
-    // parrot copies stripped before persist (see assistant side below).
-    const displayContent = options?.messagePrefix
-      ? `${options.messagePrefix}${baseContent}`
-      : baseContent;
-    let userMessageId: string | undefined;
+      // For Pulse messages, prefix the content so the entity perceives it as system-initiated
+      const baseContent = options?.pulseId && options?.pulseName
+        ? `[System — Pulse "${options.pulseName}"] ${userMessage}`
+        : userMessage;
+      // Voice mode prefixes persisted messages so voice attribution is
+      // visible in history. Same pattern as <t> tags: system inserts once,
+      // parrot copies stripped before persist (see assistant side below).
+      const displayContent = options?.messagePrefix
+        ? `${options.messagePrefix}${baseContent}`
+        : baseContent;
+      let userMessageId: string | undefined;
 
-    const shouldPersist = !options?.retry && !options?.skipUserPersist &&
-      !options?.selfInitiated;
+      const shouldPersist = !options?.retry && !options?.skipUserPersist &&
+        !options?.selfInitiated;
 
-    // Acquire per-conversation lock to prevent concurrent writes from
-    // corrupting message role alternation (e.g. send_discord_dm from
-    // another turn writing while this turn is mid-stream).
-    const releaseLock = await acquireLock(conversationId);
-    try {
       if (shouldPersist) {
         // Persist the user message
         // Note: This must succeed before we proceed, as it's the foundation of the turn
@@ -1106,6 +1119,120 @@ Discord interaction:
       let fatalOutcome: import("./turn-core.ts").TurnCoreOutcome | null = null;
       const metricsCollector = createCollector(conversationId);
 
+      const generationRecords = new WeakMap<
+        import("./turn-core.ts").TurnCoreGeneration,
+        { messageId?: string; metrics: TurnMetrics }
+      >();
+      const persistGeneration = (
+        gen: import("./turn-core.ts").TurnCoreGeneration,
+      ) => {
+        assistantContent = gen.content;
+        assistantReasoning = gen.thinking;
+        finishReason = gen.finishReason;
+        setFinishReason(metricsCollector, gen.finishReason);
+        const hasContent = assistantContent ||
+          gen.toolCalls.length > 0 || assistantReasoning;
+        const messageId = hasContent ? crypto.randomUUID() : undefined;
+        if (hasContent) {
+          try {
+            const prefixPattern = new RegExp(
+              "\\[Voice Chat\\]\\s*",
+              "g",
+            );
+            const tTagPattern = /<t>[^<]*<\/t>\s*/g;
+            const cleanedAssistantContent = assistantContent
+              .replace(prefixPattern, "")
+              .replace(tTagPattern, "");
+            this.db.addMessage(conversationId, {
+              role: "assistant",
+              content: cleanedAssistantContent,
+              reasoningContent: assistantReasoning || undefined,
+              toolCalls: gen.toolCalls.length > 0 ? gen.toolCalls : undefined,
+              isVoice: options?.messagePrefix === "[Voice Chat] ",
+            }, messageId);
+            // Mood emote: score the entity's expressed turn (thinking
+            // if present, else the visible message) per conversation.
+            noteEntityMood(conversationId, {
+              thinking: assistantReasoning,
+              content: cleanedAssistantContent,
+            }).catch(() => {});
+            // Desktop notification (fire-and-forget, same rule as the
+            // mood hook: the entity's expressed turn, this persist site
+            // plus Flux's Ego rows, covers every user-facing surface).
+            notifyEntityTurn(
+              this.config.dataRoot,
+              this.db.getRawDb(),
+              {
+                conversationId,
+                content: cleanedAssistantContent,
+                isVoice: options?.messagePrefix === "[Voice Chat] ",
+                isDiscord: !!this.config.discordContext,
+                isWorkspace: conversation?.sourceType === "workspace",
+              },
+            ).catch(() => {});
+            if (
+              this.config.chatRAG && messageId && assistantContent &&
+              !this.config.discordContext &&
+              conversation?.sourceType !== "workspace"
+            ) {
+              this.config.chatRAG.indexMessage(
+                messageId,
+                conversationId,
+                "assistant",
+                assistantContent,
+              ).catch((error) => {
+                console.warn(
+                  "[ChatRAG] Failed to index assistant message:",
+                  error,
+                );
+              });
+            }
+          } catch (dbError) {
+            console.error(
+              "EntityTurn: Failed to persist assistant message:",
+              dbError instanceof Error ? dbError.message : String(dbError),
+            );
+            throw dbError;
+          }
+        }
+        const metrics = finalize(metricsCollector, {
+          finishReason,
+          messageId,
+        });
+        this.db.addTurnMetrics(metrics);
+        generationRecords.set(gen, { messageId, metrics });
+        return "continue" as const;
+      };
+      const persistToolResults = (
+        results: import("./turn-core.ts").TurnCoreToolResult[],
+      ) => {
+        const failures: unknown[] = [];
+        // I persist the complete batch before presentation: my consumer can
+        // disconnect after receiving its first result.
+        for (const result of results) {
+          try {
+            this.db.addMessage(conversationId, {
+              role: "tool",
+              content: result.content,
+              toolCallId: result.toolCallId,
+              metadata: result.metadata as never,
+            });
+          } catch (dbError) {
+            console.error(
+              "EntityTurn: Failed to persist tool result:",
+              dbError instanceof Error ? dbError.message : String(dbError),
+            );
+            failures.push(dbError);
+          }
+        }
+        if (failures.length) {
+          throw new AggregateError(
+            failures,
+            "Failed to persist completed tool results",
+          );
+        }
+      };
+
       // Tool context is built once; the core executes through it.
       const toolContext: Omit<ToolContext, "toolCallId"> = {
         conversationId,
@@ -1116,6 +1243,9 @@ Discord interaction:
       for await (
         const ev of runAgentLoopEvents(messages, {
           client: this.llm,
+          signal: options?.signal,
+          afterGeneration: (_iteration, gen) => persistGeneration(gen),
+          afterToolBatch: persistToolResults,
           maxIterations: this.maxToolIterations,
           toolDefs: () => toolDefinitions,
           chatOptions: () => ({ metricsCollector }),
@@ -1158,10 +1288,12 @@ Discord interaction:
               };
             },
           },
-          executeTools: (calls) =>
-            this.tools().executeAll(calls as never, toolContext),
+          executeTools: (calls, signal) =>
+            this.tools().executeAll(calls as never, toolContext, signal),
         })
       ) {
+        if (ev.type === "outcome") fatalOutcome = ev.outcome;
+        if (options?.signal?.aborted) continue;
         switch (ev.type) {
           case "thinking":
             yield { type: "thinking", content: ev.content };
@@ -1217,82 +1349,8 @@ Discord interaction:
             // row, finalize metrics, emit done — classic's per-generation
             // order, once per round.
             const gen = ev.gen;
-            assistantContent = gen.content;
-            assistantReasoning = gen.thinking;
-            finishReason = gen.finishReason;
-            setFinishReason(metricsCollector, gen.finishReason);
+            const { messageId, metrics } = generationRecords.get(gen)!;
             yield { type: "done", finishReason: gen.finishReason };
-            const hasContent = assistantContent ||
-              gen.toolCalls.length > 0 || assistantReasoning;
-            const messageId = hasContent ? crypto.randomUUID() : undefined;
-            if (hasContent) {
-              try {
-                const prefixPattern = new RegExp(
-                  "\\[Voice Chat\\]\\s*",
-                  "g",
-                );
-                const tTagPattern = /<t>[^<]*<\/t>\s*/g;
-                const cleanedAssistantContent = assistantContent
-                  .replace(prefixPattern, "")
-                  .replace(tTagPattern, "");
-                this.db.addMessage(conversationId, {
-                  role: "assistant",
-                  content: cleanedAssistantContent,
-                  reasoningContent: assistantReasoning || undefined,
-                  toolCalls: gen.toolCalls.length > 0
-                    ? gen.toolCalls
-                    : undefined,
-                  isVoice: options?.messagePrefix === "[Voice Chat] ",
-                }, messageId);
-                // Mood emote: score the entity's expressed turn (thinking
-                // if present, else the visible message) per conversation.
-                noteEntityMood(conversationId, {
-                  thinking: assistantReasoning,
-                  content: cleanedAssistantContent,
-                }).catch(() => {});
-                // Desktop notification (fire-and-forget, same rule as the
-                // mood hook: the entity's expressed turn, this persist site
-                // plus Flux's Ego rows, covers every user-facing surface).
-                notifyEntityTurn(
-                  this.config.dataRoot,
-                  this.db.getRawDb(),
-                  {
-                    conversationId,
-                    content: cleanedAssistantContent,
-                    isVoice: options?.messagePrefix === "[Voice Chat] ",
-                    isDiscord: !!this.config.discordContext,
-                    isWorkspace: conversation?.sourceType === "workspace",
-                  },
-                ).catch(() => {});
-                if (
-                  this.config.chatRAG && messageId && assistantContent &&
-                  !this.config.discordContext &&
-                  conversation?.sourceType !== "workspace"
-                ) {
-                  this.config.chatRAG.indexMessage(
-                    messageId,
-                    conversationId,
-                    "assistant",
-                    assistantContent,
-                  ).catch((error) => {
-                    console.warn(
-                      "[ChatRAG] Failed to index assistant message:",
-                      error,
-                    );
-                  });
-                }
-              } catch (dbError) {
-                console.error(
-                  "EntityTurn: Failed to persist assistant message:",
-                  dbError instanceof Error ? dbError.message : String(dbError),
-                );
-              }
-            }
-            const metrics = finalize(metricsCollector, {
-              finishReason,
-              messageId,
-            });
-            this.db.addTurnMetrics(metrics);
             yield { type: "metrics", metrics };
             // The row's id reaches the live bubble as soon as the row
             // exists — one id per generation. Classic's live UI renders
@@ -1310,19 +1368,6 @@ Discord interaction:
           case "tool_results": {
             const affectedUIRegions = new Set<string>();
             for (const result of ev.results) {
-              try {
-                this.db.addMessage(conversationId, {
-                  role: "tool",
-                  content: result.content,
-                  toolCallId: result.toolCallId,
-                  metadata: result.metadata as never,
-                });
-              } catch (dbError) {
-                console.error(
-                  "EntityTurn: Failed to persist tool result:",
-                  dbError instanceof Error ? dbError.message : String(dbError),
-                );
-              }
               yield {
                 type: "tool_result",
                 result: result as never,
@@ -1392,6 +1437,9 @@ Discord interaction:
           }
         }
       }
+
+      if (fatalOutcome?.lastError) throw fatalOutcome.lastError;
+      options?.signal?.throwIfAborted();
 
       // Flush a pending prefix buffer from a very short stream.
       if (!leadingPrefixResolved && leadingPrefixBuffer) {

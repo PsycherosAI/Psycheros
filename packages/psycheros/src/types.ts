@@ -132,6 +132,8 @@ export interface ToolResult {
   toolCallId: string;
   content: string;
   isError?: boolean;
+  /** I stopped this committed call before execution, without performing an effect. */
+  cancelled?: boolean;
   /** UI regions affected by this tool execution (for reactive updates) */
   affectedRegions?: string[];
   /**
