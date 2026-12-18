@@ -119,7 +119,7 @@ import {
 } from "../image-library/mod.ts";
 import { existsSync } from "@std/fs";
 import { join, toFileUrl } from "@std/path";
-import { captionImageDual } from "../tools/describe-image.ts";
+import { captionImage } from "../tools/describe-image.ts";
 import { generateThumbnail } from "../utils/thumbnail.ts";
 import {
   getMediaType as getImageMediaType,
@@ -775,7 +775,7 @@ export function audioDepsFrom(ctx: RouteContext): AudioDeps {
  * turn paths (classic and the Flux-host session route).
  *
  * An image: filename resolution -> native-multimodal pixels
- * (profile-declared) -> dual caption -> path-only marker. Pixels stay
+ * (profile-declared) -> caption -> path-only marker. Pixels stay
  * transient; the marker text is the persisted record (Discord-attachment
  * discipline).
  *
@@ -862,13 +862,13 @@ async function resolveChatAttachment(
       const fileData = await Deno.readFile(attachmentPath);
       const base64 = uint8ToBase64(fileData);
       const mediaType = getImageMediaType(attachmentFilename);
-      const caption = await captionImageDual(
+      const caption = await captionImage(
         base64,
         mediaType,
         captioningSettings,
       );
       userMessage =
-        `[USER_IMAGE: /chat-attachments/${attachmentFilename} | Caption: ${caption.long} | Short: ${caption.short}] ${message}`;
+        `[USER_IMAGE: /chat-attachments/${attachmentFilename} | Caption: ${caption}] ${message}`;
     } catch (captionError) {
       console.error(
         "[Chat] Auto-captioning failed, falling back to path-only:",
@@ -8401,7 +8401,7 @@ export async function handleTestCaptioningConnection(
 
     const startTime = performance.now();
     try {
-      const dual = await captionImageDual(
+      const caption = await captionImage(
         CAPTION_TEST_IMAGE_BASE64,
         "image/png",
         captioning,
@@ -8410,8 +8410,7 @@ export async function handleTestCaptioningConnection(
       return respond({
         success: true,
         latency,
-        short: dual.short,
-        long: dual.long,
+        caption,
       });
     } catch (error) {
       const latency = Math.round(performance.now() - startTime);
@@ -8589,6 +8588,10 @@ export async function handleSaveCaptioner(
       );
     }
     const settings = ctx.getImageGenSettings();
+    // An emptied instructions box is "none", not an empty string.
+    const instructions = incoming.instructions?.trim();
+    if (instructions) incoming.instructions = instructions;
+    else delete incoming.instructions;
     const [preserved] = preserveCaptionerKeys([incoming], settings.captioners);
     const idx = settings.captioners.findIndex((c) => c.id === incoming.id);
     if (idx >= 0) settings.captioners[idx] = preserved;
@@ -14188,7 +14191,7 @@ function makeVoiceFrameResolver(
     );
     if (captioning?.enabled) {
       try {
-        const caption = await captionImageDual(
+        const caption = await captionImage(
           jpegBase64,
           "image/jpeg",
           captioning,
@@ -14197,7 +14200,7 @@ function makeVoiceFrameResolver(
           "This is a single still frame from the user's live camera during a voice call. Describe the person, their setting, and anything they appear to be showing, in present tense.",
         );
         return {
-          marker: `[video call — single live frame | seeing: ${caption.long}]`,
+          marker: `[video call — single live frame | seeing: ${caption}]`,
         };
       } catch (err) {
         console.warn(

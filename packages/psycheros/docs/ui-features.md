@@ -568,8 +568,7 @@ image appears directly in the conversation as the tool result is processed.
 - Image container shows the image plus generator name metadata
 - Long caption hidden by default; a "Show caption" / "Hide caption" toggle below
   the image reveals it on click
-- Auto-generated captions come from the configured captioning provider (dual
-  short/long)
+- Auto-generated captions come from the configured captioning provider
 - Images persist across conversation switches via a structured `metadata.image`
   sidecar stored on the tool-result message row
 - Legacy messages (pre-refactor) still render via the retained `[IMAGE:...]`
@@ -629,8 +628,10 @@ Settings > Vision provides three tabs:
 **Generators** — Card grid for managing image generation provider slots
 (OpenRouter, Gemini, Venice AI, NanoGPT, self-hosted gateway, NovelAI, SD-WebUI,
 ComfyUI). Each card links to a config form for provider, model, API key, default
-params, and NSFW toggle. Includes captioning config section (provider, API key,
-model). Uses HTMX-driven tabs with OOB swaps for active state.
+params, and NSFW toggle. Captioning is a list of profiles of its own (provider,
+API key, model, and an optional custom-instructions line that is added to every
+captioning request that profile handles). Uses HTMX-driven tabs with OOB swaps
+for active state.
 
 **Anchors** — List of labeled reference images used as style/character guides by
 the `generate_image` tool. Each anchor shows a thumbnail, editable label and

@@ -195,3 +195,135 @@ Deno.test({
     }
   },
 });
+
+function insertLoomSummary(
+  client: DBClient,
+  id: string,
+  date: string,
+  chatId: string,
+  createdAt: string,
+): void {
+  client.getRawDb().exec(
+    `INSERT INTO memory_summaries (id, date, granularity, file_path, chat_ids, created_at)
+     VALUES (?, ?, 'daily', 'import://loom', ?, ?)`,
+    [id, date, JSON.stringify([chatId]), createdAt],
+  );
+}
+
+Deno.test({
+  name:
+    "the coverage line is the import's landing moment, not the ledger's first boot",
+  fn() {
+    const { client, dbPath } = makeClient();
+    try {
+      // A legacy import: the loom ledger recorded its landing moment.
+      insertConversation(client, "imp-a", "import");
+      insertLoomSummary(
+        client,
+        "loom-daily-2026-12-01",
+        "2026-12-01",
+        "imp-a",
+        "2026-12-02T18:00:00.000Z",
+      );
+      insertMessage(client, "m1", "imp-a", "2026-12-01T20:00:00.000Z"); // history
+      insertMessage(client, "m2", "imp-a", "2026-12-05T20:00:00.000Z"); // after landing
+      insertMessage(client, "m3", "imp-a", "2026-12-15T20:00:00.000Z"); // after landing
+
+      client.backfillImportChatCoverage(MOD);
+
+      const queued = client.getUnsummarizedDates(MOD);
+      // History through the landing day stays consumed…
+      assertEquals(queued.includes("2026-12-01"), false);
+      // …and everything the thread gained after landing is queued.
+      assertEquals(queued.includes("2026-12-05"), true);
+      assertEquals(queued.includes("2026-12-15"), true);
+    } finally {
+      client.close();
+      Deno.removeSync(dbPath);
+    }
+  },
+});
+
+Deno.test({
+  name: "the repair releases days a late updater's ledger swallowed",
+  fn() {
+    const { client, dbPath } = makeClient();
+    try {
+      insertConversation(client, "imp-a", "import");
+      insertLoomSummary(
+        client,
+        "loom-daily-2026-12-01",
+        "2026-12-01",
+        "imp-a",
+        "2026-12-02T18:00:00.000Z",
+      );
+      insertMessage(client, "m1", "imp-a", "2026-12-01T20:00:00.000Z");
+      insertMessage(client, "m2", "imp-a", "2026-12-15T20:00:00.000Z");
+
+      // The old ledger: everything existing got consumed at boot, including
+      // days the thread gained after landing.
+      client.markImportConversationsCovered(MOD);
+      assertEquals(
+        client.getUnsummarizedDates(MOD).includes("2026-12-15"),
+        false,
+      );
+
+      const released = client.repairImportCoverageForLateUpdaters(MOD);
+      assertEquals(released, 1);
+      assertEquals(
+        client.getUnsummarizedDates(MOD).includes("2026-12-15"),
+        true,
+      );
+      // One-time: a second run releases nothing further.
+      assertEquals(client.repairImportCoverageForLateUpdaters(MOD), 0);
+      // The import day and its history stay consumed.
+      assertEquals(
+        client.getUnsummarizedDates(MOD).includes("2026-12-01"),
+        false,
+      );
+    } finally {
+      client.close();
+      Deno.removeSync(dbPath);
+    }
+  },
+});
+
+Deno.test({
+  name: "chats the ledger cannot date stay conservative under the repair",
+  fn() {
+    const { client, dbPath } = makeClient();
+    try {
+      insertConversation(client, "imp-a", "import");
+      insertLoomSummary(
+        client,
+        "loom-daily-2026-12-01",
+        "2026-12-01",
+        "imp-a",
+        "2026-12-02T18:00:00.000Z",
+      );
+      insertMessage(client, "m1", "imp-a", "2026-12-01T20:00:00.000Z");
+      // A second import with no ledger date: the landing moment is unknown.
+      insertConversation(client, "imp-b", "import");
+      insertMessage(client, "m2", "imp-b", "2025-04-25T20:00:00.000Z");
+      insertMessage(client, "m3", "imp-b", "2026-06-01T20:00:00.000Z");
+
+      client.backfillImportChatCoverage(MOD);
+
+      // The undated chat keeps the conservative line: everything existing is
+      // consumed, including its later history.
+      const queued = client.getUnsummarizedDates(MOD);
+      assertEquals(queued.includes("2025-04-25"), false);
+      assertEquals(queued.includes("2026-06-01"), false);
+
+      // The repair only touches chats it can date, and imp-a has nothing to
+      // release (its backfill already drew the line at landing).
+      assertEquals(client.repairImportCoverageForLateUpdaters(MOD), 0);
+      const after = client.getUnsummarizedDates(MOD);
+      assertEquals(after.includes("2025-04-25"), false);
+      assertEquals(after.includes("2026-12-01"), false);
+    } finally {
+      client.close();
+      Deno.removeSync(dbPath);
+    }
+  },
+});

@@ -513,9 +513,8 @@ consistency.
 
 **Chat Attachments:** Users can attach images to messages via a clip icon button
 in the chat input. Attachments are uploaded to `.psycheros/chat-attachments/`
-and auto-captioned (dual short/long) before being passed to the entity. The user
-message is prefixed with
-`[USER_IMAGE: /chat-attachments/filename | Caption: long description | Short: brief description]`.
+and auto-captioned before being passed to the entity. The user message is
+prefixed with `[USER_IMAGE: /chat-attachments/filename | Caption: description]`.
 
 **Reference-Based Iteration:** The `input_image_path` parameter allows the
 entity to send a previously generated image back to the provider along with a
@@ -526,10 +525,10 @@ request. This enables workflows like "change the background", "make it darker",
 **Image Persistence:** Generated images are saved to
 `.psycheros/generated-images/` and rendered as a sibling element below the
 collapsed `generate_image` tool card. Image metadata (path, prompt, generator,
-long/short description) is persisted as a structured `metadata.image` sidecar on
-the tool-result message row in the database. Old messages from before this
-refactor still carry `[IMAGE:...]` markers in assistant content and continue to
-render via the retained legacy parser — no backfill migration.
+description) is persisted as a structured `metadata.image` sidecar on the
+tool-result message row in the database. Old messages from before this refactor
+still carry `[IMAGE:...]` markers in assistant content and continue to render
+via the retained legacy parser — no backfill migration.
 
 **Context Fading (removed):** Image descriptions used to fade from longform to
 shortform after 5 turns in LLM context. The fading machinery was removed
@@ -539,12 +538,11 @@ token-budget FIFO trims them; the shortform remains for UI display.
 
 **Data flow:** Entity calls `generate_image` → server reads generator config →
 dispatches to provider (OpenRouter or Gemini API) → saves image to disk →
-auto-captions via configured captioning provider (dual short/long) → returns
-plain text content that spells out the file path verbatim (so the entity can
-chain into `send_discord_dm` without hallucinating) plus a structured `image`
-sidecar → entity loop persists the sidecar as `metadata.image` on the tool
-message row, yields `image_generated` SSE event → frontend renders image below
-the tool card.
+auto-captions via configured captioning provider → returns plain text content
+that spells out the file path verbatim (so the entity can chain into
+`send_discord_dm` without hallucinating) plus a structured `image` sidecar →
+entity loop persists the sidecar as `metadata.image` on the tool message row,
+yields `image_generated` SSE event → frontend renders image below the tool card.
 
 **Error handling:** The tool returns clear messages for provider errors, missing
 generators, disabled generators, and image read failures.
@@ -554,7 +552,7 @@ generators, disabled generators, and image read failures.
 | File                            | Purpose                                                                     |
 | ------------------------------- | --------------------------------------------------------------------------- |
 | `src/tools/generate-image.ts`   | `generate_image` tool with OpenRouter and Gemini providers, auto-captioning |
-| `src/tools/describe-image.ts`   | Shared captioning functions (dual short/long), `describe_image` tool        |
+| `src/tools/describe-image.ts`   | Shared captioning functions, `describe_image` tool                          |
 | `src/llm/image-gen-settings.ts` | Settings type (generators + captioning), load/save, API key masking         |
 
 ## Image Captioning
@@ -564,24 +562,28 @@ vision model. It serves two purposes: auto-captioning chat attachments and
 generated images, and providing the entity with an explicit `describe_image`
 tool.
 
-### Dual Description System
+### One Description
 
-All auto-captioning produces both a **longform** (detailed, thorough) and
-**shortform** (single sentence, under 15 words) description. Both are stored in
-the message content in the database. (Context fading — swapping longform for
-shortform after 5 turns — was removed 2026-09-26: the entity was imitating the
-truncation markers in their own prompts. Descriptions now persist verbatim in
-context until ordinary token-budget FIFO trims them; the shortform remains for
-UI display.)
+Every caption — a chat attachment, a generated image, a call frame, the entity's
+`describe_image` — is one detailed description, stored in the message content in
+the database and persisting verbatim in context until ordinary token-budget FIFO
+trims it. (Context fading — swapping longform for shortform after 5 turns — was
+removed 2026-09-26: the entity was imitating the truncation markers in their own
+prompts. The two-part SHORT/LONG caption went with it on 2026-12-17.)
+
+Each captioner profile carries an optional **custom instructions** line, added
+to the captioning prompt on every request that profile handles — what to look
+for, what to name, how to write it. Whatever one call adds on top (the entity's
+own `describe_image` guidance, the live-frame note on a call) follows it.
 
 ### Auto-Captioning
 
 - **Chat attachments**: When a user sends a message with an image, the server
-  synchronously captions it before passing to the entity. Both descriptions are
-  included: `[USER_IMAGE: path | Caption: long | Short: short]`.
+  synchronously captions it before passing to the entity:
+  `[USER_IMAGE: path | Caption: description]`.
 - **Generated images**: After the `generate_image` tool saves an image, it is
-  automatically captioned. Both `description` (long) and `shortDescription`
-  (short) are included in the `[IMAGE:...]` marker JSON.
+  automatically captioned. Its `description` is kept in the `metadata.image`
+  sidecar for the UI.
 - **Failure handling**: Captioning failures are non-blocking. Chat attachments
   fall back to path-only (`[USER_IMAGE: path]`). Generated images still display
   without a description.
@@ -589,7 +591,7 @@ UI display.)
 ### describe_image Tool
 
 The entity can explicitly describe any image by local path or URL. Returns the
-full longform description.
+description.
 
 | Tool             | Description                                                     |
 | ---------------- | --------------------------------------------------------------- |
@@ -614,11 +616,11 @@ independent model selection.
 
 ### Related Source Files
 
-| File                            | Purpose                                                                               |
-| ------------------------------- | ------------------------------------------------------------------------------------- |
-| `src/tools/describe-image.ts`   | `describe_image` tool, `captionImage()`, `captionImageDual()`, `fetchAndCaptionUrl()` |
-| `src/server/routes.ts`          | Auto-caption flow for chat attachments                                                |
-| `src/llm/image-gen-settings.ts` | `CaptioningSettings` type, part of `ImageGenSettings`                                 |
+| File                            | Purpose                                                         |
+| ------------------------------- | --------------------------------------------------------------- |
+| `src/tools/describe-image.ts`   | `describe_image` tool, `captionImage()`, `fetchAndCaptionUrl()` |
+| `src/server/routes.ts`          | Auto-caption flow for chat attachments                          |
+| `src/llm/image-gen-settings.ts` | `CaptioningSettings` type, part of `ImageGenSettings`           |
 
 ## Identity File Structure (Core Prompts)
 

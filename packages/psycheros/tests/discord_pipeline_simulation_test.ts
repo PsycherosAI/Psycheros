@@ -95,7 +95,7 @@ function stubMediaFetch(caption: string): typeof fetch {
     }
     if (target.startsWith("https://caption.test/")) {
       return Response.json({
-        choices: [{ message: { content: `SHORT: A cat.\nLONG: ${caption}` } }],
+        choices: [{ message: { content: caption } }],
       });
     }
     throw new Error(

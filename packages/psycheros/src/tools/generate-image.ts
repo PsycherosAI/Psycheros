@@ -22,7 +22,7 @@ import {
   resolveEntityImagePath,
   thumbsDir,
 } from "../image-library/mod.ts";
-import { captionImageDual } from "./describe-image.ts";
+import { captionImage } from "./describe-image.ts";
 import { generateThumbnail } from "../utils/thumbnail.ts";
 import { resolveSnapshot } from "./snapshot.ts";
 import type { SnapshotRef } from "./snapshot.ts";
@@ -1256,19 +1256,16 @@ async function execute(
 
     // Auto-caption the generated image if captioning is configured
     let description: string | undefined;
-    let shortDescription: string | undefined;
     const captioningSettings = ctx.config.imageGenSettings
       ? getActiveCaptioning(ctx.config.imageGenSettings)
       : undefined;
     if (captioningSettings?.provider) {
       try {
-        const caption = await captionImageDual(
+        description = await captionImage(
           result.imageData,
           result.mediaType,
           captioningSettings,
         );
-        description = caption.long;
-        shortDescription = caption.short;
       } catch (captionError) {
         console.error("[ImageGen] Auto-captioning failed:", captionError);
       }
@@ -1288,12 +1285,10 @@ async function execute(
       generatorName: generator.name,
     };
     if (description) imageSidecar.description = description;
-    if (shortDescription) imageSidecar.shortDescription = shortDescription;
 
     // LLM-visible content text. Plain prose, no `[image_generated]` prefix
     // (hallucination trigger), no `[IMAGE:...]` marker (UI-only metadata
-    // that lived here historically), no `[short:...]` suffix (the short
-    // description lives in the sidecar now). The file path is spelled out
+    // that lived here historically). The file path is spelled out
     // verbatim so the model can pass it through unchanged to tools like
     // send_discord_dm that need it.
     let resultText = "Image generated successfully.";

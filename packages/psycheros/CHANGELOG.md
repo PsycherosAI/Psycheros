@@ -4,6 +4,28 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.6] - 2026-12-17
+
+**The import ledger now knows when an import landed.** If old history was
+imported and the update came later, the days a continued conversation gained in
+between were filed as already remembered — and quietly never written. The
+ledger's line is now the import's landing moment instead of the update's, and a
+one-time repair hands the swallowed days back to the nightly catch-up on the
+next start.
+
+### Added
+
+- A captioner's own custom instructions, and one description per caption.
+
+### Fixed
+
+- Continued imported threads keep every day after the import landed, even on
+  installs that updated long after importing.
+- Installs already bitten get their swallowed days back automatically on the
+  next start — no database surgery needed.
+
+---
+
 ## [1.1.5] - 2026-12-16
 
 **Three more ways a day could go wrong, fixed.** Busy Discord days were quietly

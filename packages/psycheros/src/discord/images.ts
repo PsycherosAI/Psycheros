@@ -15,7 +15,7 @@ import type { DiscordAttachment } from "./gateway.ts";
 import type { CaptioningSettings } from "../llm/image-gen-settings.ts";
 import type { ChatImageUrlPart } from "../llm/types.ts";
 import { getMediaType, uint8ToBase64 } from "../tools/generate-image.ts";
-import { captionImageDual } from "../tools/describe-image.ts";
+import { captionImage } from "../tools/describe-image.ts";
 
 /** How many images I attach to one entity turn (matches the web chat cap) */
 export const MAX_DISCORD_TURN_IMAGES = 4;
@@ -342,7 +342,7 @@ export async function captionTurnImages(
     images.map(async (image) => {
       const downloaded = await downloadTurnImage(image);
       if (!downloaded) throw new Error("download failed");
-      const caption = await captionImageDual(
+      const caption = await captionImage(
         downloaded.base64,
         downloaded.mediaType,
         settings,
@@ -358,7 +358,7 @@ export async function captionTurnImages(
       lines.push(
         `[image ${
           i + 1
-        }: ${result.value.image.filename}] ${result.value.caption.long}`,
+        }: ${result.value.image.filename}] ${result.value.caption}`,
       );
     } else {
       console.error(

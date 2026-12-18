@@ -832,9 +832,8 @@ consistency.
 
 **Chat Attachments:** Users can attach images to messages via a clip icon button
 in the chat input. Attachments are uploaded to `.psycheros/chat-attachments/`
-and auto-captioned (dual short/long) before being passed to the entity. The user
-message is prefixed with
-`[USER_IMAGE: /chat-attachments/filename | Caption: long description | Short: brief description]`.
+and auto-captioned before being passed to the entity. The user message is
+prefixed with `[USER_IMAGE: /chat-attachments/filename | Caption: description]`.
 
 **Reference-Based Iteration:** The `input_image_path` parameter allows the
 entity to send a previously generated image back to the provider along with a
@@ -845,10 +844,10 @@ request. This enables workflows like "change the background", "make it darker",
 **Image Persistence:** Generated images are saved to
 `.psycheros/generated-images/` and rendered as a sibling element below the
 collapsed `generate_image` tool card. Image metadata (path, prompt, generator,
-long/short description) is persisted as a structured `metadata.image` sidecar on
-the tool-result message row in the database. Old messages from before this
-refactor still carry `[IMAGE:...]` markers in assistant content and continue to
-render via the retained legacy parser — no backfill migration.
+description) is persisted as a structured `metadata.image` sidecar on the
+tool-result message row in the database. Old messages from before this refactor
+still carry `[IMAGE:...]` markers in assistant content and continue to render
+via the retained legacy parser — no backfill migration.
 
 **Context Fading (REMOVED 2026-09-26):** the in-memory fader (image descriptions
 to shortform after 5 turns, tool-argument truncation with "... [truncated]"
@@ -860,12 +859,11 @@ commit.
 
 **Data flow:** Entity calls `generate_image` → server reads generator config →
 dispatches to provider (OpenRouter, Gemini, Venice, or NanoGPT API) → saves
-image to disk → auto-captions via configured captioning provider (dual
-short/long) → returns plain text content that spells out the file path verbatim
-(so the entity can chain into `send_discord_dm` without hallucinating) plus a
-structured `image` sidecar → entity loop persists the sidecar as
-`metadata.image` on the tool message row, yields `image_generated` SSE event →
-frontend renders image below the tool card.
+image to disk → auto-captions via configured captioning provider → returns plain
+text content that spells out the file path verbatim (so the entity can chain
+into `send_discord_dm` without hallucinating) plus a structured `image` sidecar
+→ entity loop persists the sidecar as `metadata.image` on the tool message row,
+yields `image_generated` SSE event → frontend renders image below the tool card.
 
 **Anchor capability tagging:** Each generator's entry in the entity's image-gen
 context block includes an anchor-capability tag (`accepts anchor images` or
@@ -884,7 +882,7 @@ generators, disabled generators, and image read failures.
 | File                            | Purpose                                                                                                                            |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `src/tools/generate-image.ts`   | `generate_image` tool with OpenRouter, Gemini, Venice, NanoGPT, gateway, NovelAI, SD-WebUI, and ComfyUI providers, auto-captioning |
-| `src/tools/describe-image.ts`   | Shared captioning functions (dual short/long), `describe_image` tool                                                               |
+| `src/tools/describe-image.ts`   | Shared captioning functions, `describe_image` tool                                                                                 |
 | `src/llm/image-gen-settings.ts` | Settings type (generators + captioning), load/save, API key masking                                                                |
 
 ## Image Captioning
@@ -910,12 +908,10 @@ UI display.)
   on (declared per-profile, off by default), the image rides the turn as a
   native content part — pixels transient, path-only marker persisted, no
   captioning pass. When off, the server synchronously captions it before passing
-  to the entity: `[USER_IMAGE: path | Caption: long | Short: short]`.
+  to the entity: `[USER_IMAGE: path | Caption: description]`.
 - **Generated images**: After the `generate_image` tool saves an image, it is
-  automatically captioned. Both `description` (long) and `shortDescription`
-  (short) are included in the `[IMAGE:...]` marker JSON for UI persistence and
-  fading. The tool result returns plain text with the long caption; the short
-  caption is stored in a `[short:...]` suffix for the fading mechanism.
+  automatically captioned. Its `description` is kept in the `metadata.image`
+  sidecar for the UI; the tool result returns plain text with the description.
 - **Failure handling**: Captioning failures are non-blocking. Chat attachments
   fall back to path-only (`[USER_IMAGE: path]`). Generated images still display
   without a description.
@@ -954,11 +950,11 @@ image as a data-URI content part, so anything speaking that shape works.
 
 ### Related Source Files
 
-| File                            | Purpose                                                                                                           |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `src/tools/describe-image.ts`   | `describe_image` tool, `captionImage()`, `captionImageDual()`, `fetchAndCaptionUrl()`, `fetchAndCaptionUrlDual()` |
-| `src/server/routes.ts`          | Auto-caption flow for chat attachments                                                                            |
-| `src/llm/image-gen-settings.ts` | `CaptioningSettings` type, part of `ImageGenSettings`                                                             |
+| File                            | Purpose                                                         |
+| ------------------------------- | --------------------------------------------------------------- |
+| `src/tools/describe-image.ts`   | `describe_image` tool, `captionImage()`, `fetchAndCaptionUrl()` |
+| `src/server/routes.ts`          | Auto-caption flow for chat attachments                          |
+| `src/llm/image-gen-settings.ts` | `CaptioningSettings` type, part of `ImageGenSettings`           |
 
 ## Avatar Tool
 

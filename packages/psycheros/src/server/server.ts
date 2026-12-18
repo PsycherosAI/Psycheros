@@ -3637,6 +3637,21 @@ export class Server {
         );
       }
 
+      // Installs whose coverage backfill ran before the ledger knew an
+      // import's landing moment swallowed the days a continued thread gained
+      // between the import and the update. Release those back to the
+      // catch-up; the ledger keeps the import day and everything before it.
+      const released = this.db.repairImportCoverageForLateUpdaters(
+        memoryTz
+          ? getTimezoneModifier(memoryTz, DEFAULT_CUTOFF_HOUR)
+          : undefined,
+      );
+      if (released > 0) {
+        console.log(
+          `[Memory] Import coverage repair: released ${released} day(s) an imported thread gained after landing here`,
+        );
+      }
+
       // Local wall-clock cron evaluated DST-aware by the scheduler — the
       // cutoff hour stays put across clock changes.
       const memoryHour = memoryTz

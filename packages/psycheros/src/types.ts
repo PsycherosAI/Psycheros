@@ -70,7 +70,6 @@ export interface MessageMetadata {
     prompt: string;
     generatorName: string;
     description?: string;
-    shortDescription?: string;
   };
   audio?: {
     /** URL path for the player (e.g. "/audio/entity/<id>.wav") */

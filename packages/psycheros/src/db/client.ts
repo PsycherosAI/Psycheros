@@ -46,6 +46,17 @@ const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
  */
 export const IMPORT_COVERAGE_SUMMARY_ID = "import-backfill";
 
+/**
+ * An ISO timestamp as SQLite stores them natively (`YYYY-MM-DD HH:MM:SS`,
+ * UTC) — comparable against datetime() output. Unparseable input passes
+ * through unchanged.
+ */
+export function normalizeSqliteDatetime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().slice(0, 19).replace("T", " ");
+}
+
 export function parseChatIds(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw);
@@ -1787,27 +1798,44 @@ export class DBClient {
    * Uses the same modifier the unsummarized-date query uses — coverage
    * keys must match it exactly or the days re-list forever.
    */
-  markImportConversationsCovered(modifier?: string): void {
+  markImportConversationsCovered(
+    modifier?: string,
+    cutoffs?: Map<string, string>,
+  ): void {
     this.ensureImportCoverageParent();
     const now = new Date().toISOString();
-    if (modifier) {
-      this.db.exec(
-        `INSERT OR IGNORE INTO summarized_chats (chat_id, message_date, summary_id, summarized_at)
-         SELECT DISTINCT m.conversation_id, DATE(datetime(m.created_at, ?)), '${IMPORT_COVERAGE_SUMMARY_ID}', ?
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE c.source_type = 'import' AND m.created_at IS NOT NULL`,
-        [modifier, now],
-      );
-    } else {
-      this.db.exec(
-        `INSERT OR IGNORE INTO summarized_chats (chat_id, message_date, summary_id, summarized_at)
-         SELECT DISTINCT m.conversation_id, DATE(m.created_at), '${IMPORT_COVERAGE_SUMMARY_ID}', ?
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE c.source_type = 'import' AND m.created_at IS NOT NULL`,
-        [now],
-      );
+    // Per chat, so an import the ledger can date only consumes history up to
+    // its landing moment; chats it cannot date stay conservative — everything
+    // existing is consumed, as before.
+    const chats = this.db.prepare(
+      `SELECT DISTINCT m.conversation_id AS chat_id
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE c.source_type = 'import' AND m.created_at IS NOT NULL`,
+    ).all<{ chat_id: string }>();
+    const dateExpr = modifier
+      ? "DATE(datetime(m.created_at, ?))"
+      : "DATE(m.created_at)";
+    const mark = this.db.prepare(
+      `INSERT OR IGNORE INTO summarized_chats (chat_id, message_date, summary_id, summarized_at)
+       SELECT DISTINCT m.conversation_id, ${dateExpr}, '${IMPORT_COVERAGE_SUMMARY_ID}', ?
+       FROM messages m
+       WHERE m.conversation_id = ? AND m.created_at IS NOT NULL
+         ${
+        cutoffs
+          ? "AND datetime(m.created_at) <= COALESCE(?, datetime(m.created_at))"
+          : ""
+      }`,
+    );
+    for (const { chat_id } of chats) {
+      const cutoff = cutoffs?.get(chat_id) ?? null;
+      if (cutoffs) {
+        if (modifier) mark.run(modifier, now, chat_id, cutoff);
+        else mark.run(now, chat_id, cutoff);
+      } else {
+        if (modifier) mark.run(modifier, now, chat_id);
+        else mark.run(now, chat_id);
+      }
     }
   }
 
@@ -1826,6 +1854,69 @@ export class DBClient {
   }
 
   /**
+   * The moment each imported conversation landed here, when the ledger can
+   * know it: importers that predate automatic coverage recorded per-date
+   * summaries at import time (`loom-*` rows), and those rows' created_at is
+   * the landing moment. Chats without one are absent from the map — coverage
+   * for them stays conservative. Values are SQLite datetime strings (UTC).
+   */
+  importMomentsByChat(): Map<string, string> {
+    const moments = new Map<string, string>();
+    const rows = this.db.prepare(
+      "SELECT chat_ids, created_at FROM memory_summaries WHERE id LIKE 'loom-%' AND created_at IS NOT NULL",
+    ).all<{ chat_ids: string; created_at: string }>();
+    for (const row of rows) {
+      const moment = normalizeSqliteDatetime(row.created_at);
+      for (const chatId of parseChatIds(row.chat_ids)) {
+        const existing = moments.get(chatId);
+        if (!existing || moment < existing) moments.set(chatId, moment);
+      }
+    }
+    return moments;
+  }
+
+  /**
+   * One-time repair for installs whose coverage backfill ran before the
+   * ledger knew an import's landing moment: the backfill marked every date
+   * the thread already carried, including the days it gained between the
+   * import and the update that taught the ledger the difference. Those days
+   * are real conversation, not history — release them back to the catch-up.
+   * Dates on or before the landing moment stay consumed (the import day can
+   * hold both eras; the ledger keeps it). Chats the ledger cannot date stay
+   * conservative. Runs once; returns released row count.
+   */
+  repairImportCoverageForLateUpdaters(modifier?: string): number {
+    const done = this.db.prepare(
+      "SELECT value FROM app_metadata WHERE key = 'import_coverage_repair_v1'",
+    ).get();
+    if (done) return 0;
+    const before = this.db.prepare(
+      "SELECT COUNT(*) AS c FROM summarized_chats WHERE summary_id = ?",
+    ).get<{ c: number }>(IMPORT_COVERAGE_SUMMARY_ID)!.c;
+    const release = this.db.prepare(
+      modifier
+        ? `DELETE FROM summarized_chats
+           WHERE chat_id = ? AND summary_id = '${IMPORT_COVERAGE_SUMMARY_ID}'
+             AND message_date > DATE(datetime(?, ?))`
+        : `DELETE FROM summarized_chats
+           WHERE chat_id = ? AND summary_id = '${IMPORT_COVERAGE_SUMMARY_ID}'
+             AND message_date > DATE(?)`,
+    );
+    for (const [chatId, moment] of this.importMomentsByChat()) {
+      if (modifier) release.run(chatId, moment, modifier);
+      else release.run(chatId, moment);
+    }
+    const after = this.db.prepare(
+      "SELECT COUNT(*) AS c FROM summarized_chats WHERE summary_id = ?",
+    ).get<{ c: number }>(IMPORT_COVERAGE_SUMMARY_ID)!.c;
+    this.db.exec(
+      "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('import_coverage_repair_v1', ?)",
+      [new Date().toISOString()],
+    );
+    return before - after;
+  }
+
+  /**
    * One-time backfill for installs whose imports predate coverage
    * marking. The app_metadata marker keeps it from ever re-firing — a
    * second sweep would swallow dates an imported thread gains AFTER the
@@ -1837,7 +1928,7 @@ export class DBClient {
       "SELECT value FROM app_metadata WHERE key = 'import_chat_coverage_backfilled'",
     ).get();
     if (done) return false;
-    this.markImportConversationsCovered(modifier);
+    this.markImportConversationsCovered(modifier, this.importMomentsByChat());
     this.db.exec(
       "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('import_chat_coverage_backfilled', ?)",
       [new Date().toISOString()],

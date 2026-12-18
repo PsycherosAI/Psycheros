@@ -421,8 +421,7 @@ image appears directly in the conversation as the tool result is processed.
 - Image container shows the image plus generator name metadata
 - Long caption hidden by default; a "Show caption" / "Hide caption" toggle below
   the image reveals it on click
-- Auto-generated captions come from the configured captioning provider (dual
-  short/long)
+- Auto-generated captions come from the configured captioning provider
 - Images persist across conversation switches via a structured `metadata.image`
   sidecar stored on the tool-result message row
 - Legacy messages (pre-refactor) still render via the retained `[IMAGE:...]`

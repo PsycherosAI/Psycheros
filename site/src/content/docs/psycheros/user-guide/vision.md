@@ -11,7 +11,10 @@ You can add multiple image generation profiles via API providers. The entity
 will be able to see the name of the generator and what to use it for.
 
 You can also add an API for image captioning, which will allow the entity to see
-images you upload in the chat.
+images you upload in the chat. Each captioner has room for a custom instructions
+line: if you use captioning for something specific — screenshots to read, a
+particular kind of photo — write what the captioner should know there, and it is
+added every time that captioner describes an image.
 
 If you have an Avatar or a Scene set up, your entity can take a snapshot of the
 moment, which uses either or both as anchors to generate an image.

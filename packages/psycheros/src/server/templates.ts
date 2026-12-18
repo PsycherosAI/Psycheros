@@ -9679,6 +9679,14 @@ export function renderVisionCaptionerPage(
         <p class="settings-note">Any OpenAI-compatible image-to-text endpoint. The model receives the image plus the captioning prompt and its reply becomes the description.</p>
       </div>
 
+      <div class="llm-field" style="margin-top:var(--sp-4);">
+        <label for="cap-instructions">Custom instructions</label>
+        <textarea id="cap-instructions" class="input-field llm-input" rows="3" placeholder="e.g. Transcribe any text in the image exactly as written.">${
+    escapeHtml(c.instructions ?? "")
+  }</textarea>
+        <p class="settings-note">Optional. Added to the captioning prompt every time this captioner describes an image — what to look for, what to name, how to write it.</p>
+      </div>
+
       <div class="llm-field" style="display:flex;gap:var(--sp-3);margin-top:var(--sp-4);flex-wrap:wrap;">
         <button class="btn btn--primary" onclick="saveCaptioner()">Save</button>
         <button class="btn" id="cap-test-btn" onclick="testCaptionerConnection()">Test</button>

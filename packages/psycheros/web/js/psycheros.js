@@ -8937,6 +8937,7 @@ function gatherCaptionerForm() {
     id: document.getElementById('cap-id').value,
     name: document.getElementById('cap-name').value.trim(),
     provider: provider,
+    instructions: document.getElementById('cap-instructions').value.trim() || undefined,
     settings: {},
   };
   if (provider === 'gemini') {
@@ -8988,7 +8989,7 @@ async function testCaptionerConnection() {
   var btn = document.getElementById('cap-test-btn');
   if (!btn) return;
   var captioner = gatherCaptionerForm();
-  var captioning = { enabled: true, provider: captioner.provider };
+  var captioning = { enabled: true, provider: captioner.provider, instructions: captioner.instructions };
   if (captioner.provider === 'gemini') captioning.gemini = captioner.settings.gemini;
   else if (captioner.provider === 'custom') captioning.custom = captioner.settings.custom;
   else captioning.openrouter = captioner.settings.openrouter;
@@ -9006,7 +9007,7 @@ async function testCaptionerConnection() {
     });
     var data = await resp.json();
     if (data.success) {
-      showCapTestStatus('success', 'Captioned in ' + data.latency + 'ms — it described the test image as:', data.short || data.long);
+      showCapTestStatus('success', 'Captioned in ' + data.latency + 'ms — it described the test image as:', data.caption);
     } else {
       showCapTestStatus('error', 'Failed: ' + (data.error || 'Unknown error') + (data.latency ? ' (' + data.latency + 'ms)' : ''));
     }

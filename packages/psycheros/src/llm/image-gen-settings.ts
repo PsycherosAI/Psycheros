@@ -180,6 +180,9 @@ export interface CaptioningSettings {
   gemini?: CaptioningGeminiSettings;
   openrouter?: CaptioningOpenRouterSettings;
   custom?: CaptioningCustomSettings;
+  /** The profile's own line, added to the captioning prompt on every
+   * request this captioner handles. */
+  instructions?: string;
 }
 
 /** One captioner profile. Same shape discipline as `ImageGenConfig`:
@@ -188,6 +191,9 @@ export interface CaptionerConfig {
   id: string;
   name: string;
   provider: CaptioningProvider;
+  /** What the person wants this captioner to know on every request —
+   * what to look for, what to name, how to write it. */
+  instructions?: string;
   settings: {
     gemini?: CaptioningGeminiSettings;
     openrouter?: CaptioningOpenRouterSettings;
@@ -269,7 +275,7 @@ export async function saveImageGenSettings(
 
 /**
  * Compose the ACTIVE captioner into the runtime `CaptioningSettings`
- * shape `captionImageDual` consumes. The active id wins; a stale id
+ * shape the captioner consumes. The active id wins; a stale id
  * (deleted profile) falls back to the first — the voice-profile
  * resolution rule, so captioning never silently dies. Undefined when no
  * captioner is configured.
@@ -287,6 +293,7 @@ export function getActiveCaptioning(
     gemini: cfg.settings.gemini,
     openrouter: cfg.settings.openrouter,
     custom: cfg.settings.custom,
+    instructions: cfg.instructions,
   };
 }
 
@@ -310,6 +317,7 @@ export function getCaptioningFor(
         gemini: cfg.settings.gemini,
         openrouter: cfg.settings.openrouter,
         custom: cfg.settings.custom,
+        instructions: cfg.instructions,
       };
     }
   }
