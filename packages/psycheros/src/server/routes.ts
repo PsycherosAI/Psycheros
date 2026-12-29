@@ -31,7 +31,7 @@ import type {
 } from "../llm/mod.ts";
 import { dispatchDeviceControl } from "../tools/control-device.ts";
 import { buildAvatarStanza } from "../avatar/mod.ts";
-import { buildSceneStanza } from "../stage/mod.ts";
+import { buildSceneStanza, setStageDials } from "../stage/mod.ts";
 import {
   type LovenseToyWire,
   normalizeToyFunctions,
@@ -239,6 +239,7 @@ import { getDeviceBridge } from "./device-bridge.ts";
 import {
   getWearableConnectionManager,
   getWearableDataCache,
+  isStreamId,
 } from "../wearable/mod.ts";
 import type { WearableMessage } from "../wearable/mod.ts";
 import type { EventRule } from "../wearable/event-rules.ts";
@@ -3040,7 +3041,9 @@ export async function handleWearableData(
   cache.ingest(body.device_id, body.readings);
 
   // Auto-discover stream types from readings
-  const streamIds = [...new Set(body.readings.map((r) => r.type))];
+  const streamIds = [
+    ...new Set(body.readings.map((r) => r?.type).filter(isStreamId)),
+  ];
   getWearableConnectionManager().registerStreams(body.device_id, streamIds);
 
   return new Response(
@@ -14893,4 +14896,43 @@ export async function handleTestListening(
       detail: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+// =============================================================================
+// Stage Routes — Settings > Stage: the Scenes tab's saves
+// =============================================================================
+
+/**
+ * POST /api/stage/settings — the Scenes tab's saves: a dial, the light
+ * library, or the master switch at a time. An overlay — an absent field
+ * keeps its value. The switch is taken only as a boolean.
+ */
+export async function handleSaveStageSettings(
+  request: Request,
+): Promise<Response> {
+  const body = (await request.json()) as {
+    scenesEnabled?: unknown;
+    chatGlassBlur?: number;
+    chatGlassTint?: number;
+    imageGeneratorId?: string | null;
+    imageGenInstructions?: string;
+    customLights?: unknown;
+  };
+  const settings = await setStageDials({
+    scenesEnabled: typeof body.scenesEnabled === "boolean"
+      ? body.scenesEnabled
+      : undefined,
+    chatGlassBlur: body.chatGlassBlur === undefined
+      ? undefined
+      : Number(body.chatGlassBlur),
+    chatGlassTint: body.chatGlassTint === undefined
+      ? undefined
+      : Number(body.chatGlassTint),
+    imageGeneratorId: body.imageGeneratorId,
+    imageGenInstructions: body.imageGenInstructions,
+    customLights: body.customLights,
+  });
+  return new Response(JSON.stringify({ settings }), {
+    headers: { "Content-Type": "application/json" },
+  });
 }

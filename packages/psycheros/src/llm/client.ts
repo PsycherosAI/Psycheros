@@ -99,29 +99,97 @@ function estimateContentChars(content: ChatContent): number {
 
 /**
  * Endpoint-and-model pairs whose provider refused function tools together
- * with reasoning, and that now get `reasoning_effort: "none"` whenever a
- * request carries tools. OpenAI's gpt-5.6 family does this on chat
- * completions, and there the model's default reasoning already counts: a
- * request with no effort setting at all is refused too, so no profile setting
- * could avoid it. Learned from the provider's own rejection, so a model name
- * needs no rule here.
+ * with reasoning, and that now get reasoning turned off whenever a request
+ * carries tools. OpenAI's gpt-5.6 family does this on chat completions, and
+ * there the model's default reasoning already counts: a request with no
+ * effort setting at all is refused too, so no profile setting could avoid
+ * it. Learned from the provider's own rejection, so a model name needs no
+ * rule here.
  */
 const reasoningOffWithTools = new Set<string>();
 
-/** The provider's message when it refused tools with reasoning, else null. */
-async function reasoningWithToolsRefusal(
+/**
+ * Endpoint-and-model pairs whose provider refuses requests that try to turn
+ * reasoning off — "reasoning is mandatory" endpoints. OpenRouter's
+ * reasoning-mandatory models reject every off-switch this client speaks
+ * (`reasoning: {enabled: false}`, `thinking: {type: "disabled"}`,
+ * `enable_thinking: false`, `reasoning_effort: "none"` alike), and every
+ * small job sends one, because titles, peeks, memories and voice all run
+ * with thinking off. Requests to a learned endpoint carry no off-switch at
+ * all: the mandatory reasoning stays on, the same omission an unknown model
+ * family gets. Learned from the provider's own rejection, so a model name
+ * needs no rule here.
+ */
+const reasoningMandatory = new Set<string>();
+
+/** The key the learning sets remember an endpoint-model pair under. */
+function endpointKey(config: LLMConfig): string {
+  return `${config.baseUrl}|${config.model}`;
+}
+
+/** Whether this request body carries an explicit reasoning-off switch. */
+function carriesReasoningOff(request: ChatRequest): boolean {
+  return request.thinking?.type === "disabled" ||
+    request.enable_thinking === false ||
+    request.reasoning?.enabled === false ||
+    request.reasoning_effort === "none";
+}
+
+/**
+ * Turn reasoning off in the shape the provider's own API speaks: OpenRouter
+ * takes the reasoning object, completions-native providers the effort
+ * parameter. Whatever the request already carried gives way.
+ */
+function applyReasoningOff(request: ChatRequest, config: LLMConfig): void {
+  const provider = config.provider?.toLowerCase() ?? "";
+  if (
+    provider === "openrouter" ||
+    config.baseUrl.toLowerCase().includes("openrouter.ai")
+  ) {
+    request.reasoning = { enabled: false };
+  } else {
+    request.reasoning_effort = "none";
+  }
+}
+
+/** The provider's text when it refused tools carried with reasoning. */
+const toolsWithReasoningRefusal =
+  /function tools with reasoning_effort are not supported/i;
+
+/** The provider's text when it refused a request that disabled reasoning. */
+const reasoningOffRefusal = /reasoning (?:is mandatory|cannot be disabled)/i;
+
+/**
+ * The provider's error text if a 400 body matches `pattern`, else null.
+ * Direct providers put the text at `error.message`; proxies bury the
+ * upstream text inside their own envelope (OpenRouter: `error.metadata.raw`
+ * under "Provider returned error"), so the match runs over the whole
+ * serialized body and the message for the log is best-effort.
+ */
+async function providerRefusal(
   copy: Response,
+  pattern: RegExp,
 ): Promise<string | null> {
+  let body: unknown;
   try {
-    const body = await copy.json();
-    const message = body?.error?.message;
-    return typeof message === "string" &&
-        /function tools with reasoning_effort are not supported/i.test(message)
-      ? message
-      : null;
+    body = await copy.json();
   } catch {
     return null;
   }
+  const text = JSON.stringify(body);
+  if (!pattern.test(text)) return null;
+  const error = (body as {
+    error?: { message?: unknown; metadata?: { raw?: unknown } };
+  })?.error;
+  // The upstream text beats the proxy's own envelope line ("Provider
+  // returned error") when both are there.
+  if (typeof error?.metadata?.raw === "string" && error.metadata.raw) {
+    return error.metadata.raw;
+  }
+  if (typeof error?.message === "string" && error.message) {
+    return error.message;
+  }
+  return text.slice(0, 300);
 }
 
 /**
@@ -536,7 +604,7 @@ export class LLMClient {
           );
         }
       }
-    } else {
+    } else if (!reasoningMandatory.has(endpointKey(this.config))) {
       // Thinking off has to actually reach the provider. Absent a
       // parameter, hybrid reasoners default to thinking on and burn the
       // completion budget before a visible token — an omitted setting
@@ -642,17 +710,28 @@ export class LLMClient {
    * Make the HTTP request to the API with a connection timeout.
    * Retries on transient errors (rate limit, 5xx, network) with exponential backoff.
    *
-   * A 400 that refuses function tools with reasoning sends the request once more
-   * with reasoning off, and remembers that for the model.
+   * A 400 that refuses function tools with reasoning sends the request once
+   * more with reasoning off, and remembers that for the model. A 400 that
+   * refuses reasoning-off instead — "reasoning is mandatory" — sends it once
+   * more without any off-switch, and remembers that.
    * @throws LLMError on permanent failures or after exhausting retries
    */
   private async makeRequest(request: ChatRequest): Promise<Response> {
     const maxRetries = this.config.maxRetries ?? 3;
     const baseDelayMs = 1000;
     const jitterMs = 500;
-    const endpoint = `${this.config.baseUrl}|${this.config.model}`;
-    if (request.tools?.length && reasoningOffWithTools.has(endpoint)) {
-      request.reasoning_effort = "none";
+    const endpoint = endpointKey(this.config);
+    const mandatoryReasoning = reasoningMandatory.has(endpoint);
+    if (mandatoryReasoning) {
+      // Learned refusal: this endpoint rejects the off-switches. Drop only
+      // those — a reasoning-on request keeps its shape — so the tools
+      // workaround's off-switch below never lands here either.
+      if (request.reasoning_effort === "none") delete request.reasoning_effort;
+      if (request.reasoning?.enabled === false) delete request.reasoning;
+      if (request.thinking?.type === "disabled") delete request.thinking;
+      if (request.enable_thinking === false) delete request.enable_thinking;
+    } else if (request.tools?.length && reasoningOffWithTools.has(endpoint)) {
+      applyReasoningOff(request, this.config);
     }
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -749,13 +828,36 @@ export class LLMClient {
       // off — once. A second refusal is returned for the caller to raise.
       if (
         status === 400 && request.tools?.length &&
-        request.reasoning_effort !== "none"
+        !reasoningOffWithTools.has(endpoint)
       ) {
-        const refusal = await reasoningWithToolsRefusal(response.clone());
+        const refusal = await providerRefusal(
+          response.clone(),
+          toolsWithReasoningRefusal,
+        );
         if (refusal) {
           reasoningOffWithTools.add(endpoint);
           console.warn(
-            `[LLM] ${this.config.model} at ${this.config.baseUrl} refused function tools with reasoning on: "${refusal}" — sending reasoning_effort "none" with tools from now on`,
+            `[LLM] ${this.config.model} at ${this.config.baseUrl} refused function tools with reasoning on: "${refusal}" — sending reasoning off with tools from now on`,
+          );
+          return await this.makeRequest(request);
+        }
+      }
+
+      // An endpoint that refused the off-switch goes again without one —
+      // once. Learned endpoints have theirs stripped before the request, so
+      // a second refusal is returned for the caller to raise.
+      if (
+        status === 400 && !mandatoryReasoning &&
+        carriesReasoningOff(request)
+      ) {
+        const refusal = await providerRefusal(
+          response.clone(),
+          reasoningOffRefusal,
+        );
+        if (refusal) {
+          reasoningMandatory.add(endpoint);
+          console.warn(
+            `[LLM] ${this.config.model} at ${this.config.baseUrl} refuses requests that turn reasoning off: "${refusal}" — sending no reasoning off-switch to it from now on`,
           );
           return await this.makeRequest(request);
         }

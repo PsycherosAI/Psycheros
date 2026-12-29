@@ -7,6 +7,14 @@
  */
 
 import { join } from "@std/path";
+import { singleValue } from "./reading.ts";
+import type {
+  BatteryReading,
+  HeartRateReading,
+  ScreenReading,
+  SleepReading,
+  StreamReading,
+} from "./types.ts";
 
 // =============================================================================
 // Types
@@ -130,24 +138,28 @@ export function loadEventRulesSync(dataRoot: string): EventRulesConfig {
 // Value extraction
 // =============================================================================
 
-/** Extract the comparable value from a sensor reading. */
+/**
+ * Extract the comparable value from a reading.
+ * The four streams whose value is one number or word give it directly; any
+ * other stream gives its value when it carries exactly one.
+ */
 export function extractReadingValue(
-  reading: import("./types.ts").SensorReading,
+  reading: StreamReading,
 ): number | string | undefined {
   switch (reading.type) {
     case "sleep":
-      return reading.state;
+      return (reading as SleepReading).state;
     case "hr":
-      return reading.bpm;
+      return (reading as HeartRateReading).bpm;
     case "battery":
-      return reading.percent;
+      return (reading as BatteryReading).percent;
     case "screen":
-      return reading.on ? "on" : "off";
+      return (reading as ScreenReading).on ? "on" : "off";
     case "accel":
       return undefined; // not practical for rules
     case "gps":
       return undefined; // not practical for simple rules
     default:
-      return undefined;
+      return singleValue(reading);
   }
 }

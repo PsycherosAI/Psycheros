@@ -1,6 +1,31 @@
+import { showValue, valueFields } from "../wearable/reading.ts";
+import type {
+  AccelReading,
+  BatteryReading,
+  GPSReading,
+  HeartRateReading,
+  ScreenReading,
+  SleepReading,
+  StreamReading,
+} from "../wearable/types.ts";
+
 function escapeXml(str: string): string {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+/** A place label is kept to one line, and this long. */
+const MAX_LABEL_CHARS = 120;
+
+/** The label as the bridge sent it, made safe for one line of the block. */
+function placeLabel(label: string): string {
+  const line = label
+    .replace(/\p{Cc}/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return line.length > MAX_LABEL_CHARS
+    ? `${line.slice(0, MAX_LABEL_CHARS - 1).trimEnd()}…`
+    : line;
 }
 
 /**
@@ -42,29 +67,25 @@ export function formatWearableData(
 }
 
 /**
- * Render a human-readable value for a sensor stream.
- * Known types get nice formatting; unknown types get raw JSON.
- * Returns undefined if the reading is missing or stale.
+ * Render a human-readable value for a stream.
+ * The six streams known by name keep their wording; any other reads as what
+ * it sent. Returns undefined if the reading is missing, stale or says nothing.
  */
 export function renderStreamValue(
   streamId: string,
   state: import("../wearable/types.ts").DeviceSensorState,
   cache?: import("../wearable/cache.ts").WearableDataCache,
 ): string | undefined {
+  const reading = state.readings[streamId];
+  if (!reading || (cache && cache.isStale(reading.timestamp))) return undefined;
+
   switch (streamId) {
-    case "sleep": {
-      const r = state.sleep;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
-      return r.state;
-    }
-    case "hr": {
-      const r = state.hr;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
-      return String(r.bpm);
-    }
+    case "sleep":
+      return (reading as SleepReading).state;
+    case "hr":
+      return String((reading as HeartRateReading).bpm);
     case "accel": {
-      const r = state.accel;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
+      const r = reading as AccelReading;
       const mag = Math.sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
       const movement = Math.abs(mag - 9.81);
       if (movement < 0.1) return "resting";
@@ -72,28 +93,34 @@ export function renderStreamValue(
       if (movement < 1.0) return "moderate";
       return "active";
     }
-    case "battery": {
-      const r = state.battery;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
-      return String(r.percent);
-    }
+    case "battery":
+      return String((reading as BatteryReading).percent);
     case "gps": {
-      const r = state.gps;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
-      return `${r.lat},${r.lng}`;
+      const r = reading as GPSReading;
+      // The name is what the place means; the coordinates are how far.
+      const label = r.label ? placeLabel(r.label) : "";
+      return label ? `${label} [${r.lat},${r.lng}]` : `${r.lat},${r.lng}`;
     }
-    case "screen": {
-      const r = state.screen;
-      if (!r || (cache && cache.isStale(r.timestamp))) return undefined;
-      return r.on ? "on" : "off";
-    }
-    default: {
-      const reading = (state as unknown as Record<string, unknown>)[streamId] as
-        | { timestamp?: number }
-        | undefined;
-      if (!reading?.timestamp) return undefined;
-      if (cache && cache.isStale(reading.timestamp)) return undefined;
-      return JSON.stringify(reading);
-    }
+    case "screen":
+      return (reading as ScreenReading).on ? "on" : "off";
+    default:
+      return renderOther(reading);
   }
+}
+
+/**
+ * A stream with no wording of its own: what it sent, without the two fields
+ * every reading carries. One plain value reads as the value alone; anything
+ * with a shape of its own, or several values, read as name=value. A reading
+ * that says nothing is left out.
+ */
+function renderOther(reading: StreamReading): string | undefined {
+  const fields = valueFields(reading);
+  if (fields.length === 0) return undefined;
+  if (fields.length === 1 && typeof fields[0][1] !== "object") {
+    return showValue(fields[0][1]);
+  }
+  return fields
+    .map(([field, value]) => `${field}=${showValue(value)}`)
+    .join(", ");
 }

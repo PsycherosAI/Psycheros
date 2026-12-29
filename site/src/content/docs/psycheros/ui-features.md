@@ -953,13 +953,14 @@ Situational Awareness in the sidebar.
   simple `desktop` or `mobile` indicator.
 
 - **Connected Devices** — Shows which Lovense toys, Intiface devices, home smart
-  devices, and Bluetooth devices are currently connected. A server-side
+  devices, and bridge devices are currently connected. A server-side
   `DeviceStatusCache` probes Lovense Connect and Intiface Central every 30
   seconds in the background; home devices are read from settings (static
-  config); Bluetooth devices (`<ble>`) come from bridge apps connected over the
-  wearable WebSocket and from the browser gateway, each with `last_seen`. The
-  entity sees connected devices without needing to call a discover tool. The
-  section is omitted from the SA block entirely when no devices are connected or
+  config); bridge devices (`<bridge_devices>`) come from bridge apps connected
+  over the wearable WebSocket (a watch, or a phone the app reports for) and from
+  the browser gateway's Bluetooth devices, each with `last_seen`. The entity
+  sees connected devices without needing to call a discover tool. The section is
+  omitted from the SA block entirely when no devices are connected or
   configured.
 
 **Context Format:**
@@ -987,9 +988,10 @@ custom identity files and before lorebook/RAG content:
     <home>
       <device name="Coffee Maker" type="shelly-plug" />
     </home>
-    <ble>
+    <bridge_devices>
       <device name="Watch" type="watch" last_seen="just now" />
-    </ble>
+      <device name="Phone" type="phone" last_seen="just now" />
+    </bridge_devices>
   </connected_devices>
 </situational_awareness>
 ```

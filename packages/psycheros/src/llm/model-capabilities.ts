@@ -134,6 +134,23 @@ const MODEL_FAMILY_RULES: ReadonlyArray<ModelFamilyRule> = [
     },
   },
 
+  // --- OpenAI GPT-6.x ---
+  // gpt-6.2-sol, gpt-6.1-terra. The 400 a user's Test Connection raised
+  // (max_tokens refused, max_completion_tokens demanded) is verified; the
+  // rest inherits the 5 family's shapes as the same-lineage default — if
+  // a 6 generation re-opens a parameter the 5 family refused, this rule
+  // is the one to edit.
+  {
+    pattern: /(?:openai\/)?gpt-6/,
+    capabilities: {
+      family: "openai-gpt6",
+      supportedParams: new Set(["maxTokens"]),
+      usesMaxCompletionTokens: true,
+      vision: true,
+      supportsReasoningEffort: true,
+    },
+  },
+
   // --- OpenAI GPT-4 multimodal variants ---
   // gpt-4o, gpt-4.1, gpt-4-turbo, gpt-4-vision-preview accept image input;
   // base gpt-4 / gpt-3.5 do not. Must come before the generic gpt rule.

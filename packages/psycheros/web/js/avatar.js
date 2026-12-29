@@ -283,9 +283,7 @@ document
   ?.addEventListener("load", syncStageOverlay);
 
 function activate(settings) {
-  const id = settings.enabled !== false && settings.mode !== "off"
-    ? settings.source
-    : null;
+  const id = isOn(settings) ? settings.source : null;
   const target = id && sources.has(id) ? id : null;
   if (id && !target && !warnedSources.has(id)) {
     warnedSources.add(id);
@@ -501,14 +499,18 @@ function applySprite(settings) {
   // source active the mood routes through setState, and painting the
   // sprite here would ghost it behind the 3D canvas. Priority: the
   // active special emote → the live mood beat → the base image (beats
-  // window out → rest).
+  // window out → rest). The base is the look's neutral sprite, else its
+  // stand-in picture: an image look has no sprite set, and this runs
+  // after every settings apply — an empty fallback here crossfaded the
+  // stand-in out moments after the pane came on.
   if (activeSource && activeSource.id === "vrm") return;
   const img = document.getElementById("avatar-image");
   if (!img) return;
   const sp = settings.sprites || {};
   swapSpriteSrc(
     img,
-    specialEmote?.url || moodSpriteUrl(settings) || sp.neutral || "",
+    specialEmote?.url || moodSpriteUrl(settings) || sp.neutral ||
+      settings.imageUrl || "",
   );
   syncStageOverlay();
 }
@@ -699,6 +701,10 @@ function inConversationView() {
   return document.getElementById("messages") !== null;
 }
 
+function isOn(settings) {
+  return settings.enabled !== false && settings.mode !== "off";
+}
+
 function updateForView(on) {
   const inConv = inConversationView();
   const pane = document.getElementById("avatar-pane");
@@ -707,6 +713,25 @@ function updateForView(on) {
   // conversation-only too — settings and the empty state span the
   // window even with the mode on.
   document.body.classList.toggle("avatar-in-conversation", on && inConv);
+}
+
+/** The view can change under the pane with no htmx:afterSwap — a direct
+ * /c/:id load and a brand-new conversation both write #chat's content with
+ * innerHTML. The settings fetch usually resolves first, so updateForView
+ * saw no #messages and nothing re-asked: the pane stayed hidden after a
+ * reload with the mode on. The gate re-reads on every rebuild of #chat's
+ * children (childList alone — streamed bubbles land deeper, under
+ * #messages, and never touch it). */
+let viewObserver = null;
+
+function watchConversationView() {
+  if (viewObserver) return;
+  const chat = document.getElementById("chat");
+  if (!chat) return;
+  viewObserver = new MutationObserver(() => {
+    if (currentSettings) updateForView(isOn(currentSettings));
+  });
+  viewObserver.observe(chat, { childList: true });
 }
 
 // The layout breakpoint — the ONLY matchMedia for avatar geometry. CSS
@@ -732,7 +757,7 @@ function applyGeometry() {
 
 function apply(settings) {
   currentSettings = settings;
-  const on = settings.enabled !== false && settings.mode !== "off";
+  const on = isOn(settings);
   document.body.classList.toggle("avatar-on", on);
   document.body.dataset.avatarMode = on ? "on" : "off";
   document.body.dataset.avatarSide = settings.side;
@@ -760,6 +785,7 @@ function apply(settings) {
     String(settings.spriteZoom ?? 1),
   );
 
+  watchConversationView();
   updateForView(on);
   activate(settings);
   loadMoodSprites();

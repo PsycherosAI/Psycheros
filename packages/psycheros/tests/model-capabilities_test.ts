@@ -64,6 +64,23 @@ Deno.test("detectModelCapabilities: GPT-5-turbo", () => {
   assert(caps.supportedParams.has("maxTokens"));
 });
 
+Deno.test("detectModelCapabilities: GPT-6.2-sol", () => {
+  const caps = detectModelCapabilities("gpt-6.2-sol");
+  assertEquals(caps.family, "openai-gpt6");
+  assertEquals(caps.usesMaxCompletionTokens, true);
+  assertFalse(caps.supportedParams.has("temperature"));
+  assertFalse(caps.supportedParams.has("topP"));
+  assert(caps.supportedParams.has("maxTokens"));
+  assert(caps.supportsReasoningEffort === true);
+  assert(supportsVision("gpt-6.2-sol"));
+});
+
+Deno.test("detectModelCapabilities: GPT-6.1-terra via OpenRouter", () => {
+  const caps = detectModelCapabilities("openai/gpt-6.1-terra");
+  assertEquals(caps.family, "openai-gpt6");
+  assertEquals(caps.usesMaxCompletionTokens, true);
+});
+
 Deno.test("detectModelCapabilities: GPT-5.5 via OpenRouter", () => {
   const caps = detectModelCapabilities("openai/gpt-5.5");
   assertEquals(caps.family, "openai-gpt5");

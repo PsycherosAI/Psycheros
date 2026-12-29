@@ -4,6 +4,47 @@ All notable changes to the Psycheros harness daemon are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-29
+
+**A bridge device is a device, whatever its bridge is, and a stream is a stream,
+whatever it measures.** A device a bridge app reports for no longer has to be
+typed into a form before the entity can see it, a stream with no name of its own
+here is kept and shown all the same, the words around these devices stop saying
+Bluetooth, and the bridge socket is kept alive from the daemon's side.
+
+### Added
+
+- Added Nano Banana 3 (`gemini-nano-banana-3`) to the Google AI Studio image
+  generator model list.
+- Bridge devices can send any data stream; unnamed streams are kept and shown.
+- Bridge devices are added automatically when their bridge announces them.
+- Added keep-alive pings so idle bridge connections stay open.
+- GPS readings may carry a label and accuracy.
+- Bridge apps can send and receive arbitrary JSON messages.
+
+### Fixed
+
+- Fixed connection failures with OpenAI's gpt-6 models (gpt-6.2-sol,
+  gpt-6.1-terra).
+- Fixed the knowledge graph type filter resetting to All after a save.
+- Fixed the audio recording button getting stuck on mobile.
+- Fixed silent camera failures: the page now says when access was denied.
+- Fixed audio files greyed out in the file picker on iOS.
+- Fixed editing your own messages in imported chats.
+- Fixed connection failures on endpoints that don't allow turning reasoning off
+  (OpenRouter's reasoning-mandatory models).
+- Fixed gpt-5.6+ tool calls failing through proxies that wrap provider errors
+  (OpenRouter).
+- Fixed two bridge messages overwriting each other's device-profile save.
+- Fixed empty readings batches counting as having seen the device.
+- Fixed `ble_device`'s list missing devices an app reports for.
+- Fixed malformed readings reaching the store or the device profile.
+
+### Changed
+
+- Renamed the device group to "Bridge devices" (was BLE); tool name and JSON
+  keys unchanged.
+
 ## [1.1.6] - 2026-12-17
 
 **The import ledger now knows when an import landed.** If old history was

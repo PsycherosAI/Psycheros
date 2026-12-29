@@ -326,6 +326,7 @@ import {
   handleSaveSASettings,
   handleSaveSettingsFile,
   handleSaveSkillAPI,
+  handleSaveStageSettings,
   handleSaveToolsSettings,
   handleSaveVaultSettings,
   handleSaveVoice,
@@ -499,7 +500,6 @@ import {
   scanScenes,
   sceneDir,
   sceneKeyFor,
-  setStageDials,
   variationImageName,
   writeSceneManifest,
 } from "../stage/mod.ts";
@@ -5062,30 +5062,13 @@ export class Server {
       }
     }
 
-    // POST /api/stage/settings — { chatGlassBlur?, chatGlassTint?,
-    // imageGeneratorId?, imageGenInstructions?, customLights? } set the
-    // stage display settings (overlay — absent fields keep their values;
-    // dials clamped, custom lights validated + capped server-side).
+    // POST /api/stage/settings — { scenesEnabled?, chatGlassBlur?,
+    // chatGlassTint?, imageGeneratorId?, imageGenInstructions?,
+    // customLights? } set the stage display settings and the master switch
+    // (overlay — absent fields keep their values; dials clamped, custom
+    // lights validated + capped server-side).
     if (method === "POST" && path === "/api/stage/settings") {
-      const body = (await request.json()) as {
-        chatGlassBlur?: number;
-        chatGlassTint?: number;
-        imageGeneratorId?: string | null;
-        imageGenInstructions?: string;
-        customLights?: unknown;
-      };
-      const settings = await setStageDials({
-        chatGlassBlur: body.chatGlassBlur === undefined
-          ? undefined
-          : Number(body.chatGlassBlur),
-        chatGlassTint: body.chatGlassTint === undefined
-          ? undefined
-          : Number(body.chatGlassTint),
-        imageGeneratorId: body.imageGeneratorId,
-        imageGenInstructions: body.imageGenInstructions,
-        customLights: body.customLights,
-      });
-      return jsonResponse({ settings });
+      return await handleSaveStageSettings(request);
     }
 
     // GET /api/stage/scenes — the scene library (settings UI).

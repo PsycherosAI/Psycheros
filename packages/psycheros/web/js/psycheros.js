@@ -1624,7 +1624,7 @@ function pickAttachment(kind) {
   const input = document.getElementById('attach-input');
   closeAttachSheet();
   if (!input) return;
-  input.accept = kind === 'audio' ? 'audio/*' : 'image/*';
+  input.accept = kind === 'audio' ? AUDIO_ACCEPT : 'image/*';
   input.value = '';
   input.click();
 }
@@ -1639,6 +1639,13 @@ let pendingAttachmentKind = 'image';
 let pendingAttachmentLabel = '';
 
 const AUDIO_FILE_NAME = /\.(mp3|wav|ogg|oga|m4a|aac|flac|opus|weba|wma|aiff?|amr)$/i;
+/** The same set as picker tokens. A bare `audio/*` on iOS greys out every
+ * file in the Files browser — .wav included — so the picker needs the
+ * explicit extensions to offer them. Keep in sync with AUDIO_FILE_NAME. */
+const AUDIO_ACCEPT = 'audio/*,' + [
+  '.mp3', '.wav', '.ogg', '.oga', '.m4a', '.aac', '.flac', '.opus',
+  '.weba', '.wma', '.aif', '.aiff', '.amr',
+].join(',');
 
 /** Show what is waiting to be sent, or nothing. The `has-attachment`
  * class is what the stylesheet reads to swap the microphone for Send. */
@@ -5918,15 +5925,14 @@ async function saveMessageEdit(messageId) {
     return;
   }
 
-  // Get conversation ID — prefer DOM attribute (always correct), fall back to URL path
-  let conversationId = msgElement.dataset.conversationId;
-  if (!conversationId) {
-    const pathParts = window.location.pathname.split('/');
-    conversationId = pathParts[2]; // /c/{id}
-    if (conversationId && !conversationId.match(/^[a-f0-9-]+$/)) {
-      conversationId = null;
-    }
-  }
+  // Get conversation ID — the live streaming bubble carries its own (a
+  // conversation may not have a /c/<id> URL yet), otherwise the same page
+  // context every other message action reads. The UUID-shape check this
+  // used to apply to the URL segment rejected imported chats — their IDs
+  // are whatever their source platform named them, not hex — so no edit
+  // there could save.
+  const conversationId = msgElement.dataset.conversationId ||
+    getCurrentConversationId();
 
   if (!conversationId) {
     showToast('Cannot determine conversation ID');
@@ -7645,9 +7651,17 @@ function startFluxEyes() {
       });
     })
     .catch(function(err) {
-      // Permission denied or no camera — stay quiet; the poll retries
-      // only when the user re-opens and re-grants.
-      if (err && err.name !== 'NotAllowedError' && err.name !== 'NotFoundError') {
+      // Permission denied or no camera. A denial is the one failure the
+      // user can fix from their seat — name the fix once per session; the
+      // poll retries when they re-open and re-grant.
+      if (err && err.name === 'NotAllowedError') {
+        if (!insecureNoticeShown['Browser eyes — denied']) {
+          insecureNoticeShown['Browser eyes — denied'] = true;
+          showToast('Camera access was denied. Allow Psycheros under ' +
+            'System Settings > Privacy & Security > Camera (in a browser, ' +
+            'use the camera icon in the address bar), then turn the camera back on.');
+        }
+      } else if (err && err.name !== 'NotFoundError') {
         console.warn('[flux-eyes] getUserMedia failed:', err);
         insecureContextNotice('Browser eyes');
       }

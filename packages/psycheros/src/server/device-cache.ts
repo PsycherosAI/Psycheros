@@ -131,9 +131,10 @@ export class DeviceStatusCache {
       if (state) wearableDevices[deviceId] = state;
     }
 
-    // Bluetooth devices, one entry each: the ones the browser gateway holds
-    // (when it last heard them) and the ones a bridge app is connected for
-    // (named by their profile). A device known to both is listed once.
+    // Bridge devices, one entry each: the ones the browser gateway holds over
+    // Bluetooth (when it last heard them) and the ones a bridge app is
+    // connected for (named by their profile). A device known to both is
+    // listed once.
     const bridge = getDeviceBridge();
     const roster = new Map<string, BLEDeviceInfo>();
     for (const d of bridge.connectedDeviceList) {

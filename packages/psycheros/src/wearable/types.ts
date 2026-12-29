@@ -1,8 +1,9 @@
 /**
  * Wearable Sensor Data Types
  *
- * Sensor readings from entity-plexus (Android app connected to Bangle.js
- * watches via BLE). Each reading carries a device ID, a type discriminator,
+ * Sensor readings from entity-plexus (the Android bridge app), on behalf of
+ * the devices it reports for. Each reading carries a device ID, a type
+ * discriminator,
  * and an epoch-millisecond timestamp for staleness tracking.
  *
  * Phase 2 will read these types from the cache for SA injection.
@@ -50,11 +51,15 @@ export interface BatteryReading {
   timestamp: number;
 }
 
-/** GPS coordinates. */
+/** GPS coordinates, with the place named when the bridge can name it. */
 export interface GPSReading {
   type: "gps";
   lat: number;
   lng: number;
+  /** Where that is in words: a name the person gave the place, or an address */
+  label?: string;
+  /** Fix accuracy in metres */
+  accuracy?: number;
   timestamp: number;
 }
 
@@ -77,6 +82,17 @@ export type SensorReading =
 /** The discriminating type field. */
 export type SensorReadingType = SensorReading["type"];
 
+/** A reading from a stream type known by no name here: whatever fields it came with. */
+export interface GenericReading {
+  /** The stream type */
+  type: string;
+  timestamp: number;
+  [field: string]: unknown;
+}
+
+/** Everything a stream sends: one of the six shapes above, or any other. */
+export type StreamReading = SensorReading | GenericReading;
+
 // =============================================================================
 // Wire Protocol Types
 // =============================================================================
@@ -85,8 +101,8 @@ export type SensorReadingType = SensorReading["type"];
 export interface WearableMessage {
   /** Device identifier, e.g. "banglejs-1" */
   device_id: string;
-  /** One or more sensor readings in this batch */
-  readings: SensorReading[];
+  /** One or more readings in this batch, from any stream */
+  readings: StreamReading[];
 }
 
 /** Outbound command from server to entity-plexus over WebSocket. */
@@ -103,6 +119,10 @@ export interface WearableCapabilities {
   type: "capabilities";
   /** Device identifier */
   device_id: string;
+  /** What the device is called; a device with no profile yet takes this as its name */
+  name?: string;
+  /** What kind of device it is (e.g. "watch", "phone"); becomes a new profile's type */
+  kind?: string;
   /** Streams this device will produce */
   streams: Array<{
     /** Stream type ID (e.g. "sleep", "hr", "accel") */
@@ -118,22 +138,15 @@ export interface WearableCapabilities {
 // Cache Snapshot Types
 // =============================================================================
 
-/** The latest reading of each type for a single device. */
+/** The latest reading of each stream for a single device. */
 export interface DeviceSensorState {
   /** The device ID */
   deviceId: string;
-  /** Latest sleep reading, if any */
-  sleep?: SleepReading;
-  /** Latest heart rate reading, if any */
-  hr?: HeartRateReading;
-  /** Latest accelerometer reading, if any */
-  accel?: AccelReading;
-  /** Latest battery reading, if any */
-  battery?: BatteryReading;
-  /** Latest GPS reading, if any */
-  gps?: GPSReading;
-  /** Latest screen reading, if any */
-  screen?: ScreenReading;
+  /**
+   * The latest reading per stream type, keyed by type. The six known types
+   * keep their shape; any other type is kept as it came.
+   */
+  readings: Record<string, StreamReading>;
   /** When this device was last seen (epoch ms) */
   lastSeen: number;
 }

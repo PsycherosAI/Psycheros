@@ -1283,19 +1283,20 @@ Situational Awareness in the sidebar.
   simple `desktop` or `mobile` indicator.
 
 - **Connected Devices** — Shows which Lovense toys, Intiface devices, home smart
-  devices, and BLE devices are currently connected. A server-side
+  devices, and bridge devices are currently connected. A server-side
   `DeviceStatusCache` probes Lovense Connect and Intiface Central every 30
   seconds in the background; home devices are read from settings (static
-  config). Bluetooth devices (`<ble>`) come from two places: bridge apps
-  connected over the wearable WebSocket, named by their device profile, and the
-  DeviceBridge singleton (the browser gateway). Each says `last_seen`, when a
-  reading last arrived from it — a bridge app reports its own connection, not
-  whether the device is still in Bluetooth range. Each Lovense toy entry also
-  carries its supported `functions` (e.g. `vibrate, thrusting`) when the Connect
-  app reports them, so the entity knows what they can drive. The entity sees
-  connected devices without needing to call a discover tool. The section is
-  omitted from the SA block entirely when no devices are connected or
-  configured.
+  config). Bridge devices (`<bridge_devices>`) come from two places: bridge apps
+  connected over the wearable WebSocket, named by their device profile (a watch,
+  or a phone the app reports for on its own behalf), and the DeviceBridge
+  singleton (the browser gateway, holding devices over Bluetooth). Each says
+  `last_seen`, when a reading last arrived from it — a bridge app reports its
+  own connection, not whether the device is still in Bluetooth range. Each
+  Lovense toy entry also carries its supported `functions` (e.g.
+  `vibrate, thrusting`) when the Connect app reports them, so the entity knows
+  what they can drive. The entity sees connected devices without needing to call
+  a discover tool. The section is omitted from the SA block entirely when no
+  devices are connected or configured.
 
 - **Device Preferences** — Custom instructions configured per integration
   (Lovense or Intiface) in External Connections → Intimacy. Each section has a
@@ -1332,9 +1333,10 @@ custom identity files and before lorebook/RAG content:
     <home>
       <device name="Coffee Maker" type="shelly-plug" />
     </home>
-    <ble>
+    <bridge_devices>
       <device name="Watch" type="watch" last_seen="just now" />
-    </ble>
+      <device name="Phone" type="phone" last_seen="just now" />
+    </bridge_devices>
   </connected_devices>
   <lovense_preferences>Start slow, ramp up gradually, prefer pattern mode</lovense_preferences>
   <toy_preferences>Use gentle vibration, check in before escalating</toy_preferences>

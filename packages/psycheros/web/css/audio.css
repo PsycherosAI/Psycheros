@@ -186,6 +186,13 @@ body.mic-available:not(.voice-active) .input-container:has(> #message-input:plac
   color: var(--c-fg-muted);
 }
 
+/* A way out while the microphone is still opening: on a phone the
+   permission prompt (or a lock screen) can take the finger away, and
+   nothing else ends a holding bar. */
+.record-bar.is-holding .record-cancel {
+  display: flex;
+}
+
 .record-bar.is-holding.is-lock-armed .record-lock {
   color: var(--c-accent);
   background-color: var(--c-accent-subtle);

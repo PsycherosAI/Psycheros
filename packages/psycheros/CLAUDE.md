@@ -311,8 +311,8 @@ Traps:
   fetch previously wedged the whole call with zero error output (flushSentence
   awaits it with no other deadline). Audit note: the live-voice-rows series
   cannot starve the pipeline drain (`emit` is synchronous, handler promises
-  float); a wedged turn with zero TTS lines is the hung-fetch shape. Same
-  proxy-idle medicine still pending for the wearable websocket.
+  float); a wedged turn with zero TTS lines is the hung-fetch shape. The
+  wearable bridge socket has its own push (see "Wearable data pipeline").
 
 ## Workspace subsystem
 
@@ -585,16 +585,47 @@ reconciliation pattern as the BLE status badges).
 
 ## Wearable data pipeline
 
-`src/wearable/` handles sensor data from entity-plexus (an Android app connected
-to Bangle.js watches via BLE) — separate from the DeviceBridge (which serves web
-BLE gateway clients with a different protocol). Two singletons:
+`src/wearable/` handles sensor data from entity-plexus (an Android bridge app)
+on behalf of the devices it reports for — separate from the DeviceBridge (which
+serves web BLE gateway clients with a different protocol). Two singletons:
 `WearableConnectionManager` (WebSocket connections, command push, stream
-discovery into BLE device profiles) and `WearableDataCache` (latest reading per
-type per device, synchronous SA reads). The `ble_device` tool and
+discovery into device profiles) and `WearableDataCache` (latest reading per type
+per device, synchronous SA reads). The `ble_device` tool and
 `/api/device/command` try DeviceBridge first, then fall back to the wearable
 manager. Event rules turn sensor conditions into Pulses. Full reference:
 [`docs/wearables.md`](docs/wearables.md); endpoints:
 [`docs/api-reference.md`](docs/api-reference.md) ("Wearable Data Streaming").
+
+- **The bridge socket is kept alive from this end.** Every 30 s the manager
+  sends `{"type":"ping"}` per client — Deno's `WebSocket` has no protocol-level
+  ping to send. The timer lives on the client and is cleared in `removeClient`
+  and `closeAll` (a new client field that holds a timer clears alongside it),
+  and the push's body never throws (the Discord watchdog rule). An inbound
+  `ping` or `pong` is taken quietly; no client is dropped for silence.
+- **Profile writes go through ONE chain** (`updateProfile`). Two messages on one
+  socket otherwise race, and the later save erases the earlier one. A device
+  with no profile is added from its capabilities message (`name`, `kind`); a
+  profile that exists keeps its name and type.
+- **A message that is neither a reading nor a capability belongs to a listener**
+  (`onMessage`), never to this manager: a plugin's own protocol with its bridge
+  goes through `sendMessage` / `onMessage`, and nothing of it is read here.
+  Warned about only when nobody listens.
+- **Any stream is a stream** (2026-12-19). A reading is anything with a `type`
+  and a `timestamp`; `cache.ts` keeps the newest per type in
+  `DeviceSensorState.readings` — no fixed list of types anywhere. `reading.ts`
+  is the boundary: `isStreamId` accepts a short plain word and never a name
+  every object already has (`__proto__` above all — the type becomes a key),
+  `isReading` drops the rest of a batch, and nothing that is not a reading makes
+  a device "seen". The six known types have renderers in `sa-formatters.ts`,
+  keyed by stream id with casts (a `GenericReading` member in the union defeats
+  narrowing); any other reads through `valueFields` — one plain value alone,
+  otherwise `name=value`. Rules compare `singleValue`. A new stream's label
+  comes from the capabilities message, else `humanizeStreamId`; its tag from
+  `tagForStreamId` (`co2 level` → `co2_level`).
+- The block's group is `<bridge_devices>` (the roster still rides `bleDevices`);
+  the `ble_device` name, file names and JSON keys are unchanged. `ble_device`'s
+  `list` merges both bridges — the browser gateway's alone used to answer "none
+  connected" while an app's devices were.
 
 ## LLM client and model capabilities
 
@@ -864,7 +895,11 @@ design history:
 - **The pane is a conversation-view companion** (gated on `#messages` existing,
   like the voice overlay) and a full-bleed underlay (`pointer-events: none`, no
   chrome) behind the ONE glass conversation panel — geometry only changes the
-  panel's shape. Don't fork per-geometry panel styling.
+  panel's shape. Don't fork per-geometry panel styling. **The gate re-reads on
+  every rebuild of `#chat`'s children** (`watchConversationView`, childList
+  alone): a direct `/c/:id` load and a brand-new conversation write the view
+  with `innerHTML` — no `htmx:afterSwap` — and the settings fetch usually lands
+  first, so the pane used to stay hidden after a reload with the mode on.
 - **One mode, one geometry source** (2026-11-10 merge): `mode` is `off | on`
   (pre-merge `"vn"`/`"side"` fold to `"on"` in normalize, carrying into `vnLock`
   — "vn" was stacked-at-every-size). avatar.js computes
@@ -997,6 +1032,11 @@ design history:
   re-applies the zoom (the ghost painted 157px left at zoom 1.95); (4) JS edits
   to these browser files get a `node --check` before shipping — a parse error
   kills the whole module and the pane silently falls back to classic chat.
+- **The base picture is the look's neutral sprite, else its stand-in**
+  (`applySprite`). It runs after every settings apply and on every beat, and an
+  image look has no sprite set — the chain used to end at an empty URL, which
+  crossfaded the stand-in out about 300 ms after the avatar was switched on (the
+  single-picture look never worked with the pane on, 2026-10-29 → 2026-12-19).
 - **The avatar omnitool** (`src/tools/avatar.ts`): the entity's embodiment
   agency — emote (deliberate beat; suppresses that turn's inference for the
   WHOLE turn — a timestamp-pair guard in mood.ts, because tool-loop turns
@@ -1444,9 +1484,13 @@ unchanged). Entity-directed, per-conversation scene backdrops. Design + phasing
   **The scenes master switch (`scenesEnabled`, default false — the avatar
   `enabled` pattern; on only when the Stage switch is turned on, owner
   2026-11-28) gates the scene tool AND the SA stanza AND the client stage
-  layer** (state endpoint returns empty when off); disabling erases nothing. The
-  store's globals are DISPLAY settings only (`.psycheros/stage-settings.json`:
-  the frosted-conversation dials + the scene image generator pick) — a display
+  layer** (state endpoint returns empty when off); disabling erases nothing.
+  **`POST /api/stage/settings` is `handleSaveStageSettings` (`routes.ts`)** — a
+  new stage global joins that handler's mapping and the POST test in
+  `tests/stage_test.ts`; the store accepting a field is not the route forwarding
+  it (the switch's own save went nowhere that way). The store's globals are
+  DISPLAY settings only (`.psycheros/stage-settings.json`: the
+  frosted-conversation dials + the scene image generator pick) — a display
   toggle is not a scene default; a global default SCENE is still forbidden.
   Mappings purged in `DBClient.deleteConversation`/batch AND on scene delete.
   The `scene_changed {conversationId}` SSE broadcasts GLOBALLY; clients refetch

@@ -268,17 +268,19 @@ each turn containing the current conversation, last user message
 (Lovense, Intiface, home), and wearable sensor data.
 
 The SA settings page also shows a "Wearable Data" section with per-device stream
-toggles for all configured BLE devices. When saved, the `streamToggles` field is
-applied to the corresponding BLE device stream configs:
+toggles for all configured devices. When saved, the `streamToggles` field is
+applied to the corresponding device stream configs:
 `{ "enabled": boolean, "streamToggles": { "deviceId": { "streamId": { "enabled": boolean } } } }`.
 
 **Wearable data in SA:** The `<wearable_data>` block appears inside
-`<situational_awareness>` when at least one BLE device is connected with fresh
+`<situational_awareness>` when at least one device is connected with fresh
 sensor readings and has streams enabled. Each stream renders using its
-configured `xmlTag`. Known stream types are rendered as human-readable values
-(e.g. accel → activity level: resting/light/moderate/active); unknown types
-serialize as JSON. Readings older than 5 minutes are considered stale and
-excluded.
+configured `xmlTag`. The six known stream types are rendered as human-readable
+values (e.g. accel → activity level: resting/light/moderate/active). A stream of
+any other type is shown as what it sent: one plain value as the value alone,
+several as `name=value` pairs. A `gps` reading's `label`, when it has one, is
+shown ahead of its coordinates. Readings older than 5 minutes are considered
+stale and excluded.
 
 ### LLM Settings (Multi-Provider Profiles)
 
@@ -349,20 +351,22 @@ The `control_device` tool is auto-enabled when any device has `enabled: true`.
 
 ### BLE Device Bridge Settings
 
-| Method | Path                | Description                                    |
-| ------ | ------------------- | ---------------------------------------------- |
-| `GET`  | `/api/ble-settings` | Get current BLE device bridge settings         |
-| `POST` | `/api/ble-settings` | Save BLE settings and hot-reload tool registry |
+| Method | Path                | Description                                             |
+| ------ | ------------------- | ------------------------------------------------------- |
+| `GET`  | `/api/ble-settings` | Get the device bridge settings (the configured devices) |
+| `POST` | `/api/ble-settings` | Save them and hot-reload the tool registry              |
 
 Settings stored in `.psycheros/ble-settings.json`. Shape:
 `{ "devices": Array<{ id: string, name: string, type: string, enabled: boolean, streams?: Record<string, { label: string, xmlTag: string, enabled: boolean }> }> }`.
 The `ble_device` tool is auto-enabled when any device has `enabled: true`.
 
-The External Connections → BLE tab provides a UI for managing the devices array:
-add/remove devices with id, display name, type, and enabled toggle. Each device
-with discovered data streams shows a collapsible "Data Streams" section where
-the user can edit XML tag names and toggle per-stream SA inclusion. Device
-connection status (Connected/Disconnected) is shown via live badges. Saves via
+The External Connections → Bridge devices tab provides a UI for managing the
+devices array: add/remove devices with id, display name, type, and enabled
+toggle. A device its bridge app announces before it has a profile is added here
+on its own (see "Wearable Data Streaming"). Each device with discovered data
+streams shows a collapsible "Data Streams" section where the user can edit XML
+tag names and toggle per-stream SA inclusion. Device connection status
+(Connected/Disconnected) is shown via live badges. Saves via
 `POST /api/ble-settings`.
 
 **WebSocket endpoint:**
@@ -382,12 +386,12 @@ the devices, and sends responses and inbound data back. Messages:
 
 **Device command endpoint:**
 
-| Method | Path                  | Description                                         |
-| ------ | --------------------- | --------------------------------------------------- |
-| `POST` | `/api/device/command` | Send a command to a connected BLE device via bridge |
+| Method | Path                  | Description                                       |
+| ------ | --------------------- | ------------------------------------------------- |
+| `POST` | `/api/device/command` | Send a command to a connected device via a bridge |
 
 Generic endpoint for custom tools and external callers (Android apps, scripts)
-to send commands to BLE devices. Looks up the device by ID, tries DeviceBridge
+to send commands to devices. Looks up the device by ID, tries DeviceBridge
 first, then falls back to the wearable connection manager. Request body:
 
 ```json
@@ -400,8 +404,10 @@ bridge errors.
 
 ### Wearable Data Streaming
 
-Entity-plexus (Android app connected to Bangle.js via BLE) sends sensor readings
-and receives commands over these endpoints. Two transports, same JSON protocol.
+A bridge app (entity-plexus on Android) sends sensor readings on behalf of the
+devices it reports for — a watch it holds over Bluetooth, or the phone itself —
+and receives commands over these endpoints. One client is one WebSocket, and it
+may report for several devices. Two transports, same JSON protocol.
 
 **Localhost / dev paths** (no auth proxy):
 
@@ -447,12 +453,35 @@ Sensor readings:
 }
 ```
 
+A location may carry the place in words, and how exact the fix is:
+
+```json
+{
+  "device_id": "phone",
+  "readings": [
+    {
+      "type": "gps",
+      "lat": 47.6062,
+      "lng": -122.3321,
+      "accuracy": 12,
+      "label": "Whole Foods Market, 1234 Main St, Seattle",
+      "timestamp": 1749300000000
+    }
+  ]
+}
+```
+
+An empty `readings` array is accepted as a keepalive; it does not count as
+seeing the device.
+
 Capabilities declaration (WebSocket only, optional):
 
 ```json
 {
   "type": "capabilities",
   "device_id": "banglejs-1",
+  "name": "Bangle",
+  "kind": "watch",
   "streams": [
     { "id": "sleep", "label": "Sleep State" },
     { "id": "hr", "label": "Heart Rate", "unit": "bpm" }
@@ -460,22 +489,47 @@ Capabilities declaration (WebSocket only, optional):
 }
 ```
 
+`name` and `kind` are optional. A device with no profile yet is added from this
+message: `id` from `device_id`, name from `name` (else the id), type from `kind`
+(else `"unknown"`), enabled, with the announced streams. A profile that already
+exists keeps its name and type and only gains streams it lacks.
+
+Heartbeat: `{ "type": "ping" }` is accepted on its own, with no `device_id` or
+`readings`.
+
 Reading types: `sleep` (state: deep/light/awake), `hr` (bpm, movement?), `accel`
-(x, y, z), `battery` (percent), `gps` (lat, lng), `screen` (on). Timestamps are
-epoch milliseconds.
+(x, y, z), `battery` (percent), `gps` (lat, lng, label?, accuracy?), `screen`
+(on) have renderers of their own. A stream of any other type is kept and shown
+as it is. A reading is anything with a `type` and a `timestamp` (epoch
+milliseconds); `type` is a short plain word — letters, digits, `_ . : -`, at
+most 64 characters — and anything else in a batch is dropped.
 
 **Stream discovery:** When a capabilities message or sensor readings arrive with
 stream types not yet configured on the device, Psycheros auto-registers them in
-the BLE device profile with default labels and XML tags. Both WebSocket and HTTP
-paths trigger discovery. Config persists across device disconnects.
+the device profile. A new stream takes the `label` its capabilities message
+declared (else its id, made readable) and an XML tag made from its id. Both
+WebSocket and HTTP paths trigger discovery. Config persists across device
+disconnects, and an entry that exists is never changed by discovery.
 
 **Outbound (server → app, WebSocket only):**
 
 ```json
 { "type": "command", "device_id": "banglejs-1", "command": "V(200)" }
+{ "type": "ping" }
 ```
 
-Commands are fire-and-forget — no response round-trip. Handled by
+Commands are fire-and-forget — no response round-trip. The ping is the
+keepalive: the server sends one every 30 seconds so that nothing between the
+bridge and Psycheros reaps a quiet connection. A client should ignore message
+types it does not know; answering `{ "type": "pong" }` is optional, and no
+client is dropped for staying silent.
+
+Any other message a client sends — one that is not a reading, a capability, a
+ping or a pong — is delivered to the listeners registered on the connection
+manager (`onMessage`, `src/wearable/connection-manager.ts`) and logged only when
+nobody listens; `sendMessage(deviceId, payload)` sends arbitrary JSON the other
+way. What those messages mean is the listener's and the bridge's business
+([`wearables.md`](wearables.md), "Bridge socket"). Handled by
 `WearableConnectionManager` in `src/wearable/connection-manager.ts`. Sensor
 readings are cached in `WearableDataCache` (`src/wearable/cache.ts`) for
 synchronous SA access.
@@ -926,12 +980,12 @@ ID. Subsystem deep reference: [`workspace.md`](workspace.md).
 | `src/llm/discord-settings.ts`        | Discord settings type, persistence, token masking                                                           |
 | `src/llm/home-settings.ts`           | Home automation settings type, persistence                                                                  |
 | `src/tools/control-device.ts`        | Home automation tool (Shelly Plug local HTTP API)                                                           |
-| `src/llm/ble-settings.ts`            | BLE device bridge settings type, persistence                                                                |
+| `src/llm/ble-settings.ts`            | Device bridge settings type, persistence                                                                    |
 | `src/server/device-bridge.ts`        | DeviceBridge singleton — WebSocket routing, command/response, inbound buffer                                |
 | `src/wearable/connection-manager.ts` | WearableConnectionManager singleton — entity-plexus WebSocket connections, fire-and-forget commands         |
 | `src/wearable/cache.ts`              | WearableDataCache singleton — latest sensor readings per device, synchronous SA snapshot                    |
 | `src/wearable/types.ts`              | Sensor reading types (sleep, hr, accel, battery, gps, screen), wire protocol types                          |
-| `src/tools/ble-device.ts`            | BLE device bridge tool (`ble_device` — send, query, list), falls back to wearable manager                   |
+| `src/tools/ble-device.ts`            | Bridge device tool (`ble_device` — send, query, list); tries the browser gateway, then the wearable manager |
 | `src/llm/lovense-settings.ts`        | Lovense settings type, persistence, LAN/Game Mode config                                                    |
 | `src/llm/buttplug-settings.ts`       | Universal toy control settings type, persistence, WebSocket URL config                                      |
 | `src/tools/control-lovense.ts`       | Lovense device control tool (state-based patterns, speed, presets)                                          |

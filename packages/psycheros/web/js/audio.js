@@ -196,6 +196,9 @@ let press = null;
 /** The click that ends a recording lands on Send; it is not a Send. */
 let swallowClick = false;
 let clock = null;
+/** finish() is already closing the microphone and shipping the clip —
+ * Done again, a stale timer, or a second exit does nothing. */
+let finishing = false;
 
 /** The state in which holding Send records: nothing waiting, nothing
  * streaming, no live call, and something to hear a clip. Text in the box
@@ -361,38 +364,54 @@ function stopClock() {
 }
 
 /**
+ * Unbind a gesture the system took away — a permission prompt or a lock
+ * screen swallows the finger's remaining events, and the listeners would
+ * otherwise outlive the finger.
+ */
+function endHold() {
+  if (hold?.button) release(hold.button, hold.id);
+  hold = null;
+}
+
+/**
  * End the recording. `send` false discards it. The microphone closes
  * before anything is uploaded.
  */
 async function finish(send) {
-  const r = rec;
-  rec = null;
-  hold = null;
-  stopClock();
-  if (r) closeMicrophone(r);
-  const pcm = r && r.bytes() >= MIN_CLIP_BYTES ? collect(r) : null;
-  if (!send || !pcm) {
-    setBar(null);
-    if (send && r) {
-      toast('That was too short to hear — hold Send a little longer.');
-    }
-    return;
-  }
-  setBar('busy', 'Preparing…');
+  if (finishing) return;
+  finishing = true;
+  endHold();
   try {
-    const form = new FormData();
-    form.append('kind', 'clip');
-    form.append(
-      'wav',
-      new Blob([wavFromPcm16(pcm, TARGET_RATE)], { type: 'audio/wav' }),
-      'clip.wav',
-    );
-    const uploaded = await postAudio(form);
-    setBar(null);
-    globalThis.Psycheros?.onClipReady(uploaded);
-  } catch (error) {
-    setBar(null);
-    toast(error instanceof Error ? error.message : 'The clip could not be sent.', 'error');
+    const r = rec;
+    rec = null;
+    stopClock();
+    if (r) closeMicrophone(r);
+    const pcm = r && r.bytes() >= MIN_CLIP_BYTES ? collect(r) : null;
+    if (!send || !pcm) {
+      setBar(null);
+      if (send && r) {
+        toast('That was too short to hear — hold Send a little longer.');
+      }
+      return;
+    }
+    setBar('busy', 'Preparing…');
+    try {
+      const form = new FormData();
+      form.append('kind', 'clip');
+      form.append(
+        'wav',
+        new Blob([wavFromPcm16(pcm, TARGET_RATE)], { type: 'audio/wav' }),
+        'clip.wav',
+      );
+      const uploaded = await postAudio(form);
+      setBar(null);
+      globalThis.Psycheros?.onClipReady(uploaded);
+    } catch (error) {
+      setBar(null);
+      toast(error instanceof Error ? error.message : 'The clip could not be sent.', 'error');
+    }
+  } finally {
+    finishing = false;
   }
 }
 
@@ -482,7 +501,7 @@ function beginHold(pointerId) {
   }
   swallowClick = true;
   button.classList.add('is-hold-mic');
-  hold = { id: pointerId, x, y, cancel: false, lockArmed: false };
+  hold = { id: pointerId, x, y, cancel: false, lockArmed: false, button };
   button.addEventListener('pointermove', onMove);
   button.addEventListener('pointerup', onUp);
   button.addEventListener('pointercancel', onCancel);
@@ -494,6 +513,10 @@ function beginHold(pointerId) {
 function startRecording() {
   openMicrophone().then((r) => {
     if (!mode) {
+      // The gesture ended while the microphone was still opening — a
+      // permission prompt held the finger's answer, then the release was
+      // handled without a recording. Nothing to keep.
+      endHold();
       closeMicrophone(r);
       return;
     }
@@ -502,7 +525,7 @@ function startRecording() {
     markGesture();
     startClock();
   }).catch((error) => {
-    hold = null;
+    endHold();
     setBar(null);
     toast(micError(error), 'error');
   });
@@ -586,6 +609,16 @@ document.addEventListener('keydown', (event) => {
 // A held finger opens the browser's text-selection menu on some phones.
 document.addEventListener('contextmenu', (event) => {
   if (mode) event.preventDefault();
+});
+// The phone locked or the app switched away mid-recording: the finger's
+// remaining events never come, and a held-open microphone would outlive
+// the page. End the recording the way a lost pointer does — what was
+// captured waits under the box, the microphone closes.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && mode !== null) {
+    endHold();
+    finish(!!rec);
+  }
 });
 
 // =============================================================================
@@ -723,14 +756,16 @@ new MutationObserver((records) => {
 globalThis.PsycherosAudio = {
   uploadFile,
   formatDuration,
-  /** Discard a recording that runs on its own. */
+  /** Discard the recording, whatever state the gesture left it in — on a
+   * phone the permission prompt can take the finger away before the
+   * release, leaving a holding bar nothing else can end. */
   cancelRecording() {
-    if (mode === 'locked') finish(false);
+    if (mode !== null && !finishing) finish(false);
   },
-  /** Stop a recording that runs on its own, and keep the clip: it then
-   * waits under the box for Send. */
+  /** Stop the recording and keep the clip: it waits under the box for
+   * Send. Works from any mode; a microphone still opening is closed. */
   finishRecording() {
-    if (mode === 'locked') finish(true);
+    if (mode !== null && !finishing) finish(true);
   },
   isRecording() {
     return mode !== null;

@@ -10,13 +10,18 @@
  */
 
 import { join } from "@std/path";
+import {
+  humanizeStreamId,
+  oneLine,
+  tagForStreamId,
+} from "../wearable/reading.ts";
 
 // =============================================================================
 // Types
 // =============================================================================
 
 /**
- * Configuration for a single data stream from a BLE device.
+ * Configuration for a single data stream from a device.
  * Discovered from incoming data or a capabilities message.
  */
 export interface BLEStreamConfig {
@@ -69,18 +74,25 @@ const STREAM_DEFAULTS: Record<
   screen: { label: "Screen", xmlTag: "screen_state" },
 };
 
+/** A label a bridge declared for one of its streams is kept short. */
+const MAX_STREAM_LABEL_CHARS = 64;
+
 /**
  * Get default stream config for a stream type.
  * Known types get human-friendly labels and xml tags.
- * Unknown types use the stream ID as both label and xml tag.
+ * Any other takes the label its bridge declared (else its id, made readable)
+ * and an XML tag made from its id.
  */
 export function getDefaultStreamConfig(
   streamId: string,
+  declaredLabel?: string,
 ): BLEStreamConfig {
   const defaults = STREAM_DEFAULTS[streamId];
   return {
-    label: defaults?.label ?? streamId,
-    xmlTag: defaults?.xmlTag ?? streamId,
+    label: defaults?.label ??
+      (oneLine(declaredLabel, MAX_STREAM_LABEL_CHARS) ||
+        humanizeStreamId(streamId)),
+    xmlTag: defaults?.xmlTag ?? tagForStreamId(streamId),
     enabled: true,
   };
 }
@@ -92,12 +104,13 @@ export function getDefaultStreamConfig(
 export function ensureStream(
   device: BLEDevice,
   streamId: string,
+  declaredLabel?: string,
 ): Record<string, BLEStreamConfig> {
   if (!device.streams) {
     device.streams = {};
   }
   if (!device.streams[streamId]) {
-    device.streams[streamId] = getDefaultStreamConfig(streamId);
+    device.streams[streamId] = getDefaultStreamConfig(streamId, declaredLabel);
   }
   return device.streams;
 }

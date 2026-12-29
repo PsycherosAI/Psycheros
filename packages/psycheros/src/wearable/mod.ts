@@ -10,23 +10,29 @@
 // Cache
 export { getWearableDataCache, WearableDataCache } from "./cache.ts";
 
+// Readings
+export { isReading, isStreamId } from "./reading.ts";
+
 // Connection manager
 export {
   getWearableConnectionManager,
   WearableConnectionManager,
 } from "./connection-manager.ts";
+export type { BridgeMessageHandler } from "./connection-manager.ts";
 
 // Types
 export type {
   AccelReading,
   BatteryReading,
   DeviceSensorState,
+  GenericReading,
   GPSReading,
   HeartRateReading,
   ScreenReading,
   SensorReading,
   SensorReadingType,
   SleepReading,
+  StreamReading,
   WearableCacheSnapshot,
   WearableCapabilities,
   WearableCommand,

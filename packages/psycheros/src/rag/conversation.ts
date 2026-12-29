@@ -227,8 +227,11 @@ export class ConversationRAG {
       ? options.limit * 3
       : options.limit;
 
+    // message_embeddings.created_at is the INDEX time (imports re-index months
+    // later); render the message's own timestamp, falling back to index time only
+    // if the message row is gone.
     const sql = `
-      SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, e.created_at, v.distance, m.is_voice
+      SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, COALESCE(m.created_at, e.created_at) AS created_at, v.distance, m.is_voice
       FROM (
         SELECT rowid, distance
         FROM vec_messages
@@ -304,16 +307,20 @@ export class ConversationRAG {
     let params: string[];
 
     if (options.conversationId) {
+      // message_embeddings.created_at is the INDEX time; render the message's own
+      // timestamp (see searchWithVectorExt).
       sql = `
-        SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, e.embedding, e.created_at, m.is_voice
+        SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, e.embedding, COALESCE(m.created_at, e.created_at) AS created_at, m.is_voice
         FROM message_embeddings e
         LEFT JOIN messages m ON m.id = e.message_id
         WHERE e.conversation_id = ?
       `;
       params = [options.conversationId];
     } else {
+      // message_embeddings.created_at is the INDEX time; render the message's own
+      // timestamp (see searchWithVectorExt).
       sql = `
-        SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, e.embedding, e.created_at, m.is_voice
+        SELECT e.id, e.message_id, e.conversation_id, e.role, e.content, e.embedding, COALESCE(m.created_at, e.created_at) AS created_at, m.is_voice
         FROM message_embeddings e
         LEFT JOIN messages m ON m.id = e.message_id
         WHERE e.conversation_id NOT IN (SELECT id FROM conversations WHERE source_type = 'workspace')

@@ -128,7 +128,7 @@ export const TOOL_CATEGORIES: ToolCategory[] = [
   {
     id: "device-bridge",
     name: "Device Bridge",
-    description: "BLE device communication and control",
+    description: "Bridge device communication and control",
     toolNames: ["ble_device"],
   },
   {

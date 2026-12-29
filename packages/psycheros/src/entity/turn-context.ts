@@ -324,8 +324,9 @@ function formatConnectedDevices(
     parts.push("  </home>");
   }
 
-  // Bluetooth devices: the ones a bridge app reports and the ones the
-  // browser gateway holds. Name, type and when each was last heard from.
+  // Bridge devices: the ones a bridge app reports for and the ones the
+  // browser gateway holds over Bluetooth. Name, type and when each was last
+  // heard from.
   if (snapshot.bleDevices.length > 0) {
     const devices = snapshot.bleDevices
       .map((d) => {
@@ -334,9 +335,9 @@ function formatConnectedDevices(
         return `    <device name="${escapeXml(d.name)}"${type}${seen} />`;
       })
       .join("\n");
-    parts.push("  <ble>");
+    parts.push("  <bridge_devices>");
     parts.push(devices);
-    parts.push("  </ble>");
+    parts.push("  </bridge_devices>");
   }
 
   if (parts.length === 0) return undefined;

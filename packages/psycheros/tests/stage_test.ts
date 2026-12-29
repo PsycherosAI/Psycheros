@@ -34,6 +34,7 @@ import {
   sceneTool,
   variationShortName,
 } from "../src/tools/scene.ts";
+import { handleSaveStageSettings } from "../src/server/routes.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { join } from "@std/path";
 import JSZip from "jszip";
@@ -565,6 +566,51 @@ Deno.test("scenes are off until the Stage switch is turned on", async () => {
       JSON.parse(await Deno.readTextFile(file)).scenesEnabled,
       true,
     );
+  } finally {
+    invalidateSceneCache();
+    cleanup();
+  }
+});
+
+Deno.test("the Scenes tab's switch saves through the settings POST", async () => {
+  const { dataRoot, cleanup } = makeDataRoot();
+  invalidateSceneCache();
+  try {
+    await initStageStore(dataRoot, await loadStageSettings(dataRoot));
+    const file = join(dataRoot, ".psycheros", "stage-settings.json");
+    const post = (body: unknown) =>
+      handleSaveStageSettings(
+        new Request("http://localhost/api/stage/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+    const saved = async () =>
+      JSON.parse(await Deno.readTextFile(file)).scenesEnabled;
+
+    // What the tab posts when the switch is turned on.
+    const on = await post({ scenesEnabled: true });
+    assertEquals(on.status, 200);
+    assertEquals((await on.json()).settings.scenesEnabled, true);
+    assertEquals(getStageGlobals().scenesEnabled, true);
+    assertEquals(await saved(), true);
+
+    // A dial saved beside it is an overlay — the switch keeps its value.
+    const dial = await post({ chatGlassBlur: 8 });
+    const dialSettings = (await dial.json()).settings;
+    assertEquals(dialSettings.chatGlassBlur, 8);
+    assertEquals(dialSettings.scenesEnabled, true);
+
+    // Off lands too, and the dials stay as they were.
+    await post({ scenesEnabled: false });
+    assertEquals(getStageGlobals().scenesEnabled, false);
+    assertEquals(await saved(), false);
+    assertEquals(getStageGlobals().chatGlassBlur, 8);
+
+    // Only a boolean is taken — anything else leaves the switch alone.
+    await post({ scenesEnabled: "true" });
+    assertEquals(getStageGlobals().scenesEnabled, false);
   } finally {
     invalidateSceneCache();
     cleanup();

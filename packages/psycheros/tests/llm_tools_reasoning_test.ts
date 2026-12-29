@@ -244,3 +244,28 @@ Deno.test("tools refused with reasoning: a model that refuses reasoning off too 
     ep.restore();
   }
 });
+
+/** The same refusal as `refused`, buried in a proxy's own envelope. */
+const wrappedRefusal = () =>
+  new Response(
+    JSON.stringify({
+      error: {
+        message: "Provider returned error",
+        code: 400,
+        metadata: { raw: JSON.stringify({ error: { message: REFUSAL } }) },
+      },
+    }),
+    { status: 400, headers: { "Content-Type": "application/json" } },
+  );
+
+Deno.test("tools refused with reasoning: the refusal is recognized through a proxy's envelope", async () => {
+  const base = freshBaseUrl();
+  const ep = standIn(base, wrappedRefusal, () => answering("hi there"));
+  try {
+    assertEquals(await ask(client(base)), { text: "hi there", done: 1 });
+    assertEquals(ep.sent.length, 2);
+    assertEquals(ep.sent[1].reasoning_effort, "none");
+  } finally {
+    ep.restore();
+  }
+});

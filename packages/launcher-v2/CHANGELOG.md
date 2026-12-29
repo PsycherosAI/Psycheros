@@ -5,6 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/), and this package
 follows [Semantic Versioning](https://semver.org/). It is pre-1.0 until
 cross-platform supervisors ship.
 
+## [0.2.51] - 2026-12-29
+
+### Fixed
+
+- Fixed the desktop app not being able to ask macOS for camera access.
+
 ## [0.2.50] - 2026-11-28
 
 > CI-only release: no app changes. GitHub retired the macOS 14 runner image (Nov

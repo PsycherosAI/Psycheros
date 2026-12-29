@@ -2523,7 +2523,7 @@ export function renderSASettings(
           </div>
           <div class="llm-field">
             <label>Connected Devices</label>
-            <div class="sa-signal-desc">Shows which Lovense toys, Intiface devices, home smart devices, and Bluetooth devices are currently connected. Refreshed every 30 seconds.</div>
+            <div class="sa-signal-desc">Shows which Lovense toys, Intiface devices, home smart devices, and bridge devices are currently connected. Refreshed every 30 seconds.</div>
           </div>
         </div>
       </section>
@@ -7150,7 +7150,7 @@ export function renderConnectionsSettings(
           <path d="M12 2v7"/>
           <path d="M12 15v7"/>
         </svg>
-        BLE
+        Bridge devices
       </button>
       <button class="connections-nav-tab" data-tab="remote" onclick="switchConnectionsTab('remote');PsycherosRemoteAccess.refresh()">Remote Access</button>
     </nav>
@@ -7272,11 +7272,14 @@ export function renderConnectionsSettings(
       <section class="theme-section" style="margin-top:var(--sp-6);">
         <h3 class="theme-section-title">Configured Devices</h3>
         <p class="theme-section-desc">
-          Define BLE devices here so tools can reference them by a stable ID
+          Define devices here so tools can reference them by a stable ID
           (e.g. "banglejs-1") instead of the browser-assigned UUID.
           <strong>ID</strong> is the routing handle tools use.
           <strong>Display Name</strong> is what shows up in the UI.
-          <strong>Type</strong> is the device family (e.g. banglejs, generic-ble).
+          <strong>Type</strong> is the device family (e.g. banglejs, phone).
+          A device its bridge announces is added here on its own. Switch it
+          off instead of deleting it, or it is added again when the bridge
+          reconnects.
         </p>
         <div id="ble-devices-list">
           ${
@@ -10141,6 +10144,11 @@ export function renderImageGenSlotSettings(
           <div class="llm-field">
             <label for="ig-gemini-model">Model</label>
             <select id="ig-gemini-model" class="input-field llm-input">
+              <option value="gemini-nano-banana-3" ${
+    (g.settings.gemini?.model || "") === "gemini-nano-banana-3"
+      ? "selected"
+      : ""
+  }>gemini-nano-banana-3</option>
               <option value="gemini-3.1-flash-image-preview" ${
     (g.settings.gemini?.model || "") === "gemini-3.1-flash-image-preview"
       ? "selected"

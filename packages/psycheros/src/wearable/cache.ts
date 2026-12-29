@@ -1,7 +1,7 @@
 /**
  * Wearable Data Cache
  *
- * Stores the latest sensor readings per device from entity-plexus.
+ * Stores the latest reading per stream per device from entity-plexus.
  * Synchronous reads for zero-latency SA access. Updated on each
  * incoming message (WebSocket or HTTP POST).
  *
@@ -9,9 +9,10 @@
  * getter, no async in the hot path.
  */
 
+import { isReading } from "./reading.ts";
 import type {
   DeviceSensorState,
-  SensorReading,
+  StreamReading,
   WearableCacheSnapshot,
 } from "./types.ts";
 
@@ -33,52 +34,33 @@ export class WearableDataCache {
 
   /**
    * Ingest a batch of readings from one device.
-   * Overwrites the per-type slot with the latest reading.
+   * Any stream is kept, by its type: the newest reading overwrites the slot.
+   * Something that is not a reading is skipped, and an empty batch is a
+   * keepalive — neither makes the device seen.
    */
-  ingest(deviceId: string, readings: SensorReading[]): void {
-    let state = this.devices.get(deviceId);
-    if (!state) {
-      state = { deviceId, lastSeen: 0 };
-      this.devices.set(deviceId, state);
-    }
+  ingest(deviceId: string, readings: StreamReading[]): void {
+    if (readings.length === 0) return;
 
+    let state: DeviceSensorState | undefined;
     for (const reading of readings) {
-      // Overwrite the per-type slot if the new reading is newer
-      switch (reading.type) {
-        case "sleep":
-          if (!state.sleep || reading.timestamp >= state.sleep.timestamp) {
-            state.sleep = reading;
-          }
-          break;
-        case "hr":
-          if (!state.hr || reading.timestamp >= state.hr.timestamp) {
-            state.hr = reading;
-          }
-          break;
-        case "accel":
-          if (!state.accel || reading.timestamp >= state.accel.timestamp) {
-            state.accel = reading;
-          }
-          break;
-        case "battery":
-          if (!state.battery || reading.timestamp >= state.battery.timestamp) {
-            state.battery = reading;
-          }
-          break;
-        case "gps":
-          if (!state.gps || reading.timestamp >= state.gps.timestamp) {
-            state.gps = reading;
-          }
-          break;
-        case "screen":
-          if (!state.screen || reading.timestamp >= state.screen.timestamp) {
-            state.screen = reading;
-          }
-          break;
+      if (!isReading(reading)) continue;
+      state ??= this.stateFor(deviceId);
+      const kept = state.readings[reading.type];
+      if (!kept || reading.timestamp >= kept.timestamp) {
+        state.readings[reading.type] = reading;
       }
     }
 
-    state.lastSeen = Date.now();
+    if (state) state.lastSeen = Date.now();
+  }
+
+  private stateFor(deviceId: string): DeviceSensorState {
+    let state = this.devices.get(deviceId);
+    if (!state) {
+      state = { deviceId, readings: {}, lastSeen: 0 };
+      this.devices.set(deviceId, state);
+    }
+    return state;
   }
 
   /**

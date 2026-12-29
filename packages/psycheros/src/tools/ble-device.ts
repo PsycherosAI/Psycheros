@@ -1,10 +1,11 @@
 /**
- * BLE Device Tool
+ * Bridge Device Tool
  *
- * Allows the entity to send commands to BLE devices connected through
- * the device bridge. Supports sending commands, querying recent data,
- * and listing connected devices. Devices must be configured in External
- * Connections > BLE settings with an active bridge client connected.
+ * Lets the entity send commands to devices connected through a bridge — the
+ * browser's, which holds them over Bluetooth, or an app's, which reports for
+ * them over its own connection. Supports sending commands, querying recent
+ * data, and listing connected devices. Devices must be configured in External
+ * Connections > Bridge devices with an active bridge connection.
  */
 
 import type { ToolResult } from "../types.ts";
@@ -18,8 +19,8 @@ import { getWearableConnectionManager } from "../wearable/mod.ts";
 // =============================================================================
 
 /**
- * The ble_device tool lets the entity communicate with BLE devices
- * through the device bridge.
+ * The ble_device tool lets the entity communicate with devices through
+ * a bridge. It keeps its name: histories and skills already call it that.
  */
 export const bleDeviceTool: Tool = {
   definition: {
@@ -27,11 +28,11 @@ export const bleDeviceTool: Tool = {
     function: {
       name: "ble_device",
       description:
-        "I send commands to connected BLE (Bluetooth Low Energy) devices " +
-        "through my device bridge. I can send commands and read recent data " +
-        "from devices like smartwatches, sensors, and other BLE peripherals. " +
-        "Devices must be configured in External Connections > BLE settings " +
-        "and have an active bridge client connected.",
+        "I send commands to connected devices through my device bridge, and " +
+        "read their recent data. A device is anything a bridge reports for: " +
+        "a smartwatch or sensor over Bluetooth, or one an app speaks for over " +
+        "its own connection. Devices are listed under External Connections > " +
+        "Bridge devices and need an active bridge connection.",
       parameters: {
         type: "object",
         properties: {
@@ -40,11 +41,11 @@ export const bleDeviceTool: Tool = {
             enum: ["send", "query", "list"],
             description:
               '"send" to send a command to a device, "query" to read recent ' +
-              'data from a device, "list" to list all connected BLE devices.',
+              'data from a device, "list" to list all connected devices.',
           },
           device: {
             type: "string",
-            description: "The name or ID of the configured BLE device. " +
+            description: "The name or ID of the configured device. " +
               "Required for 'send' and 'query' actions.",
           },
           command: {
@@ -98,21 +99,34 @@ function handleList(
   bridge: ReturnType<typeof getDeviceBridge>,
   ctx: ToolContext,
 ): ToolResult {
-  const devices = bridge.connectedDeviceList;
+  // Two kinds of bridge: the browser's, holding devices over Bluetooth, and
+  // an app's, reporting for devices over its own connection.
+  const lines = bridge.connectedDeviceList.map((d) =>
+    `- ${d.name} (${d.type}, id: ${d.id})`
+  );
+  const heldByBrowser = new Set(bridge.connectedDeviceList.map((d) => d.id));
+  const profiles =
+    (ctx.config.bleSettings as BLESettings | undefined)?.devices ?? [];
+  for (const id of getWearableConnectionManager().connectedDeviceIds) {
+    if (heldByBrowser.has(id)) continue;
+    const profile = profiles.find((p) => p.id === id);
+    lines.push(
+      `- ${profile?.name ?? id} (${profile?.type || "unknown"}, id: ${id})`,
+    );
+  }
 
-  if (devices.length === 0) {
+  if (lines.length === 0) {
     return {
       toolCallId: ctx.toolCallId,
-      content: "No BLE devices are currently connected through the bridge. " +
-        "A bridge client (browser tab or app) must be open with a paired device.",
+      content: "No devices are currently connected through a bridge. " +
+        "A browser tab with a paired Bluetooth device, or an app reporting for one, must be connected.",
       isError: false,
     };
   }
 
-  const lines = devices.map((d) => `- ${d.name} (${d.type}, id: ${d.id})`);
   return {
     toolCallId: ctx.toolCallId,
-    content: `Connected BLE devices:\n${lines.join("\n")}`,
+    content: `Connected devices:\n${lines.join("\n")}`,
     isError: false,
   };
 }
@@ -151,7 +165,7 @@ async function handleSend(
     return {
       toolCallId: ctx.toolCallId,
       content:
-        `BLE device "${deviceName}" not found in settings. Configured devices: ${available}`,
+        `Device "${deviceName}" not found in settings. Configured devices: ${available}`,
       isError: true,
     };
   }
@@ -160,7 +174,7 @@ async function handleSend(
     return {
       toolCallId: ctx.toolCallId,
       content:
-        `BLE device "${device.name}" is disabled. Enable it in External Connections > BLE settings.`,
+        `Device "${device.name}" is disabled. Enable it in External Connections > Bridge devices.`,
       isError: true,
     };
   }
@@ -185,9 +199,8 @@ async function handleSend(
 
     return {
       toolCallId: ctx.toolCallId,
-      content:
-        `BLE device "${device.name}" (id: ${device.id}) is not connected through ` +
-        "any bridge client or wearable app. A bridge client or entity-plexus must be connected.",
+      content: `Device "${device.name}" (id: ${device.id}) is not connected. ` +
+        "A browser tab with it paired over Bluetooth, or an app reporting for it, must be connected.",
       isError: true,
     };
   }
@@ -256,7 +269,7 @@ function handleQuery(
   if (!device) {
     return {
       toolCallId: ctx.toolCallId,
-      content: `BLE device "${deviceName}" not found in settings.`,
+      content: `Device "${deviceName}" not found in settings.`,
       isError: true,
     };
   }

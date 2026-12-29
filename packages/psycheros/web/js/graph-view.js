@@ -546,6 +546,7 @@ function hideNodePanel() {
 function populateTypeFilter() {
   const select = document.getElementById('graph-filter-type');
   if (!select) return;
+  const chosen = select.value;
   while (select.options.length > 1) select.remove(1);
   const types = [...new Set(graphData.nodes.map(n => n.type))].sort();
   const config = getNodeTypeConfig();
@@ -555,6 +556,12 @@ function populateTypeFilter() {
     option.textContent = config[type]?.label || type;
     select.appendChild(option);
   });
+  // Rebuilding the options throws the selection back to "All types" —
+  // but the reload that rebuilds them is the one a save ran with the
+  // filter on, and it should come back with the filter too. Fall back to
+  // All only when the chosen type is gone (its last node was deleted or
+  // edited to another type).
+  if (chosen && types.includes(chosen)) select.value = chosen;
 }
 
 // ─── Edge Modal ──────────────────────────────────────────────────────────────

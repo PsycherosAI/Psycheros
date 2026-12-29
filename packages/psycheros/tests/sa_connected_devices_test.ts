@@ -1,5 +1,5 @@
 /**
- * The Bluetooth group of the awareness block's `<connected_devices>`: which
+ * The bridge-devices group of the awareness block's `<connected_devices>`: which
  * devices are connected through a bridge app or the browser gateway, with
  * their name, type and when each was last heard from.
  */
@@ -33,7 +33,7 @@ const blockFor = (snap: DeviceCacheSnapshot) =>
   }) ??
     "";
 
-Deno.test("connected Bluetooth devices are listed by name, type and last seen", () => {
+Deno.test("connected bridge devices are listed by name, type and last seen", () => {
   const block = blockFor(snapshot([
     {
       id: "watch-1",
@@ -46,10 +46,10 @@ Deno.test("connected Bluetooth devices are listed by name, type and last seen", 
   assertStringIncludes(
     block,
     `  <connected_devices>
-  <ble>
+  <bridge_devices>
     <device name="Bangle" type="banglejs" last_seen="5m ago" />
     <device name="Tag &amp; Key" />
-  </ble>
+  </bridge_devices>
   </connected_devices>`,
   );
   // Nothing else about a device is said: no id, no battery, no count.
@@ -58,18 +58,18 @@ Deno.test("connected Bluetooth devices are listed by name, type and last seen", 
   assertEquals(block.includes("count="), false);
 });
 
-Deno.test("the Bluetooth group follows home devices, and stands alone when it is the only one", () => {
+Deno.test("the bridge-devices group follows home devices, and stands alone when it is the only one", () => {
   const withHome = blockFor(snapshot(
     [{ id: "watch-1", name: "Bangle", type: "banglejs" }],
     [{ name: "Lamp", type: "shelly" }],
   ));
   const home = withHome.indexOf("  <home>");
-  const ble = withHome.indexOf("  <ble>");
-  assert(home >= 0 && ble > home, "the Bluetooth group comes after home");
+  const ble = withHome.indexOf("  <bridge_devices>");
+  assert(home >= 0 && ble > home, "the bridge-devices group comes after home");
   assertStringIncludes(withHome, `    <device name="Lamp" type="shelly" />`);
   assertStringIncludes(
     blockFor(snapshot([{ id: "watch-1", name: "Bangle", type: "banglejs" }])),
-    "  <connected_devices>\n  <ble>",
+    "  <connected_devices>\n  <bridge_devices>",
   );
 });
 
